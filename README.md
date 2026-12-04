@@ -26,15 +26,24 @@
 | `benchmarks/` | сверка с XFOIL (`viscous_vs_xfoil.py`), с продувками UIUC (`uiuc_dataset.py`, `uiuc_sweep.py`, `uiuc_summary.py`, `vs_experiment.py`) и NASA LTPT (`vs_ltpt.py`); тест пропускной способности GPU | |
 | `benchmarks/data/` | атлас UIUC Low-Speed Airfoil Tests (тома 1–6: 70 «чистых» профилей с координатами моделей, 354 поляры; GPL) и данные NASA LTPT по E387 | |
 
-## Установка
+## Установка для разработки
 
-На Windows рекомендуется WSL2 (Ubuntu): JAX с CUDA работает только под Linux.
+Ветка `main` содержит исходники Aero2d. На Windows x64 установите Python 3.12
+с компонентом Tcl/Tk, затем выполните в папке репозитория следующие команды.
 
-```bash
-pip install -e ".[test,rans]"     # CPU (+ gmsh для RANS)
-pip install -U "jax[cuda12]"      # GPU (RTX 3080 Ti), в WSL2 или Linux
-pytest -q
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[test,rans]"
+.\.venv\Scripts\python.exe -m aero2d.gui
+.\.venv\Scripts\python.exe -m pytest -q
 ```
+
+Для разработки в Linux можно использовать те же команды Python через
+`.venv/bin/python` после `python3 -m venv .venv`. Для окна программы
+нужен Tkinter. JAX с CUDA можно установить в Linux или WSL2 командой
+`.venv/bin/python -m pip install -U "jax[cuda12]"`.
+
+Для установки без интернета есть отдельный [комплект для Windows 10/11 x64](https://codeload.github.com/Bulbulator72/Aero2d/zip/refs/tags/win10-offline-20261204).
 
 ## Окно программы
 

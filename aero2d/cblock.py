@@ -212,6 +212,103 @@ def _seg_dist(p, segs):
     return np.min(np.hypot(*(p[:, None, :] - q).transpose(2, 0, 1)), axis=1)
 
 
+def _normal_ray_limits(origins, normals, segments, heights, tolerance):
+    """Shorten the normal rays before a wall, ignoring the intersection at their start."""
+    starts = segments[:, 0]
+    vectors = segments[:, 1] - starts
+    parallel_limit = 1e-12 * np.linalg.norm(vectors, axis=1)
+    limits = heights.copy()
+    for first in range(0, len(origins), 64):
+        selection = slice(first, first + 64)
+        direction = normals[selection, None, :]
+        offset = starts[None] - origins[selection, None, :]
+        det = direction[..., 0] * vectors[:, 1] - direction[..., 1] * vectors[:, 0]
+        regular = np.abs(det) > parallel_limit
+        safe_det = np.where(regular, det, 1.0)
+        along = (offset[..., 0] * vectors[:, 1] - offset[..., 1] * vectors[:, 0]) / safe_det
+        cross_normal = offset[..., 0] * direction[..., 1] - offset[..., 1] * direction[..., 0]
+        on_edge = cross_normal / safe_det
+        intersects = regular & (along > tolerance) & (on_edge >= -1e-12) & (on_edge <= 1 + 1e-12)
+        nearest = np.where(intersects, along, np.inf).min(axis=1)
+
+        # A grazing ray can overlap an edge without a unique intersection.
+        projection = np.sum(offset * direction, axis=2)
+        end_projection = projection + np.sum(vectors * direction, axis=2)
+        overlaps = (~regular & (np.abs(cross_normal) <= tolerance)
+                    & (np.maximum(projection, end_projection) > tolerance))
+        along_overlap = np.maximum(0.0, np.minimum(projection, end_projection))
+        nearest = np.minimum(nearest, np.where(overlaps, along_overlap, np.inf).min(axis=1))
+        limits[selection] = np.minimum(limits[selection], 0.9 * nearest)
+    return limits
+
+
+def _upper_refinement_points(elements, chord, height, size):
+    """Sample an exterior strip along normals to upper walls of elements 2 and later."""
+    if height <= 0.0 or size <= 0.0 or len(elements) < 2:
+        return np.empty((0, 2))
+    tolerance = 1e-10 * chord
+    step = max(size, 0.001 * chord)
+    contours = []
+    for element in elements:
+        contour = np.column_stack((element.x, element.y))
+        if not len(contour):
+            contours.append(contour)
+            continue
+        keep = np.r_[True, np.linalg.norm(np.diff(contour, axis=0), axis=1) > tolerance]
+        contour = contour[keep]
+        if np.linalg.norm(contour[-1] - contour[0]) <= tolerance:
+            contour = contour[:-1]
+        if len(contour) >= 3:
+            local = contour - contour[0]
+            following = np.roll(local, -1, axis=0)
+            if np.sum(local[:, 0] * following[:, 1] - local[:, 1] * following[:, 0]) < 0:
+                contour = np.r_[contour[:1], contour[:0:-1]]
+        contours.append(contour)
+    walls = [
+        np.stack((p, np.roll(p, -1, axis=0)), axis=1)
+        for p in contours if len(p) >= 3
+    ]
+    if not walls:
+        return np.empty((0, 2))
+    segments = np.concatenate(walls)
+
+    strips = []
+    for contour in contours[1:]:
+        if len(contour) < 3:
+            continue
+        # Follow the upper side from the aftmost vertex to the leading edge.
+        tail = int(np.argmax(contour[:, 0]))
+        nose = int(np.argmin(contour[:, 0]))
+        upper = np.roll(contour, -tail, axis=0)[:(nose - tail) % len(contour) + 1]
+        arc = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(upper, axis=0), axis=1))]
+        length = arc[-1]
+        if length <= tolerance:
+            continue
+        count = int(np.clip(np.ceil(length / step), 2, 512))
+        intervals = np.linspace(0.0, length, count + 1)
+        middle = 0.5 * (intervals[:-1] + intervals[1:])
+        ends = np.column_stack([np.interp(intervals, arc, axis) for axis in upper.T])
+        origins = np.column_stack([np.interp(middle, arc, axis) for axis in upper.T])
+        direction = np.diff(ends, axis=0)
+        norm = np.linalg.norm(direction, axis=1)
+        valid = norm > tolerance
+        normals = np.column_stack((direction[valid, 1], -direction[valid, 0])) / norm[valid, None]
+        origins, middle = origins[valid], middle[valid]
+        fraction = np.minimum(1.0, np.minimum(middle, length - middle) / (0.12 * length))
+        heights = height * fraction**2 * (3.0 - 2.0 * fraction)
+        limits = _normal_ray_limits(origins, normals, segments, heights, tolerance)
+        valid = limits > tolerance
+        if not valid.any():
+            continue
+        origins, normals, limits = origins[valid], normals[valid], limits[valid]
+        rows = np.clip(np.ceil(limits / step), 1, 64).astype(int)
+        row = np.arange(rows.max())
+        distance = limits[:, None] * (row + 0.5) / rows[:, None]
+        grid = origins[:, None, :] + normals[:, None, :] * distance[:, :, None]
+        strips.append(grid[row < rows[:, None]])
+    return np.concatenate(strips) if strips else np.empty((0, 2))
+
+
 def _ratio_for(h1, t, n):
     """q: h1·(qⁿ − 1)/(q − 1) = t (сумма n слоёв с первым h1 равна t)."""
     if abs(h1 * n - t) < 1e-12 * t:
@@ -228,7 +325,7 @@ def _ratio_for(h1, t, n):
 
 
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
-            smooth=None, wake_h1_growth=None):
+            smooth=None, wake_h1_growth=None, corner_repair=False):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у кромки над разрезом — вогнутый угол)."""
     xx, yy = np.asarray(x, float), np.asarray(y, float)
@@ -236,6 +333,36 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
         xx, yy = xx[:-1], yy[:-1]
     if 0.5 * np.sum(xx * np.roll(yy, -1) - np.roll(xx, -1) * yy) < 0:
         xx, yy = np.r_[xx[:1], xx[1:][::-1]], np.r_[yy[:1], yy[1:][::-1]]
+    closed_error = None
+
+    def annotated(block):
+        if closed_error:
+            block["closed_wall_fallback"] = closed_error
+        return block
+
+    if _closed_wall_needed(xx, yy):
+        # Finite/concave trailing ends have no single sharp wake origin. Keep
+        # their complete wall, including the cove, rather than straightening it
+        # or extruding a sharp C-cut from one of its lips.
+        from ._cblock_closed import closed_block
+        try:
+            return closed_block(xx, yy, h0, ratio, t, smin, obstacles)
+        except (ValueError, RuntimeError) as error:
+            # A measured contour can have microscopic segments where a uniform
+            # ring cannot fit. Retain the previous C-block before resorting to
+            # the existing gmsh-layer fallback; record that choice explicitly.
+            closed_error = str(error)
+            if corner_repair:
+                # A tiny measured straight segment can make the old layer
+                # thickness floor reject a valid corner. Retry with local
+                # arclength grading before the smoothed C-cut fallback.
+                try:
+                    block = closed_block(xx, yy, h0, ratio, t, smin, obstacles, robust=True)
+                    block["corner_repaired"] = True
+                    block["previous_closed_failure"] = closed_error
+                    return block
+                except (ValueError, RuntimeError):
+                    pass  # Actual curvature/clearance failures keep the original fallback.
     Pb = _find_base(xx, yy)
     if wake_len <= 0 or (Pb is not None and np.hypot(*(Pb[0] - Pb[-1])) > 2e-4 * float(np.ptp(xx))):
         # wake_len ≤ 0 — без блока следа (сгущение по следу выключено): короткий разрез
@@ -244,7 +371,7 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
         from . import _cblock_slot
         b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles)
         b["out_size"] = _matched_sizes(b["nodes"], b["quads"], b["outline"])
-        return b
+        return annotated(b)
     err = None
     for sm in ((smooth,) if smooth is not None else (10, 30, 60, 120, 250)):
         try:
@@ -256,14 +383,45 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
                 from . import _cblock_slot
                 b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles)
                 b["out_size"] = _matched_sizes(b["nodes"], b["quads"], b["outline"])
-                return b
+                return annotated(b)
             b["smooth"] = sm
-            return b
+            return annotated(b)
         except BlockError as e:
             err = e
             if "вывернулся" not in str(e):
                 raise
     raise err
+
+
+def _closed_wall_needed(x, y):
+    """Distinguish a single sharp trailing tip from blunt ends and cove lips.
+
+    The old straight-base heuristic ignores bases wider than 5% chord and can
+    also accept a curved base that its strip then straightens. A closed block
+    needs neither shortcut. This predicate leaves the ordinary sharp C-grid
+    path intact and does not depend on where the first input vertex lies.
+    """
+    P = np.column_stack([x, y])
+    chord = float(np.ptp(P[:, 0]))
+    if len(P) < 4 or chord <= 0:
+        return False
+    d = np.roll(P, -1, axis=0) - P
+    lengths = np.linalg.norm(d, axis=1)
+    if np.any(lengths <= 1e-14 * chord):
+        return False             # existing validation/fallback reports invalid input
+    tangent = d / lengths[:, None]
+    previous = np.roll(tangent, 1, axis=0)
+    turn = np.arctan2(previous[:, 0] * tangent[:, 1] - previous[:, 1] * tangent[:, 0],
+                      np.sum(previous * tangent, axis=1))
+    aft = P[:, 0] >= P[:, 0].max() - 0.10 * chord
+    corners = np.flatnonzero(aft & (turn > np.radians(40.0)))
+    if len(corners) >= 2:
+        positions = P[corners]
+        if np.max(np.linalg.norm(positions[:, None] - positions[None, :], axis=2)) > 2e-4 * chord:
+            return True
+    # A rounded/finite end at the aftmost vertex has no sharp Kutta tip.
+    tip = int(np.argmax(P[:, 0]))
+    return bool(abs(turn[tip]) < np.radians(40.0))
 
 
 def _layers_z(h1, T, n):
@@ -539,11 +697,12 @@ def _crosses(A, B):
 
 
 def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes, wake_size, smin, growth,
-                      wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None):
+                      wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None, corner_repair=False,
+                      capture_layers=False, wake_band=None, upper_zone=None):
     # wake_len — длина блока следа в хордах (0 — без блока следа, только короткий разрез)
     """Сетка: С-блоки у элементов + треугольники gmsh снаружи (см. описание модуля)."""
     import gmsh
-    from .rans_mesh import _connectivity
+    from .rans_mesh import _add_upper_size_field, _connectivity, _wake_size_field
     polys = []
     for e in elements:
         x, y = np.asarray(e.x, float), np.asarray(e.y, float)
@@ -555,7 +714,8 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
         for i, e in enumerate(elements):
             obst = np.concatenate([p for k, p in enumerate(polys) if k != i]) if len(elements) > 1 else []
             blocks.append(c_block(e.x, e.y, h0, ratio, t, smin, scale[i] * wake_len * chord, obst,
-                                  wake_size * chord, fd, wake_h1_growth=wake_h1_growth))
+                                  wake_size * chord, fd, wake_h1_growth=wake_h1_growth,
+                                  corner_repair=corner_repair))
         # контуры блоков не должны пересекаться: блок следа, задевший соседа, — короче
         outl = [b["nodes"][b["outline"]] for b in blocks]
         clash = set()
@@ -628,11 +788,11 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
             geo.synchronize()
             for c in out_curves:
                 gmsh.model.mesh.setTransfiniteCurve(c, 2)
-            fw = gmsh.model.mesh.field.add("Distance")
-            gmsh.model.mesh.field.setNumbers(fw, "PointsList", wl)
-            fwm = gmsh.model.mesh.field.add("MathEval")
-            gmsh.model.mesh.field.setString(fwm, "F", f"{wake_size * chord} + 0.3*F{fw}")
-            fields.append(fwm)
+            fields.append(_wake_size_field(gmsh, wl, wake_size * chord, wake_band))
+        if upper_zone is not None:
+            fields.append(_add_upper_size_field(gmsh, upper_zone))
+            for c in out_curves:
+                gmsh.model.mesh.setTransfiniteCurve(c, 2)
         fmin = gmsh.model.mesh.field.add("Min")
         gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
         gmsh.model.mesh.field.setAsBackgroundMesh(fmin)
@@ -667,6 +827,7 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
     for bi, b in enumerate(blocks):
         nodes.append(b["nodes"])
         cells += [list(q + off) for q in b["quads"]]
+        cells += [list(q + off) for q in b.get("triangles", ())]
         for a, c in b["wall"]:
             wall_edges[(min(a, c) + off, max(a, c) + off)] = bi
         off += len(b["nodes"])
@@ -679,9 +840,28 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
     gmap = np.where(dmin < tol, out_ids[which], -1)
     new = gmap < 0
     gmap[new] = off + np.arange(new.sum())
-    if (~new).sum() != len(out_ids):
+    if ((~new).sum() != len(out_ids)
+            or len(np.unique(gmap[~new])) != len(out_ids)):
         raise BlockError("узлы на границе блока не совпали с треугольной сеткой")
     allnodes = np.vstack([bn, gnodes[new]])
     cells += [list(gmap[tr]) for tr in tris]
     far_edges = {tuple(sorted(gmap[e])) for e in far_e}
-    return _connectivity(allnodes, cells, wall_edges, far_edges, elements)
+    mesh = _connectivity(allnodes, cells, wall_edges, far_edges, elements)
+    mesh.closed_wall_blocks = [i for i, b in enumerate(blocks) if b.get("closed_wall")]
+    mesh.closed_wall_fallbacks = {i: b["closed_wall_fallback"] for i, b in enumerate(blocks)
+                                 if b.get("closed_wall_fallback")}
+    mesh.corner_repair_blocks = [i for i,b in enumerate(blocks) if b.get("corner_repaired")]
+    mesh.corner_repair_stats = {i: b["stats"] for i,b in enumerate(blocks) if b.get("corner_repaired")}
+    if capture_layers:
+        from ._structured_layers import capture_layer_blocks
+        captured=[]
+        node_offset=cell_offset=0
+        for body,b in enumerate(blocks):
+            for patch in capture_layer_blocks(b):
+                patch=dict(patch,node_ids=patch['node_ids']+node_offset,
+                           cell_ids=patch['cell_ids']+cell_offset,body=body)
+                captured.append(patch)
+            node_offset+=len(b['nodes'])
+            cell_offset+=len(b['quads'])+len(b.get('triangles',()))
+        mesh.seed_logical_blocks=captured
+    return mesh

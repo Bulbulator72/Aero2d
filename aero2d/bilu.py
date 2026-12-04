@@ -11,7 +11,7 @@ import numpy as np
 
 
 class BlockILU0:
-    def __init__(self, n, rows, cols, k=5, perm=None, fill=0):
+    def __init__(self, n, rows, cols, k=5, perm=None, fill=0, _pattern_only=False):
         """Структура: n блочных строк, ненулевые блоки (rows[e], cols[e]) —
         без повторов, диагональ обязательна. perm — новый порядок строк
         (perm[новый] = старый); по умолчанию — обратный Катхилл–Макки.
@@ -24,6 +24,11 @@ class BlockILU0:
         if perm is None:
             G = sp.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
             perm = reverse_cuthill_mckee((G + G.T).tocsr(), symmetric_mode=True)
+        if _pattern_only:
+            perm = np.asarray(perm)
+            if (n < 1 or perm.shape != (n,) or not np.issubdtype(perm.dtype, np.integer)
+                    or not np.array_equal(np.sort(perm), np.arange(n))):
+                raise ValueError("native ILU requires a valid row permutation")
         inv = np.empty(n, int)
         inv[perm] = np.arange(n)
         self.n, self.k, self.perm, self.iperm = n, k, perm, inv
@@ -46,6 +51,14 @@ class BlockILU0:
         self.r, self.c = r, c
         nnz = len(r)
         self.diag = np.searchsorted(key, np.arange(n, dtype=np.int64) * (n + 1))
+        if _pattern_only:
+            expected = np.arange(n, dtype=np.int64) * (n + 1)
+            if np.any(self.diag >= nnz) or np.any(key[self.diag] != expected):
+                raise ValueError("native ILU requires all diagonal blocks")
+            self.perm = np.ascontiguousarray(perm, dtype=np.int64)
+            self.row_ptr = np.searchsorted(r, np.arange(n + 1)).astype(np.int64)
+            self.B = None
+            return
         low = np.where(c < r)[0]
         up = np.where(c > r)[0]
         start = np.searchsorted(r, np.arange(n))
@@ -164,6 +177,33 @@ class BlockILU0:
         out[self.perm] = x
         return out.ravel()
 
+
+class NativeBlockILU(BlockILU0):
+    """FP64-факторизация и треугольное решение прямо по блокам CSR."""
+    native = True
+
+    def __init__(self, n, rows, cols, k=5, perm=None, fill=0):
+        from ._native_cpu import get_native
+        self._kernels = get_native()
+        if self._kernels is None or not 1 <= k <= 7:
+            raise RuntimeError("native CPU ILU is unavailable")
+        super().__init__(n, rows, cols, k, perm, fill, _pattern_only=True)
+
+    def factor(self, blocks):
+        self.B, self.invU = self._kernels.factor(self, blocks)
+        return self
+
+    def solve(self, b):
+        return self._kernels.solve(self, b)
+
+
+def block_ilu_type(k, native=False):
+    """Подходящая реализация с запасным вариантом при недоступности модуля."""
+    if native and 1 <= k <= 7:
+        from ._native_cpu import get_native
+        if get_native() is not None:
+            return NativeBlockILU
+    return BlockILU0
 
 
 def nested_dissection(n, rows, cols, leaf=200):

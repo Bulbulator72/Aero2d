@@ -1115,12 +1115,18 @@ class MultiViscousSolver(ViscousSolver):
             cd += cd_e
             tau = cf * ue**2
             cdf_e = 0.0
+            friction_x = friction_y = friction_moment = 0.0
             for sts, sgn in ((self.st_up_el[e], -1.0), (self.st_lo_el[e], 1.0)):
                 nodes = self.node[sts] - self.offs[e]
                 for i in range(1, len(sts)):
                     p = min(nodes[i - 1], nodes[i])
                     proj = sgn * (G["tx"][p] * np.cos(a) + G["ty"][p] * np.sin(a))
-                    cdf_e += 0.5 * (tau[sts[i - 1]] + tau[sts[i]]) * L[p] * proj / c
+                    traction = 0.5 * (tau[sts[i - 1]] + tau[sts[i]]) * L[p]
+                    cdf_e += traction * proj / c
+                    tx, ty = traction * sgn * G['tx'][p], traction * sgn * G['ty'][p]
+                    friction_x += tx
+                    friction_y += ty
+                    friction_moment += (0.5 * (y[p] + y[p+1]) - yr) * tx - (0.5 * (x[p] + x[p+1]) - xr) * ty
             cdf += cdf_e
             xtr = []
             for sts in (self.st_up_el[e], self.st_lo_el[e]):
@@ -1145,6 +1151,7 @@ class MultiViscousSolver(ViscousSolver):
             gi = g_inv[self.offs[e]:self.offs[e + 1]]
             els.append(dict(x=x, y=y, cp=cp, cp_inv=karman_tsien(1 - gi**2, self.mach), ue=ge,
                             cl=fy * np.cos(a) - fx * np.sin(a), cd=cd_e, cm=m,
+                            wall_shear_load=(friction_x, friction_y, friction_moment, xr, yr),
                             xtr_u=xtr[0], xtr_l=xtr[1], side=side))
         cl = FY * np.cos(a) - FX * np.sin(a)
         return MultiViscousResult(alpha, self.re, float(cl), float(cd), float(cdf), float(cd - cdf),

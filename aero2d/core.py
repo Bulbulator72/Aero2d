@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+import copy
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
@@ -42,6 +43,89 @@ class Polar:
     chord_ref: float = 1.0                 # опорная хорда: Cl = L′/(q∞·c), Cm = M′/(q∞·c²); Re — по ней
     xref: tuple = (0.25, 0.0)              # точка приведения момента
     elem: list | None = None               # по углам: [(Cl, Cd) каждого элемента] (механизация)
+    hinge_moments: tuple | None = None     # ось, хорда органа и Ch по углам
+
+
+def _hinge_key(hinge):
+    return (hinge['name'], hinge['body'], tuple(hinge['axis']), hinge['chord'],
+            None if hinge.get('direction') is None else tuple(hinge['direction']))
+
+
+def hinge_signature(ctx_or_specs=None):
+    """Detect changes of the axes or loaded bodies when reusing a polar."""
+    specs = ctx_or_specs
+    if isinstance(specs, dict):
+        specs = (specs.get('solver_opts', specs) or {}).get('hinges')
+    return tuple(_hinge_key(spec) for spec in (specs or ()))
+
+
+def _hinge_specs(specs, element_count, *, whole_element=False):
+    out = []
+    for spec in specs or ():
+        try:
+            name, body = str(spec['name']).strip(), spec['body']
+            axis, chord = np.asarray(spec['axis'], float), float(spec['chord'])
+            direction = spec.get('direction')
+            if (not name or not isinstance(body, (int, np.integer)) or not 0 <= body < element_count
+                    or axis.shape != (2,) or not np.isfinite(axis).all()
+                    or not np.isfinite(chord) or chord <= 0):
+                raise ValueError
+            if direction is not None:
+                direction = np.asarray(direction, float)
+                if (whole_element or direction.shape != (2,) or not np.isfinite(direction).all()
+                        or not np.any(direction)):
+                    raise ValueError
+                direction = tuple(map(float, direction))
+        except (ValueError, KeyError, TypeError, OverflowError):
+            raise ValueError('Проверьте номер элемента, координаты оси и положительную хорду органа управления.') from None
+        out.append(dict(name=name, body=int(body), axis=tuple(map(float, axis)), chord=chord, direction=direction))
+    if len(set(hinge_signature(out))) != len(out):
+        raise ValueError('Одна и та же ось шарнира задана дважды.')
+    return tuple(out)
+
+
+def control_hinges(control):
+    """Axis and downstream half-plane of a built-in sealed control surface."""
+    if not control:
+        return ()
+    angle = np.radians(control['deflection'])
+    return (dict(name='Руль', body=0, axis=tuple(map(float, control['hinge'])),
+                 chord=1. - control['x_hinge'], direction=(float(np.cos(angle)), float(-np.sin(angle)))),)
+
+
+def _legacy_hinge_series(control, ch):
+    return tuple(dict(spec, ch=ch) for spec in control_hinges(control)) or None
+
+
+def _hinge_series(specs, rows):
+    if not specs:
+        return None
+    values = np.asarray(rows, float).reshape(-1, len(specs))
+    return tuple(dict(spec, ch=values[:, i].copy()) for i, spec in enumerate(specs))
+
+
+def _hinge_notes(specs, loads):
+    if not specs:
+        return []
+    return [f'Шарнирные моменты вычислены по нагрузке на контур ({loads}). '
+            'Ch = M′ш/(q∞·c_орг²). Положительный Ch соответствует вращению по часовой стрелке '
+            'в плоскости профиля (x к задней кромке, y вверх). Координаты оси и хорда указаны в единицах геометрии.']
+
+
+def _element_hinge(spec, element):
+    """Clockwise moment of linear panel pressure and the optional wall shear."""
+    from .panel import panel_geometry
+
+    x, y, cp = (np.asarray(element[k]) for k in ('x', 'y', 'cp'))
+    xh, yh = spec['axis']
+    length, _, _, nx, ny = panel_geometry(x, y)
+    a = (x[:-1] - xh) * ny - (y[:-1] - yh) * nx
+    b = (x[1:] - xh) * ny - (y[1:] - yh) * nx
+    moment = np.sum(length * ((2*a + b)*cp[:-1] + (a + 2*b)*cp[1:]) / 6.)
+    if 'wall_shear_load' in element:
+        fx, fy, cm, xr, yr = element['wall_shear_load']
+        moment += cm + (xh - xr)*fy - (yh - yr)*fx
+    return float(moment / spec['chord']**2)
 
 
 def coef_note(p: "Polar") -> str:
@@ -64,6 +148,10 @@ def dimensional_forces(p: "Polar", rho: float, v: float, c_m: float, b_m: float 
     if p.elem is not None:
         out["elem_L"] = [None if e is None else [c[0] * q * s_ for c in e] for e in p.elem]
         out["elem_D"] = [None if e is None else [c[1] * q * s_ for c in e] for e in p.elem]
+    if p.hinge_moments:
+        out['hinge_M'] = [dict(name=series['name'], M=np.asarray(series['ch']) * q * b_m
+                              * (c_m * series['chord'] / p.chord_ref)**2)
+                         for series in p.hinge_moments]
     return out
 
 
@@ -179,18 +267,20 @@ def run_panel(af: Airfoil, alphas, mach: float, control=None) -> Polar:
         cl, ch = apply_gap(cl, ch, [sb.solve(float(a), mach).cl for a in alphas], control["gap"])
     return Polar(f"{af.name}, панели, M={mach:g}", "panel", mach, np.asarray(alphas, float),
                  cl, np.full(len(cl), np.nan), np.array(cm), ok, xs, cps, notes,
-                 ch=ch,
+                 ch=ch, hinge_moments=_legacy_hinge_series(control, ch),
                  field_ctx=dict(method="panel", airfoil=af, mach=mach, alpha=np.asarray(alphas, float)))
 
 
-def run_multi(elements, alphas, mach: float, name: str = "многоэлементный", chord=None) -> Polar:
+def run_multi(elements, alphas, mach: float, name: str = "многоэлементный", chord=None, *, hinges=None) -> Polar:
     """Невязкий расчёт многоэлементного профиля (предкрылок, закрылки)."""
     from .multi import MultiPanelSolver
     if mach >= 1:
         raise ValueError("Панельный метод с поправкой Кармана–Цяня применим только при M < 1")
+    hinges = _hinge_specs(hinges, len(elements), whole_element=True)
     ms = MultiPanelSolver(elements, chord=chord)
     cpstar = critical_cp(mach)
     cl, cm, ok, xs, cps, per = [], [], [], [], [], []
+    hinge_rows = []
     for a in alphas:
         r = ms.solve(float(a), mach)
         cl.append(r.cl); cm.append(r.cm)
@@ -199,6 +289,8 @@ def run_multi(elements, alphas, mach: float, name: str = "многоэлемен
         xs.append(np.concatenate([np.append(e["x"], np.nan) for e in r.elements]))
         cps.append(np.concatenate([np.append(e["cp"], np.nan) for e in r.elements]))
         per.append([e["cl"] for e in r.elements])
+        if hinges:
+            hinge_rows.append([_element_hinge(spec, r.elements[spec['body']]) for spec in hinges])
     per = np.array(per)
     notes = [f"Многоэлементный профиль, {len(elements)} элемента(ов); опорная хорда {ms.chord:.3f} "
              "(для закрылка из профиля — хорда исходного профиля, для файла — габарит). Расчёт НЕВЯЗКИЙ: пограничные слои, следы элементов "
@@ -209,10 +301,12 @@ def run_multi(elements, alphas, mach: float, name: str = "многоэлемен
                  f"{a:g}°: " + ", ".join(f"{c:.3f}" for c in row) for a, row in zip(alphas, per))]
     if mach > 0 and not all(ok):
         notes.append("Есть точки со сверхзвуковой зоной (Cp < Cp*): поправка Кармана–Цяня там неточна.")
+    notes += _hinge_notes(hinges, 'давление')
     return Polar(f"{name}, панели, M={mach:g}", "multi", mach, np.asarray(alphas, float), np.array(cl),
                  np.full(len(cl), np.nan), np.array(cm), np.array(ok), xs, cps, notes,
                  chord_ref=float(ms.chord), xref=tuple(float(v) for v in ms.xref),
                  elem=[[(float(c), np.nan) for c in row] for row in per],
+                 hinge_moments=_hinge_series(hinges, hinge_rows),
                  field_ctx=dict(method="multi", elements=elements, mach=mach, chord=chord,
                                 alpha=np.asarray(alphas, float)))
 
@@ -407,22 +501,23 @@ def _viscous_polar(af, alphas, res, mach, re, ncrit, xtr, control, nproc, cl_bas
                  cdf=np.array([r.cdf for r in res]),
                  xtr_u=np.array([r.xtr_u for r in res]), xtr_l=np.array([r.xtr_l for r in res]),
                  bl=[r.side for r in res], cp_inv=[r.cp_inv for r in res],
-                 ch=ch,
+                 ch=ch, hinge_moments=_legacy_hinge_series(control, ch),
                  field_ctx=dict(method="viscous", airfoil=af, re=re, ncrit=ncrit, mach=mach, xtr=xtr,
                                 alpha=alphas, states=[r.state for r in res],
                                 n_panels=[getattr(r, "n_panels", 160) for r in res]))
 
 
 def run_multi_viscous(elements, alphas, mach: float, re: float, ncrit: float = 9.0, xtr=(1.0, 1.0),
-                      callback=None, name: str = "многоэлементный", chord=None, workers=None) -> Polar:
+                      callback=None, name: str = "многоэлементный", chord=None, workers=None, *, hinges=None) -> Polar:
     """Вязкий расчёт многоэлементного профиля (mviscous.py). Принудительный
     переход xtr (доля хорды по x) задаётся для основного (самого длинного)
     элемента; верх закрылков — турбулентный от носка (mviscous.default_transition)."""
-    return run_multi_viscous_batch(elements, alphas, mach, [re], ncrit, xtr, callback, name, chord, workers)[0]
+    return run_multi_viscous_batch(elements, alphas, mach, [re], ncrit, xtr, callback, name, chord, workers,
+                                   hinges=hinges)[0]
 
 
 def run_multi_viscous_batch(elements, alphas, mach: float, re_list, ncrit: float = 9.0, xtr=(1.0, 1.0),
-                            callback=None, name: str = "многоэлементный", chord=None, workers=None):
+                            callback=None, name: str = "многоэлементный", chord=None, workers=None, *, hinges=None):
     from .mviscous import default_transition
     re_list = [float(r) for r in np.atleast_1d(re_list)]
     for re in re_list:
@@ -430,12 +525,14 @@ def run_multi_viscous_batch(elements, alphas, mach: float, re_list, ncrit: float
             raise ValueError("Число Рейнольдса должно быть в диапазоне 1e4…1e9")
     if mach >= 0.6:
         raise ValueError("Вязкий расчёт механизации — при M < 0,6")
+    hinges = _hinge_specs(hinges, len(elements), whole_element=True)
     chords = [float(np.max(e.x) - np.min(e.x)) for e in elements]
     imain = int(np.argmax(chords))
     xt = default_transition(elements, xtr)
     npn = [max(80, int(round(180 * c / max(chords) / 20)) * 20) for c in chords]
     if not chord:
         chord = float(max(np.max(e.x) for e in elements) - min(np.min(e.x) for e in elements))
+    xref = (float(min(np.min(e.x) for e in elements)) + 0.25 * chord, 0.)
     # холодный старт механизации дорогой (1–6 мин) — куски по α не короче 3 точек
     alphas, results, nproc = _run_parallel(
         "multi", lambda re, al: (elements, re, al, ncrit, mach, xt, chord, npn), alphas, re_list, workers, 3,
@@ -457,6 +554,8 @@ def run_multi_viscous_batch(elements, alphas, mach: float, re_list, ncrit: float
         xs = [np.concatenate([np.append(e["x"], np.nan) for e in r.elements]) for r in res]
         cps = [np.concatenate([np.append(e["cp"], np.nan) for e in r.elements]) for r in res]
         cpi = [np.concatenate([np.append(e["cp_inv"], np.nan) for e in r.elements]) for r in res]
+        hinge_rows = [[_element_hinge(spec, r.elements[spec['body']]) for spec in hinges] for r in res]
+        notes += _hinge_notes(hinges, 'давление и трение')
         out.append(Polar(f"{name}, вязкий, Re={re:.3g}, M={mach:g}", "multi_viscous", mach, alphas,
                          np.array([r.cl for r in res]), np.array([r.cd for r in res]),
                          np.array([r.cm for r in res]), ok, xs, cps, notes, re=re,
@@ -465,7 +564,7 @@ def run_multi_viscous_batch(elements, alphas, mach: float, re_list, ncrit: float
                          xtr_l=np.array([r.elements[imain]["xtr_l"] for r in res]),
                          bl=[r.elements[imain]["side"] for r in res], cp_inv=cpi,
                          chord_ref=float(chord),
-                         xref=(float(min(np.min(e.x) for e in elements)) + 0.25 * chord, 0.0),
+                         xref=xref, hinge_moments=_hinge_series(hinges, hinge_rows),
                          elem=[[(float(e["cl"]), float(e.get("cd", np.nan))) for e in r.elements] for r in res],
                          field_ctx=dict(method="multi_viscous", elements=elements, mach=mach, chord=chord,
                                         alpha=alphas, re=re, ncrit=ncrit, xtr=xt, n_panels=npn,
@@ -473,23 +572,86 @@ def run_multi_viscous_batch(elements, alphas, mach: float, re_list, ncrit: float
     return out
 
 
+SST_INLET_KEYS = ("sst_tu_percent", "sst_viscosity_ratio", "sst_sustaining")
+
+
+def sst_inlet_signature(options_or_ctx=None):
+    """Physical inlet identity for polar reuse; absent keys mean accepted defaults."""
+    raw = options_or_ctx or {}
+    options = raw.get("solver_opts", raw)
+    tu, ratio = options.get("sst_tu_percent"), options.get("sst_viscosity_ratio")
+    sustaining = options.get("sst_sustaining", True)
+    if (tu is None) != (ratio is None):
+        raise ValueError("Для SST нужны оба значения: Tu, % и μt/μ")
+    if tu is not None:
+        from .sst_inlet import sst_inlet_coefficients
+        sst_inlet_coefficients(tu, ratio, 1.0)   # validate without a mesh or dimensional scales
+        return float(tu), float(ratio), bool(sustaining), None, None
+    return None, None, bool(sustaining), float(options.get("sst_k_inf_rel", 1e-6)), float(options.get("sst_omega_inf_rel", 5.0))
+
+
+def sst_resume_options(ctx, overrides=None):
+    """Continue the selected polar's physical inlet, preserving numerical overrides."""
+    saved = copy.deepcopy(ctx.get("solver_opts", {}))
+    result = copy.deepcopy(saved)
+    result.update(copy.deepcopy(overrides or {}))
+    model = ctx.get("turb_model", saved.get("turb_model", "sa"))
+    result["turb_model"] = model
+    if model == "sst":
+        result["sst_prod"] = saved.get("sst_prod", ctx.get("sst_prod") or "V")
+        for key, default in zip(SST_INLET_KEYS, (None, None, True)):
+            result[key] = saved.get(key, default)
+        for key in ("sst_k_inf_rel", "sst_omega_inf_rel"):
+            result.pop(key, None)
+            if key in saved:
+                result[key] = saved[key]
+    else:
+        for key in SST_INLET_KEYS:
+            result.pop(key, None)
+    return result
+
+
+def sst_inlet_description(options, reynolds):
+    """Resolved dimensionless quantities, also written into saved sessions."""
+    tu, ratio, sustaining, k_relative, omega_relative = sst_inlet_signature(options)
+    explicit = tu is not None
+    if explicit:
+        from .sst_inlet import sst_inlet_coefficients
+        k_relative, omega_relative = sst_inlet_coefficients(tu, ratio, reynolds)
+    else:
+        tu = 100.0 * np.sqrt(2.0 * k_relative / 3.0)
+        ratio = k_relative * reynolds / omega_relative
+    return dict(explicit=explicit, tu_percent=float(tu), viscosity_ratio=float(ratio),
+                k_relative=float(k_relative), omega_relative=float(omega_relative),
+                sustaining=sustaining, production=str((options or {}).get("sst_prod", "V")).upper())
+
+
 def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 250,
              name: str | None = None, chord=None, mesh=None, mesh_opts=None, conv=None,
              control=None, workers: int = 1, init=None, rref=None, solver_opts=None,
-             coarse_start="auto", seeds=None) -> Polar:
+             coarse_start="auto", seeds=None, *, hinges=None) -> Polar:
     """RANS (Навье–Стокс + Спаларт–Аллмарас, полностью турбулентный) для профиля
     или механизации (список элементов). Медленно, но описывает отрыв и слияние
     следов в щелях — для Cl_max механизации. callback(text, fraction) -> True для остановки.
     mesh — готовая сетка (иначе строится по mesh_opts: rans_mesh.MeshOptions);
     conv — rans.Convergence; control — rans.RansControl (монитор итераций, «следующий угол»)."""
-    try:
-        import gmsh  # noqa: F401
-    except (ImportError, OSError) as e:
-        raise ValueError("Для RANS нужен генератор сеток gmsh: pip install gmsh (в офлайн-комплекте "
-                         "ставится файлом 2_install_WINDOWS_cpu.bat; в Linux/WSL ещё нужны библиотеки "
-                         f"libGLU, libXcursor, libXft, libXinerama). Ошибка: {e}") from None
-    from .rans import mesh_for, rans_polar
+    needs_coarse = ((coarse_start is True or (coarse_start == "auto" and mesh is not None
+                                             and mesh.n_cells > 20000)) and not init and not seeds)
+    if mesh is None or needs_coarse:
+        try:
+            import gmsh  # noqa: F401
+        except (ImportError, OSError) as e:
+            raise ValueError("Для построения сетки RANS нужен gmsh. В офлайн-комплекте он устанавливается "
+                             f"через 2_install_WINDOWS_cpu.bat. Ошибка загрузки gmsh — {e}") from None
+    from .rans import Convergence, mesh_for, rans_polar
     elements = af if isinstance(af, list) else [af]
+    solver_opts = dict(solver_opts or {})
+    criteria = conv if conv is not None else solver_opts.get("conv", Convergence())
+    conv_snapshot = asdict(criteria) if isinstance(criteria, Convergence) else None
+    stored = solver_opts.pop('hinges', ())
+    hinges = _hinge_specs(stored if hinges is None else hinges, len(elements))
+    if hinges:
+        solver_opts['hinges'] = hinges
     if not 1e5 <= re <= 1e9:
         raise ValueError("RANS — при Re от 1e5 до 1e9 (модель полностью турбулентная)")
     if mach >= 0.9:
@@ -505,6 +667,8 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     if (solver_opts or {}).get("xtr_source") == "viscous" and callback:
         callback("Точки перехода — вязким методом…", 0.0)
     solver_opts = viscous_transition_opts(elements, alphas, re, mach, solver_opts)
+    inlet = (sst_inlet_description(solver_opts, re)
+             if (solver_opts or {}).get("turb_model") == "sst" else None)
     if mesh is None:
         if callback:
             callback("Построение сетки (gmsh)…", 0.0)
@@ -566,8 +730,12 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     else:
         tr_txt = "; пограничный слой турбулентный от носка (переход не моделируется). "
     if tm == "sst":
-        tr_txt = ("; модель турбулентности k-ω SST (Menter, вариант NASA SST-V с поддерживающими членами)"
-                  + tr_txt)
+        if inlet["production"] == "V" and inlet["sustaining"]:
+            tr_txt = ("; модель турбулентности k-ω SST (Menter, вариант NASA SST-V с поддерживающими членами)" + tr_txt)
+        else:
+            production = {"S": "по деформации", "V": "по завихренности", "KL": "Като–Лаундер"}.get(inlet["production"], inlet["production"])
+            support = "с поддерживающими членами SST-sust" if inlet["sustaining"] else "без поддерживающих членов"
+            tr_txt = f"; модель k-ω SST: порождение {production}, {support}" + tr_txt
     notes = [f"RANS: уравнения Навье–Стокса, осреднённые по Рейнольдсу, модель турбулентности "
              f"Спаларта–Аллмараса" + (" с поправкой Спаларта–Шура на вращение и кривизну линий тока (SA-RC)"
                                       if tm == "sa-rc" else "") + tr_txt +
@@ -575,6 +743,12 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
              "Проверка: NACA 0012 (NASA TMR) и GA(W)-1 + закрылок Фаулера (CR-2443) — в README."]
     if m_note:
         notes.append(m_note)
+    if inlet is not None and (inlet["explicit"] or not inlet["sustaining"]):
+        notes.append(f"Набегающая турбулентность SST: Tu={inlet['tu_percent']:g} %, μt/μ={inlet['viscosity_ratio']:g} "
+                     f"(отношение, не проценты); k∞/U∞²={inlet['k_relative']:.12g}, "
+                     f"ω∞c/U∞={inlet['omega_relative']:.12g}. "
+                     + ("Поддерживающие члены SST-sust включены." if inlet["sustaining"] else
+                        "Поддерживающие члены выключены: параметры могут затухать между границей и профилем."))
     if not done.all():
         notes.append("Расчёт остановлен: часть углов не посчитана.")
     big = (coarse_start is True or (coarse_start == "auto" and mesh.n_cells > 20000)) and not init
@@ -592,6 +766,11 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     if len(elements) > 1:
         notes.append("Cl по элементам: " + "; ".join(
             f"{r.alpha:g}°: " + ", ".join(f"{e['cl']:.3f}" for e in r.elements) for r in res if r))
+    hinge_rows = [r.hinge_moments if r is not None else [nan] * len(hinges) for r in res] if hinges else []
+    notes += _hinge_notes(hinges, 'давление и трение')
+    if any(spec['direction'] is not None for spec in hinges):
+        notes.append('У руля в общем контуре учитывается поверхность за осью. '
+                     'Щель и носок с компенсацией можно учесть раздельными физическими контурами.')
     nm = name or (elements[0].name if len(elements) == 1 else "многоэлементный")
     tname = {"sa": "SA", "sa-rc": "SA-RC", "sa-aft": "SA-AFT"}.get(tm, tm.upper())
     if tm == "sst":
@@ -603,14 +782,19 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     xs_ = np.concatenate([e.x for e in elements])
     xr_ = (float(xs_.min()) + 0.25 * chord, 0.0)
     elem = [None if r is None else [(float(e["cl"]), float(e["cd"])) for e in r.elements] for r in res]
-    return Polar(f"{nm}, RANS-{tname}, Re={re:.3g}, M={mach:g}", "rans", mach, alphas, cl, cd, cm, ok,
+    inlet_label = (f", Tu={inlet['tu_percent']:g}%, μt/μ={inlet['viscosity_ratio']:g}, "
+                   + ("sust" if inlet['sustaining'] else "decay")) if inlet is not None and (inlet['explicit'] or not inlet['sustaining']) else ""
+    return Polar(f"{nm}, RANS-{tname}, Re={re:.3g}, M={mach:g}" + inlet_label, "rans", mach, alphas, cl, cd, cm, ok,
                  xs_all, cps_all, notes, re=re, cdf=cdf, chord_ref=float(chord), xref=xr_,
                  elem=(elem if len(elements) > 1 else None),
+                 hinge_moments=_hinge_series(hinges, hinge_rows),
                  xtr_u=xtr_u if np.isfinite(xtr_u).any() else None,
                  xtr_l=xtr_l if np.isfinite(xtr_l).any() else None,
                  field_ctx=dict(method="rans", mesh=mesh, elements=elements, mach=mach, re=re, chord=chord,
+                                mesh_opts=copy.deepcopy(getattr(mesh, "mesh_opts", None)), conv=conv_snapshot,
                                 turb_model=tm, transition=bool((solver_opts or {}).get("lam_xtr_table")),
                                 sst_prod=str((solver_opts or {}).get("sst_prod", "V")).upper() if tm == "sst" else None,
+                                solver_opts=copy.deepcopy(solver_opts or {}), sst_inlet=inlet,
                                 alpha=alphas, states=[r.state if r else None for r in res],
                                 history=[r.history if r else None for r in res]))
 
@@ -646,41 +830,54 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
     от ближайшего посчитанного. Возвращает новую поляру (прежняя не меняется)."""
     import copy
     ctx = p.field_ctx
-    if not ctx or ctx.get("method") != "rans":
-        raise ValueError("Досчитать можно только поляру RANS этого сеанса")
+    if not ctx or ctx.get("method") != "rans" or ctx.get("mesh") is None:
+        raise ValueError("Для продолжения нужна поляра RANS с сохранённой рабочей сеткой")
     alphas = np.asarray(p.alpha, float)
     idx = [k for k in range(len(alphas)) if not (only_bad and p.ok[k])]
     if not idx:
         raise ValueError("Все углы этой поляры уже сошлись")
     have = [k for k in range(len(alphas)) if ctx["states"][k] is not None]
-    if not have:
-        raise ValueError("В поляре нет ни одного посчитанного угла")
     init = {}
-    for j, k in enumerate(idx):
-        src = k if ctx["states"][k] is not None else min(have, key=lambda h: abs(alphas[h] - alphas[k]))
-        init[j] = ctx["states"][src]
+    if have:
+        for j, k in enumerate(idx):
+            src = k if ctx["states"][k] is not None else min(have, key=lambda h: abs(alphas[h] - alphas[k]))
+            init[j] = ctx["states"][src]
+    if conv is None and ctx.get("conv") is not None:
+        from .rans import Convergence
+        conv = Convergence(**ctx["conv"])
     rref = max([H.get("rref", 0.0) for H in ctx["history"] if H] or [0.0]) or None
     q = run_rans(ctx["elements"], alphas[idx], p.mach, p.re, callback, max_iter, chord=ctx["chord"],
                  mesh=ctx["mesh"], conv=conv, control=control, workers=workers, init=init, rref=rref,
-                 solver_opts=solver_opts)
+                 coarse_start=False,
+                 solver_opts=sst_resume_options(ctx, solver_opts),
+                 hinges=ctx.get('solver_opts', {}).get('hinges', ()))
+    # При остановке часть запрошенных углов могла не начаться.
+    finished = [j for j, state in enumerate(q.field_ctx["states"]) if state is not None]
+    updated = [idx[j] for j in finished]
     out = copy.copy(p)
     out.label = p.label if p.label.endswith("(досчитано)") else p.label + " (досчитано)"
-    for name in ("cl", "cd", "cm", "cdf", "ok"):
-        arr = np.array(getattr(p, name), copy=True)
-        arr[idx] = getattr(q, name)
+    for name in ("cl", "cd", "cm", "cdf", "ok", "xtr_u", "xtr_l"):
+        new_values = getattr(q, name)
+        if new_values is None:
+            continue
+        old_values = getattr(p, name)
+        arr = np.array(old_values, copy=True) if old_values is not None else np.full(len(alphas), np.nan)
+        arr[updated] = np.asarray(new_values)[finished]
         setattr(out, name, arr)
-    for name in ("xtr_u", "xtr_l"):
-        if getattr(q, name) is not None:
-            arr = (np.array(getattr(p, name), float, copy=True) if getattr(p, name) is not None
-                   else np.full(len(alphas), np.nan))
-            arr[idx] = getattr(q, name)
-            setattr(out, name, arr)
+    series_by_axis = {_hinge_key(s): s for s in p.hinge_moments or ()}
+    for series in q.hinge_moments or ():
+        key = _hinge_key(series)
+        old_series = series_by_axis.get(key)
+        values = (np.asarray(old_series['ch']).copy() if old_series is not None
+                  else np.full(len(alphas), np.nan))
+        values[updated] = series['ch'][finished]
+        series_by_axis[key] = dict(series, ch=values)
+    out.hinge_moments = tuple(series_by_axis.values()) or None
     out.cp_x, out.cp = list(p.cp_x), list(p.cp)
     states, hist = list(ctx["states"]), list(ctx["history"])
-    for j, k in enumerate(idx):
+    for j, k in zip(finished, updated):
         out.cp_x[k], out.cp[k] = q.cp_x[j], q.cp[j]
-        if q.field_ctx["states"][j] is not None:
-            states[k] = q.field_ctx["states"][j]
+        states[k] = q.field_ctx["states"][j]
         Hn, Ho = q.field_ctx["history"][j], hist[k]
         if Hn is not None and Ho is not None and len(Ho["it"]):
             off = int(Ho["it"][-1])
@@ -693,12 +890,16 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
             hist[k] = H
         elif Hn is not None:
             hist[k] = Hn
-    out.field_ctx = dict(ctx, states=states, history=hist)
+    out.field_ctx = dict(ctx, states=states, history=hist,
+                         conv=q.field_ctx.get("conv", ctx.get("conv")),
+                         solver_opts=q.field_ctx.get("solver_opts", {}),
+                         sst_inlet=q.field_ctx.get("sst_inlet", ctx.get("sst_inlet")))
     out.field_ctx.pop("_tri", None)
     out.field_ctx.pop("_interp", None)
     out.field_ctx.pop("_walls", None)
-    out.notes = list(p.notes) + [f"Досчитано: α = {', '.join(f'{a:g}' for a in alphas[idx])}° — каждый угол "
-                                 "продолжен со своего решения на той же сетке."] + \
+    resumed = (f"Расчёт на сохранённой сетке продолжен для α = {', '.join(f'{a:g}' for a in alphas[updated])}°."
+               if updated else "Расчёт остановлен до получения нового поля.")
+    out.notes = list(p.notes) + [resumed] + \
         [n for n in q.notes if n.startswith("Итог") or n.startswith("Не сошлись")]
     return out
 
@@ -734,7 +935,7 @@ def run_rans_unsteady(ctx: dict, k: int, t_end: float = 4.0, steps_per_chord: in
     xs = np.concatenate([e.x for e in elements])
     xr = (float(xs.min()) + 0.25 * ctx["chord"], 0.0)
     s = RansSolver(ctx["mesh"], ctx["mach"], ctx["re"], chord=ctx["chord"], xref=xr)
-    for k_, v_ in (solver_opts or {}).items():
+    for k_, v_ in sst_resume_options(ctx, solver_opts).items():
         setattr(s, k_, v_)
     if Q0 is not None and Q0.shape[1] != s.nv:
         Q0 = np.asarray(Q0)[:, :s.nv] if Q0.shape[1] > s.nv else \
@@ -765,19 +966,33 @@ class _Stop(Exception):
 
 
 def save_csv(polars, path):
+    polars = list(polars)
+    axes = {}
+    legacy = None
+    for p in polars:
+        for series in p.hinge_moments or ():
+            key = _hinge_key(series)
+            name, body, (x, y), chord, direction = key
+            region = '' if direction is None else f', δ={np.degrees(np.arctan2(-direction[1], direction[0])):.8g}°'
+            axes[key] = f'Ch {name} (элемент {body+1}, x={x:.12g}, y={y:.12g}, c={chord:.12g}{region})'
+        if p.ch is not None and not p.hinge_moments:
+            legacy = 'Ch руля (прежний расчёт)'
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["расчёт", "метод", "M", "Re", "alpha", "Cl", "Cd", "Cdf", "Cm",
-                    "xtr_верх", "xtr_низ", "надёжно"])
+                    "xtr_верх", "xtr_низ", "надёжно", *axes.values()] + ([legacy] if legacy else []))
         f6 = lambda v: "" if v is None or not np.isfinite(v) else f"{v:.6f}"
         for p in polars:
+            hinge_values = {_hinge_key(s): s['ch'] for s in p.hinge_moments or ()}
             for k in range(len(p.alpha)):
                 w.writerow([p.label, p.method, f"{p.mach:g}",
                             "" if not np.isfinite(p.re) else f"{p.re:.4g}", f"{p.alpha[k]:g}",
                             f6(p.cl[k]), f6(p.cd[k]), f6(None if p.cdf is None else p.cdf[k]),
                             f6(p.cm[k]), f6(None if p.xtr_u is None else p.xtr_u[k]),
                             f6(None if p.xtr_l is None else p.xtr_l[k]),
-                            "да" if p.ok[k] else "нет"])
+                            "да" if p.ok[k] else "нет",
+                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in axes)]
+                           + ([f6(p.ch[k]) if p.ch is not None and not p.hinge_moments else ''] if legacy else []))
 
 
 # ----------------------------------------------------------------------------
@@ -801,6 +1016,8 @@ def take_angles(p: Polar, idx) -> Polar:
     idx = [int(k) for k in idx]
     n = len(p.alpha)
     q = copy.copy(p)
+    if p.hinge_moments:
+        q.hinge_moments = tuple(dict(series, ch=np.asarray(series['ch'])[idx]) for series in p.hinge_moments)
     for name in _ANGLE_ARRAYS:
         v = getattr(p, name)
         if v is not None:
@@ -816,6 +1033,13 @@ def take_angles(p: Polar, idx) -> Polar:
         for name in _CTX_LISTS:
             if name in ctx and ctx[name] is not None and len(ctx[name]) == n:
                 ctx[name] = [ctx[name][k] for k in idx]
+        # Single-element viscous solutions can use a different panel count at
+        # each angle. Keep it aligned with the saved state used by compute_field.
+        # For multi_viscous n_panels describes elements, not angles.
+        if ctx.get("method") == "viscous" and ctx.get("n_panels") is not None:
+            panels = ctx["n_panels"]
+            if len(panels) == n:
+                ctx["n_panels"] = [panels[k] for k in idx]
         q.field_ctx = ctx
     q.notes = list(p.notes)
     return q
@@ -838,11 +1062,21 @@ def merge_polars(old: Polar, new: Polar) -> Polar:
     """Объединение двух поляр одного расчёта (новые углы RANS на той же сетке): углы обеих,
     по возрастанию α; при совпадении угла берётся новый результат. Подпись — как у old."""
     import copy
+    co, cn = old.field_ctx or {}, new.field_ctx or {}
+    if (co.get("turb_model") == "sst" and cn.get("turb_model") == "sst"
+            and sst_inlet_signature(co) != sst_inlet_signature(cn)):
+        raise ValueError("Нельзя объединить поляры с разными условиями турбулентности SST")
     a_old, a_new = np.asarray(old.alpha, float), np.asarray(new.alpha, float)
     keep_old = [k for k in range(len(a_old)) if not np.any(np.abs(a_new - a_old[k]) < 1e-9)]
     o, w = take_angles(old, keep_old), new
     no, nw = len(o.alpha), len(w.alpha)
     q = copy.copy(old)
+    old_hinges = {_hinge_key(s): s for s in o.hinge_moments or ()}
+    new_hinges = {_hinge_key(s): s for s in w.hinge_moments or ()}
+    q.hinge_moments = tuple(
+        dict(spec, ch=np.concatenate((old_hinges[key]['ch'] if key in old_hinges else np.full(no, np.nan),
+                                     new_hinges[key]['ch'] if key in new_hinges else np.full(nw, np.nan))))
+        for key, spec in (old_hinges | new_hinges).items()) or None
     for name in _ANGLE_ARRAYS:
         u, v = getattr(o, name), getattr(w, name)
         if u is None and v is None:
@@ -888,8 +1122,7 @@ SESSION_EXT = ".a2d"
 
 
 def _session_snapshot(polars):
-    """Копии поляр для записи: без кэшей поля течения (ключи «_…»), решения RANS — float32
-    (вдвое меньше файл; как начальное поле этого достаточно)."""
+    """Копии поляр без кэшей поля течения. Активные точки RANS сохраняются в FP64."""
     import copy
     out = []
     for p in polars:
@@ -897,7 +1130,8 @@ def _session_snapshot(polars):
         if p.field_ctx is not None:
             ctx = {k: v for k, v in p.field_ctx.items() if not str(k).startswith("_")}
             if ctx.get("method") == "rans" and ctx.get("states") is not None:
-                ctx["states"] = [None if s is None else np.asarray(s, np.float32) for s in ctx["states"]]
+                ctx["states"] = [None if s is None else np.asarray(s, np.float32 if ok else np.float64)
+                                 for s, ok in zip(ctx["states"], p.ok, strict=True)]
             q.field_ctx = ctx
         out.append(q)
     return out

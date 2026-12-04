@@ -14,6 +14,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+ALL_QUAD_GENERATION = 2
+STRUCTURED_GENERATION = 1
+ICEM_GENERATION = 2
+OGRID_GENERATION = 2
+OGRID_DETERMINANT_LIMIT = .6
+
 
 @dataclass
 class Mesh:
@@ -54,6 +60,8 @@ class MeshOptions:
                    от угла расчёта не зависит: поляра и отдельная точка считаются
                    на одной и той же сетке);
     wake_size    — размер ячеек на линии следа; wake_length — длина сгущения за кромкой;
+    wake_half_width — полуширина сгущения внешней сетки С-блока за последней кромкой,
+                   доли хорды (0 — прежнее сгущение по линиям);
     far_radius   — радиус внешней границы, хорд; far_size — размер ячеек на ней, хорд."""
     yplus: float = 1.0
     ratio: float = 1.2
@@ -80,23 +88,120 @@ class MeshOptions:
     tr_alphas: tuple = ()
     tr_ds: float = 0.001
     tr_width: float = 0.1
+    all_quad: bool = False         # отдельный экспериментальный генератор, все ячейки четырёхугольные
+    structured: bool = False       # отдельная многоблочная сетка с настоящими логическими индексами
+    structured_subdivisions: int = 2
+    icem: bool = False            # автоматическое построение крупных согласованных блоков
+    ogrid: bool = False           # автоматическое построение O-блоков вокруг элементов
+    ogrid_wake: bool = False      # компактная раскладка O-блоков с полосой следа закрылка
+    cgrid_reference: bool = False # отдельная C-сетка по статье NLR 7301, шаг стенки 1e-6 c
+    wake_half_width: float = 0.0
+    upper_refine_height: float = 0.0  # полоса вдоль нормалей к верхним сторонам элементов 2+, доли хорды
+    upper_refine_size: float = 0.003  # целевой шаг внешних ячеек в полосе, доли хорды
+
+
+def _point_size_field(gmsh, points, expression):
+    field = gmsh.model.mesh.field
+    distance = field.add("Distance")
+    field.setNumbers(distance, "PointsList", points)
+    ramp = field.add("MathEval")
+    field.setString(ramp, "F", expression.format(d=f"F{distance}"))
+    return ramp
+
+
+def _wake_size_field(gmsh, points, size, band):
+    """Поле размера внешних треугольников по расстоянию до линий следа."""
+    offset = "{d}"
+    if band is not None:
+        start, end, half_width = band
+        # У концов полосы уменьшать ширину непрерывно, до прежнего размера.
+        width = f"Max(0, Min({half_width}, Min(x-({start}), ({end})-x)))"
+        offset = f"Max(0, {{d}}-({width}))"
+    return _point_size_field(gmsh, points, f"{size} + 0.3*{offset}")
+
+
+def _add_upper_size_field(gmsh, upper_zone):
+    """Сгущение у точек вдоль нормалей с плавным укрупнением за пределами полосы."""
+    points, height, size = upper_zone
+    geo = gmsh.model.geo
+    tags = [geo.addPoint(x, y, 0, size) for x, y in points]
+    geo.synchronize()
+    return _point_size_field(gmsh, tags, f"{size} + 0.3*{{d}} + {{d}}*{{d}}/{height}")
 
 
 def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=None,
                far_radius=50.0, far_size=8.0, surf_ratio=1.0, wakes=None, wake_size=0.01,
                slot_size=None, verbose=False, growth=0.25, cblock=True, wake_block=1.0,
-               wake_h1_growth=None):
+               wake_h1_growth=None, all_quad=False, _corner_repair=False,
+               structured=False, structured_subdivisions=2, _capture_layers=False, icem=False, ogrid=False,
+               ogrid_wake=False, cgrid_reference=False, wake_half_width=0.0,
+               upper_refine_height=0.0, upper_refine_size=0.003):
     """elements — список Airfoil (обход: ЗК → верх → носок → низ → ЗК), в общей
     системе координат; Re — по хорде chord. Первый шаг у стенки — по оценке
     y⁺ = yplus для турбулентной пластины (Cf ≈ 0,026 Re^(−1/7)).
     wakes — список ломаных (x, y) линий следа для сгущения; wake_block — длина блока
     четырёхугольников вдоль следа, хорд (0 — без него: короткий разрез у кромки).
+    wake_half_width — полуширина полосы вокруг линий следа во внешней области С-блока, хорд.
+    upper_refine_height, upper_refine_size — высота и размер внешних ячеек в полосе над
+    элементами 2 и далее, хорд (высота 0 — выключено).
     wake_h1_growth — рост первой ячейки у разреза следа на столбец (None — по y⁺: 1,15 при
     y⁺ ≥ 1, иначе выключен). За кромкой стенки нет, а высота ~h0 тянулась далеко по следу:
     ν̃ на оси следа неустойчив, и на сетках y⁺ 1–2 Cl NACA 0012 (α 10°) был 1,064 или
     расчёт не сходился; с ростом 1,15 — 1,086–1,089 (эталон 1,0909) за ~52 итерации.
     На сетках y⁺ ≤ 0,5 рост, наоборот, мешает (не сходится и за 1500 итераций), а без
     него они сходятся: Cl 1,0895 (0,5) и 1,0911 (0,25). Проверка 2026-11-06."""
+    if cgrid_reference:
+        if ogrid_wake:
+            raise ValueError('Сетка: выберите один генератор — C-grid по статье или O-grid со следом')
+        ogrid = True
+    if ogrid_wake and not ogrid:
+        raise ValueError('Сетка: блок следа требует режима O-grid со следом')
+    if icem or ogrid:
+        if all_quad or structured or (icem and ogrid):
+            raise ValueError("Сетка: выберите один генератор автоматического blocking")
+        if ogrid:
+            from .icem_ogrid import build_ogrid_mesh as build_blocking
+        else:
+            from .icem_mesh import build_icem_mesh as build_blocking
+        wake_options = dict(wake_layout=True) if ogrid_wake else {}
+        if cgrid_reference:
+            wake_options['reference_layout'] = True
+        return build_blocking(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
+            bl_thickness=bl_thickness, far_radius=far_radius, far_size=far_size,
+            surf_ratio=surf_ratio, wakes=wakes, wake_size=wake_size, slot_size=slot_size,
+            verbose=verbose, growth=growth, wake_block=wake_block, wake_h1_growth=wake_h1_growth, **wake_options)
+    if structured:
+        if all_quad:
+            raise ValueError("Сетка: выберите один генератор — all-quad или структурированный")
+        from .structured_mesh import build_structured_mesh
+        return build_structured_mesh(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
+            bl_thickness=bl_thickness, far_radius=far_radius, far_size=far_size,
+            surf_ratio=surf_ratio, wakes=wakes, wake_size=wake_size, slot_size=slot_size,
+            verbose=verbose, growth=growth, wake_block=wake_block, wake_h1_growth=wake_h1_growth,
+            subdivisions=structured_subdivisions)
+    if all_quad:
+        # Отдельная ветка: старые генераторы и их параметры не изменяются.
+        # Общие середины рёбер дают конформную all-quad сетку. Исходный
+        # первый слой вдвое выше: после разбиения получаем запрошенный h0.
+        from .allquad import subdivide_to_quads
+        seed = build_mesh(elements, chord=chord, re=re, yplus=2 * yplus, ratio=ratio,
+                          bl_thickness=bl_thickness, far_radius=far_radius, far_size=2 * far_size,
+                          surf_ratio=2 * surf_ratio, wakes=wakes, wake_size=2 * wake_size,
+                          slot_size=2 * (0.004 * chord if slot_size is None else slot_size),
+                          verbose=verbose, growth=2 * growth, cblock=True, wake_block=wake_block,
+                          wake_h1_growth=((1.15 if yplus >= 0.99 else 0.0) if wake_h1_growth is None
+                                          else wake_h1_growth), all_quad=False, _corner_repair=True)
+        m = subdivide_to_quads(seed, elements)
+        m.generator = "All-quad: четырёхугольники во всей области (эксп.)"
+        m.all_quad = True
+        m.all_quad_generation = ALL_QUAD_GENERATION
+        m.quality_singular_points = []  # качество проверяется по всем ячейкам, без исключений у ЗК
+        m.all_quad_seed_generator = getattr(seed, "generator", "")
+        m.all_quad_corner_repair_blocks = list(getattr(seed, "corner_repair_blocks", []))
+        m.all_quad_corner_repair_stats = dict(getattr(seed, "corner_repair_stats", {}))
+        cf = 0.026 * re ** (-1 / 7)
+        m.all_quad_requested_h0 = yplus * chord / (re * np.sqrt(cf / 2))
+        return m
     import gmsh
     cf = 0.026 * re ** (-1 / 7)
     h0 = yplus * chord / (re * np.sqrt(cf / 2))
@@ -117,17 +222,42 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
             # на четырёхугольниках (NACA 0012, α = 10°, Re 6e6: Cl 1,0693 → 1,0902 при эталоне
             # NASA 1,0909); качество сетки почти то же (Quality ≥ 0,6, VC ≈ 5)
             bl_thickness = 0.02 * chord
+    band = None
+    if cblock and wakes and wake_block > 0.0:
+        if not np.isfinite(wake_half_width) or wake_half_width < 0.0:
+            raise ValueError("Сетка: полуширина сгущения должна быть конечной и неотрицательной")
+        if wake_half_width > 0.0:
+            start = max(float(np.max(e.x)) for e in elements)
+            band = (start, start + wake_block * chord, wake_half_width * chord)
     fallback = ""
+    upper_zone = None
     if cblock:
         # основной вариант — С-блоки (без веера в острой кромке, см. cblock.py)
-        from .cblock import build_cblock_mesh
+        from .cblock import _upper_refinement_points, build_cblock_mesh
+        if len(elements) > 1:
+            if not np.isfinite(upper_refine_height) or upper_refine_height < 0:
+                raise ValueError("Сетка: высота сгущения над закрылками должна быть конечной и неотрицательной")
+            if upper_refine_height > 0:
+                if not np.isfinite(upper_refine_size) or upper_refine_size <= 0:
+                    raise ValueError("Сетка: размер ячеек над закрылками должен быть конечным и положительным")
+                height, size = upper_refine_height * chord, upper_refine_size * chord
+                points = _upper_refinement_points(elements, chord, height, size)
+                distance = np.hypot(points[:, 0] - 0.5 * chord, points[:, 1])
+                points = points[distance < far_radius * chord]
+                if len(points):
+                    upper_zone = (points, height, size)
         try:
             m = build_cblock_mesh(elements, chord, h0, ratio, bl_thickness, far_radius, far_size, wakes,
                                   wake_size, 0.004 * chord if slot_size is None else slot_size, growth,
                                   wake_len=wake_block, verbose=verbose,
                                   wake_h1_growth=(1.15 if yplus >= 0.99 else 0.0) if wake_h1_growth is None
-                                  else wake_h1_growth)
+                                  else wake_h1_growth, corner_repair=_corner_repair,
+                                  capture_layers=_capture_layers, wake_band=band, upper_zone=upper_zone)
             m.generator = "С-блок у каждого элемента + треугольники"
+            if getattr(m, "closed_wall_blocks", None):
+                m.generator += f"; замкнутый слой у тупых кромок/выемок: {len(m.closed_wall_blocks)}"
+            if getattr(m, "closed_wall_fallbacks", None):
+                m.generator += f"; прежний С-блок сохранён у элементов: {len(m.closed_wall_fallbacks)}"
             return m
         except Exception as e:                         # noqa: BLE001 — запасной вариант ниже
             fallback = str(e) or type(e).__name__
@@ -237,11 +367,10 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
             # повторная синхронизация сбрасывает разбиение стенки — задать заново
             # (иначе каждый отрезок контура делился ещё на несколько)
             wall_divisions()
-            fw = gmsh.model.mesh.field.add("Distance")
-            gmsh.model.mesh.field.setNumbers(fw, "PointsList", wpts)
-            fwm = gmsh.model.mesh.field.add("MathEval")
-            gmsh.model.mesh.field.setString(fwm, "F", f"{wake_size * chord} + 0.3*F{fw}")
-            fields.append(fwm)
+            fields.append(_wake_size_field(gmsh, wpts, wake_size * chord, band))
+        if upper_zone is not None:
+            fields.append(_add_upper_size_field(gmsh, upper_zone))
+            wall_divisions()
         fmin = gmsh.model.mesh.field.add("Min")
         gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
         gmsh.model.mesh.field.setAsBackgroundMesh(fmin)
@@ -305,6 +434,8 @@ def _connectivity(nodes, cells, wall_edges, far_edges, elements):
             a, b = c[i], c[(i + 1) % n]
             key = (min(a, b), max(a, b))
             if key in edges:
+                if edges[key][1] >= 0:
+                    raise RuntimeError("у ребра сетки больше двух соседних ячеек")
                 edges[key][1] = k
             else:
                 edges[key] = [k, -1, a, b]          # a→b — обход левой ячейки (против часовой)
@@ -427,11 +558,23 @@ QUALITY_NORMS = {
 }
 
 
+def quality_norms(mesh: Mesh | None = None) -> dict:
+    """Display norms for this generator; legacy mesh thresholds stay unchanged."""
+    norms = QUALITY_NORMS.copy()
+    if getattr(mesh, "icem", False) and getattr(mesh, "icem_generation", 0) >= 2:
+        norms["quality"] = (0.5, 0.5, True)
+    if getattr(mesh, "ogrid", False) and getattr(mesh, "ogrid_generation", 0) >= OGRID_GENERATION:
+        norms["det"] = (OGRID_DETERMINANT_LIMIT, OGRID_DETERMINANT_LIMIT, True)
+    return norms
+
+
 def quality_summary(mesh: Mesh, cq: dict | None = None, singular=None) -> list:
     """Сводка качества по показателям: худшее значение и где оно, норма, число ячеек
     хуже нормы «хорошо», оценка "ok" / "warn" / "bad". singular — точки (x, y),
     около которых худшая ячейка неизбежна (вершина веера у острой задней кромки)."""
     cq = cq or cell_quality(mesh)
+    if getattr(mesh, "icem", False) and getattr(mesh, "icem_generation", 0) >= 2:
+        singular = None
     near = np.zeros(mesh.n_cells, bool)
     for p in (singular if singular is not None else []):
         near |= np.hypot(mesh.centroid[:, 0] - p[0], mesh.centroid[:, 1] - p[1]) < 2e-3
@@ -441,7 +584,7 @@ def quality_summary(mesh: Mesh, cq: dict | None = None, singular=None) -> list:
             return "ok"
         return "warn" if ((w >= ok) if higher else (w <= ok)) else "bad"
     out = []
-    for key, (good, ok, higher) in QUALITY_NORMS.items():
+    for key, (good, ok, higher) in quality_norms(mesh).items():
         v = cq[key]
         i = int(np.argmin(v) if higher else np.argmax(v))
         w = float(v[i])

@@ -1,0 +1,26 @@
+{
+  "abi": 1,
+  "source_sha256": "2f76f52fb404e9466c2d6b8dbd09e54f4b71fe3e43a344777ba17ff8221dde7e",
+  "binary_sha256": "5d604f49c3cff0e7b8e1226dc68b8f23b26e3ae0c67689d6926623de585f4bb7",
+  "target": "windows",
+  "architecture": "x86-64 baseline (no AVX requirement)",
+  "compiler": "x86_64-w64-mingw32-gcc-posix (GCC) 14-posix",
+  "flags": [
+    "-B/tmp/aero2d-mingw/usr/bin/",
+    "-O3",
+    "-std=c99",
+    "-shared",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-ffp-contract=off",
+    "-fno-fast-math",
+    "-fno-stack-protector",
+    "-nostdlib",
+    "-Wl,--entry,0",
+    "-Wl,--no-insert-timestamp",
+    "-Wl,--image-base,0x32b2e0000"
+  ],
+  "external_runtime_required": false,
+  "exact_rebuild": true,
+  "optimization": "block-major triangular solve; per-component summation order preserved"
+}

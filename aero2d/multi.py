@@ -238,7 +238,15 @@ FLAP_TYPES = {
 }
 
 
-def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_side: int = 80):
+def _model_hinge(name, x, y, axis_index, opposite_index):
+    """Read the placed rotation center and local reference length before repaneling."""
+    axis = (float(x[axis_index]), float(y[axis_index]))
+    chord = float(np.hypot(x[opposite_index] - axis[0], y[opposite_index] - axis[1]))
+    return dict(name=f"{name} (модельная ось)", axis=axis, chord=chord, direction=None)
+
+
+def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_side: int = 80,
+             *, with_hinges=False):
     """Механизация из одного профиля (хорда 1). Все размеры — доли хорды,
     углы — градусы (закрылок/дефлектор — вниз, предкрылок — носком вниз).
 
@@ -252,12 +260,12 @@ def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_
       double  — дефлектор + основной закрылок, каждый со своими зазором,
                 перекрытием (относительно кромки впереди стоящего элемента) и углом.
     slat = dict(chord=0.15, deflection=20, gap=0.02, overlap=0.01)
-    Возвращает список элементов (спереди назад)."""
+    Возвращает список элементов (спереди назад). При with_hinges=True возвращает
+    пару из списка элементов и описаний модельных осей. Оси заданы после
+    установки элементов в общую систему координат, длина — от носка до кромки."""
     fu, fl = _surfaces(af)
-    names = []
     # --- основная часть
     x_le_main = 0.0
-    slat_el = None
     if slat:
         cs = slat.get("chord", 0.15)
         x_le_main = 0.35 * cs
@@ -284,6 +292,7 @@ def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_
     else:
         mx, my = _segment(fu, fl, x_le_main, 1.0, round_le=bool(slat))
     els = [Airfoil(mx, my, af.name + " — основная часть")]
+    hinges = [None]
     bodies = [(mx, my)]
     te = np.array([mx[0], my[0]])
     # --- закрылки
@@ -292,19 +301,25 @@ def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_
         if ftype == "double":
             vc = flap.get("vane_chord", 0.4 * flap["chord"])
             vx, vy = _segment(fu, fl, x_cut - 0.03, x_cut + vc, te_taper=0.6)
-            vx, vy = _rotate(vx, vy, vx.min(), vy[np.argmin(vx)], flap.get("vane_deflection", 15.0))
+            pivot = int(np.argmin(vx))
+            vx, vy = _rotate(vx, vy, vx.min(), vy[pivot], flap.get("vane_deflection", 15.0))
             vx, vy = _place_behind(vx, vy, bodies, te, flap.get("vane_gap", 0.015),
                                    flap.get("vane_overlap", 0.0))
             els.append(Airfoil(vx, vy, af.name + f" — дефлектор {flap.get('vane_deflection', 15):g}°"))
+            if with_hinges:
+                hinges.append(_model_hinge("Дефлектор", vx, vy, pivot, 0))
             bodies.append((vx, vy))
             te = np.array([vx[0], vy[0]])
             fx, fy = _segment(fu, fl, x_cut + vc - 0.02, 1.0)
         else:
             fx, fy = _segment(fu, fl, x_cut - 0.03, 1.0)
-        fx, fy = _rotate(fx, fy, fx.min(), fy[np.argmin(fx)], flap.get("deflection", 20.0))
+        pivot = int(np.argmin(fx))
+        fx, fy = _rotate(fx, fy, fx.min(), fy[pivot], flap.get("deflection", 20.0))
         fx, fy = _place_behind(fx, fy, bodies, te, flap.get("gap", 0.015), flap.get("overlap", 0.0))
         nm = {"slotted": "закрылок", "fowler": "закрылок Фаулера", "double": "закрылок"}[ftype]
         els.append(Airfoil(fx, fy, af.name + f" — {nm} {flap.get('deflection', 20):g}°"))
+        if with_hinges:
+            hinges.append(_model_hinge(nm[0].upper() + nm[1:], fx, fy, pivot, 0))
     # --- предкрылок
     if slat:
         cs = slat.get("chord", 0.15)
@@ -314,14 +329,19 @@ def highlift(af: Airfoil, flap: dict | None = None, slat: dict | None = None, n_
         lo = lo * (1 - w) + (up - 0.002 * (1 - w)) * w
         lo[-1] = up[-1]
         sx, sy = _contour(t, up, lo)
+        nose = int(np.argmin(sx)) if with_hinges else None
         sx, sy = _rotate(sx, sy, sx.max(), sy[0], -slat.get("deflection", 20.0))
         sx, sy = _place_ahead(sx, sy, (mx, my), slat.get("gap", 0.02), slat.get("overlap", 0.01))
         els.insert(0, Airfoil(sx, sy, af.name + f" — предкрылок {slat.get('deflection', 20):g}°"))
+        if with_hinges:
+            hinges.insert(0, _model_hinge("Предкрылок", sx, sy, 0, nose))
     out = []
     for e in els:
         nn = n_side if "основная" in e.name else max(n_side // 2, 40)
         r = repanel(e, nn, keep_frame=True)
         out.append(Airfoil(r.x, r.y, e.name))
+    if with_hinges:
+        return out, tuple(dict(h, body=i) for i, h in enumerate(hinges) if h is not None)
     return out
 
 

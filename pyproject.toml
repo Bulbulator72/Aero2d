@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "aero2d"
 version = "0.1.0"
@@ -9,6 +13,12 @@ dependencies = ["numpy>=1.24", "scipy>=1.10", "matplotlib>=3.7", "jax>=0.4.30"]
 gpu = ["jax[cuda12]>=0.4.30"]
 test = ["pytest>=7"]
 rans = ["gmsh>=4.11"]
+
+[tool.setuptools]
+packages = ["aero2d"]
+
+[tool.setuptools.package-data]
+aero2d = ["data/airfoils/*.dat", "data/native/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,24 @@
+{
+  "abi": 1,
+  "source_sha256": "2f76f52fb404e9466c2d6b8dbd09e54f4b71fe3e43a344777ba17ff8221dde7e",
+  "binary_sha256": "d5a2517c61fb6199c6c2cc386167d7dba3f6ffccc34a8c24b86228a2f7432f7c",
+  "target": "linux",
+  "architecture": "x86-64 baseline (no AVX requirement)",
+  "compiler": "cc (Debian 14.2.0-19) 14.2.0",
+  "flags": [
+    "-O3",
+    "-std=c99",
+    "-shared",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-ffp-contract=off",
+    "-fno-fast-math",
+    "-fno-stack-protector",
+    "-fPIC",
+    "-fvisibility=hidden",
+    "-Wl,--build-id=none"
+  ],
+  "external_runtime_required": "system C runtime",
+  "exact_rebuild": true,
+  "optimization": "block-major triangular solve; per-component summation order preserved"
+}
