@@ -25,7 +25,7 @@ def test_saved_residuals_show_numpy_cfl():
     assert angle["rn"] == [5.0, 3.0]
 
 
-@pytest.mark.parametrize("opts", [dict(yplus=0.25, ratio=1.15, wake_refine=False), None])
+@pytest.mark.parametrize("opts", [dict(yplus=0.25, ratio=1.15, bl_thickness=0.0, layer_count=12, wake_refine=False), None])
 def test_result_mesh_dialog_reads_saved_values_without_changing_inputs(monkeypatch, opts):
     app = gui.App.__new__(gui.App)
     mesh = SimpleNamespace(n_cells=150123, generator="С-блок")
@@ -46,6 +46,8 @@ def test_result_mesh_dialog_reads_saved_values_without_changing_inputs(monkeypat
     if opts:
         assert "y⁺ первой ячейки — 0.25" in message
         assert "рост высоты слоя — 1.15" in message
+        assert "Заданное число рядов у стенки — 12" in message
+        assert "толщина слоя четырёхуг." not in message
         assert "Сгущение по линиям следа — выключено" in message
     else:
         assert "Параметры построения в этом файле отсутствуют" in message

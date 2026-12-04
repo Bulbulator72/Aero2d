@@ -117,19 +117,26 @@ def _miter(P):
     return (before+normal)/denominator[:,None]
 
 
-def _layers(h0,T,n):
+def _layers(h0,T,n,*,expand=False):
     lo=np.ones(len(T));hi=np.full(len(T),4.)
+    if expand and n > 1:
+        beyond = T > h0 * (4. ** n - 1.) / 3.
+        hi[beyond] = (T[beyond] / h0) ** (1. / (n - 1))
     for _ in range(65):
         q=.5*(lo+hi)
-        total=h0*np.expm1(n*np.log(q))/np.expm1(np.log(q))
+        logarithm=np.log(q)
+        total=np.divide(h0*np.expm1(n*logarithm),np.expm1(logarithm),
+                        out=np.full(len(T),h0*n,dtype=float),where=q>1.)
         bigger=total>T
         hi=np.where(bigger,q,hi);lo=np.where(bigger,lo,q)
     q=.5*(lo+hi)
-    j=np.arange(n+1)
-    return h0*np.expm1(np.log(q)[:,None]*j)/np.expm1(np.log(q))[:,None]
+    j=np.arange(n+1,dtype=float)
+    logarithm=np.log(q)
+    return np.divide(h0*np.expm1(logarithm[:,None]*j),np.expm1(logarithm)[:,None],
+                     out=np.broadcast_to(h0*j,(len(T),len(j))).copy(),where=q[:,None]>1.)
 
 
-def _thickness(P,h0,t,n,obstacles,robust=False):
+def _thickness(P,h0,t,n,obstacles,robust=False,*,minimum=None):
     from aero2d.cblock import _seg_dist
     delta=np.roll(P,-1,axis=0)-P
     ds=np.linalg.norm(delta,axis=1)
@@ -138,12 +145,13 @@ def _thickness(P,h0,t,n,obstacles,robust=False):
     top=np.maximum(1.05*h0,1.15*spacing)
     q=(top/h0)**(1/max(n-1,1))
     desired=h0*np.expm1(n*np.log(q))/np.expm1(np.log(q))
+    minimum=1.025*n*h0 if minimum is None else minimum
     if robust:
         # Spacing is a target, not physical clearance. Its former 1.05*h0
         # terminal-height floor has mean <1.025*h0 and could reject a straight
         # microscopic segment even when there is ample space around the wall.
         # Apply this floor before the genuine curvature/obstacle restrictions.
-        desired=np.maximum(desired,1.025*n*h0)
+        desired=np.maximum(desired,minimum)
     T=np.minimum(float(t),desired)
     tangent=delta/ds[:,None]
     before=np.roll(tangent,1,axis=0)
@@ -154,7 +162,6 @@ def _thickness(P,h0,t,n,obstacles,robust=False):
     T=np.minimum(T,np.where(turn < -1e-4,.30*radius,np.inf))
     if len(obstacles):
         T=np.minimum(T,.30*_seg_dist(P,np.asarray(obstacles)))
-    minimum=1.025*n*h0
     if np.any(T < minimum):
         # First height/number of rows cannot fit; do not silently squash h0.
         raise ValueError('closed block: not enough clearance for requested first height and layer count')
@@ -206,12 +213,13 @@ def _graded_fan_wall(P,h0,smin,fan_turn):
     return np.asarray(points),np.asarray(coords),s
 
 
-def _refined_thickness(P,h0,n,inherited):
+def _refined_thickness(P,h0,n,inherited,*,minimum=None):
     ds=np.linalg.norm(np.roll(P,-1,axis=0)-P,axis=1)
     top=np.maximum(1.05*h0,1.15*np.minimum(ds,np.roll(ds,1)))
     q=(top/h0)**(1/max(n-1,1))
     desired=h0*np.expm1(n*np.log(q))/np.expm1(np.log(q))
-    T=np.maximum(1.015*n*h0,np.minimum(inherited,desired))
+    minimum=1.015*n*h0 if minimum is None else minimum
+    T=np.maximum(minimum,np.minimum(inherited,desired))
     for _ in range(len(P)):
         change=np.minimum(T,np.minimum(np.roll(T,1)+.12*np.roll(ds,1),np.roll(T,-1)+.12*ds))
         if np.max(np.abs(change-T))<1e-14:break
@@ -279,7 +287,8 @@ def _tri_stats(nodes,triangles):
     return dict(min_quality=float((sine/np.sin(np.pi/3)).min()),min_angle=float(angle.min()),folds=int(np.any(cross<=0,axis=1).sum()))
 
 
-def closed_block(x,y,h0,ratio,t,smin,obstacles=(),quality_min=.30,fan_turn=120.,fan_step=30.,robust=False):
+def closed_block(x,y,h0,ratio,t,smin,obstacles=(),quality_min=.30,fan_turn=120.,fan_step=30.,robust=False,
+                 *,layer_count=0):
     """Preserve a finite trailing wall and its first normal cell height.
 
     Outer thickness may shrink to fit a cove; h0 and the wall never move.
@@ -300,18 +309,22 @@ def closed_block(x,y,h0,ratio,t,smin,obstacles=(),quality_min=.30,fan_turn=120.,
     P,parameter,coarse_parameter=_graded_fan_wall(coarse,h0,smin,fan_turn);m=len(P)
     firstrow,base,first,last,sectors=_first_ring(P,h0,fan_turn,fan_step)
     e=len(firstrow)
-    n=max(2,int(np.ceil(np.log1p(t*(ratio-1)/h0)/np.log(ratio))))
+    n=layer_count or max(2,int(np.ceil(np.log1p(t*(ratio-1)/h0)/np.log(ratio))))
+    if layer_count and t < n*h0:
+        raise ValueError('заданное число рядов не помещается в толщину пристеночного слоя при данном y⁺')
+    minimum=min(t,1.025*n*h0) if layer_count else None
+    refined_minimum=min(t,1.015*n*h0) if layer_count else None
     error=None
     for scale in (1.,.75,.5,.35,.2):
         for smoothing in (0,2,5):
             try:
                 available=max(t*scale,1.03*n*h0)
-                if robust:
+                if robust or layer_count:
                     available=min(float(t),available)
-                coarse_T=_thickness(coarse,h0,available,n,obstacles,robust=robust)
+                coarse_T=_thickness(coarse,h0,available,n,obstacles,robust=robust,minimum=minimum)
                 inherited=np.interp(parameter,coarse_parameter,np.r_[coarse_T,coarse_T[:1]])
-                T=_refined_thickness(P,h0,n,inherited)
-                z=_layers(h0,T[base],n)
+                T=_refined_thickness(P,h0,n,inherited,minimum=refined_minimum)
+                z=_layers(h0,T[base],n,expand=bool(layer_count))
                 rows=[firstrow.copy()]
                 for k in range(2,n+1):
                     direction=_miter(rows[-1])

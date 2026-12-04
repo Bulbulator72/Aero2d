@@ -49,6 +49,71 @@ def test_structured_subdivisions_must_be_an_integer_in_the_supported_range(bad):
         controls("structured", bad).mesh_opts()
 
 
+@pytest.mark.parametrize("mode,count", [
+    (True, "2"), (False, "9"), ("all_quad", "4"), ("structured", "12"), ("icem", "8"),
+    ("ogrid", "3"), ("ogrid_wake", "4"),
+])
+def test_explicit_wall_rows_disable_total_thickness_and_change_the_mesh_signature(mode, count):
+    app = controls(mode, "3")
+    foil = naca4("0012", 25)
+    app.mesh_vars["bl_thickness"].set("0.013")
+    automatic = app.mesh_opts()
+    assert automatic.layer_count == 0 and automatic.bl_thickness == 0.013
+    app.mesh_vars["layer_count"].set(count)
+    app.mesh_vars["bl_thickness"].set("not a number")
+    manual = app.mesh_opts()
+    assert manual.layer_count == int(count) and manual.bl_thickness == 0
+    assert manual.ratio == automatic.ratio and manual.yplus == automatic.yplus
+    assert app._mesh_signature(foil, 1e6, 0., manual) != app._mesh_signature(foil, 1e6, 0., automatic)
+
+
+def test_wall_row_count_is_ignored_for_the_article_mesh():
+    app = controls("cgrid_reference")
+    app.mesh_vars["layer_count"].set("not a number")
+    app.mesh_vars["bl_thickness"].set("0.013")
+    opts = app.mesh_opts()
+    assert opts.layer_count == 0 and opts.bl_thickness == 0.013
+
+
+def test_wall_layer_controls_enable_thickness_only_when_it_is_an_input():
+    app = controls(True)
+    count_states, thickness_states = [], []
+    app._mesh_layer_count_entry = SimpleNamespace(configure=lambda state: count_states.append(state))
+    app._mesh_bl_thickness_entry = SimpleNamespace(configure=lambda state: thickness_states.append(state))
+    app._sync_wall_layer_controls()
+    app.mesh_vars["layer_count"].set("12")
+    app._sync_wall_layer_controls()
+    app.mesh_gen.set(next(k for k, v in app.MESH_GENERATORS.items() if v == "cgrid_reference"))
+    app._sync_wall_layer_controls()
+    assert count_states == ["normal", "normal", "disabled"]
+    assert thickness_states == ["normal", "disabled", "normal"]
+
+
+def test_wall_row_count_rejects_non_integer_text():
+    app = controls(True)
+    app.mesh_vars["layer_count"].set("12.0")
+    with pytest.raises(ValueError, match="число рядов у стенки — целое число"):
+        app.mesh_opts()
+
+
+@pytest.mark.parametrize("mode,count", [(True, "-2"), (True, "1"), ("all_quad", "5"), ("structured", "13")])
+def test_wall_row_count_obeys_the_generator_constraints(mode, count):
+    app = controls(mode, "3")
+    app.mesh_vars["layer_count"].set(count)
+    with pytest.raises(ValueError):
+        app.mesh_opts()
+
+
+def test_wall_layer_info_distinguishes_actual_and_target_rows():
+    mesh = SimpleNamespace(mesh_opts=dict(layer_count=12), wall_layer_target_thickness=0.024)
+    assert gui.App._wall_layer_info(mesh, 2.) == (
+        "Целевое число рядов у стенки — 12. Расчётная толщина слоя — 0.012 c.")
+    mesh.wall_layer_counts = (12, 12)
+    assert gui.App._wall_layer_info(mesh, 2.).startswith("Рядов у стенки — 12.")
+    mesh.wall_layer_counts = (12, 10)
+    assert gui.App._wall_layer_info(mesh, 2.).startswith("Рядов у стенки по элементам — 12, 10.")
+
+
 @pytest.mark.parametrize("mesh,compatible", [
     (SimpleNamespace(), False),
     (SimpleNamespace(all_quad=True, all_quad_generation=2), False),

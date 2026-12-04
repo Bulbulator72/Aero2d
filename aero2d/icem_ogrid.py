@@ -11,7 +11,7 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                      bl_thickness=None, far_radius=50., far_size=8.,
                      surf_ratio=1., wakes=None, wake_size=.01, slot_size=None,
                      verbose=False, growth=.25, wake_block=1., wake_h1_growth=None,
-                     wake_layout=False, reference_layout=False):
+                     wake_layout=False, reference_layout=False, layer_count=0):
     from .icem_ogrid_layers import _layers
     from .icem_ogrid_exterior import build_compact_exterior, CompactLayoutError
     from .icem_ogrid_refine import repair_determinant
@@ -30,6 +30,8 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
         raise ValueError('Сетка: выберите один генератор C-grid или O-grid со следом.')
     if reference_layout and len(elements) != 2:
         raise ValueError('C-grid по статье: нужны основной профиль и отдельный закрылок.')
+    if reference_layout and layer_count:
+        raise ValueError('C-grid по статье: число пристеночных рядов подбирается автоматически.')
     first_height = None
     layer_re, layer_yplus = re, yplus
     if reference_layout:
@@ -53,7 +55,8 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     thickness = .006*chord if bl_thickness is None else bl_thickness
     surface_size = (.01*chord if slot_size is None else slot_size)*surf_ratio
     layer_data = _layers(elements, chord, layer_re, layer_yplus, ratio, thickness, surface_size,
-                         wake_block, wake_size, wake_h1_growth, cell_limit=CELL_LIMIT)
+                         wake_block, wake_size, wake_h1_growth, cell_limit=CELL_LIMIT,
+                         layer_count=layer_count)
     mesh = None
     layout_error = None
     separator_options = dict(allow_curved_separator=True) if reference_layout else {}
@@ -95,7 +98,8 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     if first_height is not None:
         from copy import copy
         coarse_seed = copy(mesh)  # Coordinate repair replaces arrays; keep the original node positions.
-    mesh = repair_determinant(mesh, elements, target=OGRID_DETERMINANT_LIMIT, cell_limit=CELL_LIMIT)
+    mesh = repair_determinant(mesh, elements, target=OGRID_DETERMINANT_LIMIT, cell_limit=CELL_LIMIT,
+                              preserve_wall_rows=bool(layer_count))
     if reference_layout:
         from .icem_cgrid_reference import (REFERENCE_ALPHA, build_reference_layout,
                                            prepare_reference_envelope, restore_reference_orientation)
@@ -153,6 +157,8 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     if reference_layout:
         mesh.generator = 'C-grid по статье, предел 400 000 ячеек (опытный)'
         mesh.icem_topology = 'Два пристеночных кольца, два блока следа и внешняя область C/H'
+    if layer_count:
+        mesh.wall_layer_counts = tuple(int(source['layers']) for source in layer_data[-1])
     try:
         repair_icem_mesh(mesh, elements, preoptimized=True, determinant_floor=OGRID_DETERMINANT_LIMIT)
     except ICEMQualityError as error:

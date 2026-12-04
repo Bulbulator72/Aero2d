@@ -293,7 +293,7 @@ def build_single_icem(airfoil, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                       bl_thickness=None, near_size=None, slot_size=None,
                       far_radius=50., far_size=8., surf_ratio=1.,
                       wake_size=.01, wake_block=1., wake_h1_growth=None,
-                      outer_rows=None, verbose=False):
+                      outer_rows=None, verbose=False, layer_count=0):
     """Build a five-block single-airfoil mesh using the usual RANS scales.
 
     ``chord`` is the common reference chord used for Reynolds number and
@@ -326,9 +326,10 @@ def build_single_icem(airfoil, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     if wake_h1_growth is None:
         wake_h1_growth = 1.15 if yplus >= .99 else 0.
     effective_wake_block = max(float(wake_block), 1.)
+    layers = dict(layer_count=layer_count) if layer_count else {}
     source = c_block(airfoil.x, airfoil.y, h0, ratio, bl_thickness,
                      near_size, effective_wake_block * chord, wake_size=wake_size * chord,
-                     flow_dir=(1., 0.), wake_h1_growth=wake_h1_growth)
+                     flow_dir=(1., 0.), wake_h1_growth=wake_h1_growth, **layers)
     if source.get('closed_wall') or source.get('blunt') or len(source.get('triangles', ())):
         raise ValueError('C/H-схема требует C-слой без угловых треугольных вееров')
     original_nodes = np.asarray(source['nodes']).copy()
@@ -444,6 +445,8 @@ def build_single_icem(airfoil, *, chord=1., re=1e6, yplus=1., ratio=1.2,
         far_radius=float(far_radius), outlet_x=xout)
     mesh.icem_report = mesh.prototype_report
     mesh.structured_requested_h0 = float(h0)
+    if layer_count:
+        mesh.wall_layer_counts = (n,)
     return mesh
 
 

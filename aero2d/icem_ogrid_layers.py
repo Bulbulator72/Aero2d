@@ -210,16 +210,20 @@ def _insert_first_height(wall, rows, h0, first_height, ratio, bases, first, last
 
 
 def _build_wall(wall, h0, ratio, thickness, surface_size, obstacles, body, cell_limit=400_000,
-                first_height=None):
+                first_height=None, layer_count=0):
     from matplotlib.path import Path
 
-    rows = np.logaddexp(0., np.log(thickness)+np.log(ratio-1.)-np.log(h0)) / np.log(ratio)
+    if layer_count:
+        rows = layer_count
+    else:
+        rows = np.logaddexp(0., np.log(thickness)+np.log(ratio-1.)-np.log(h0)) / np.log(ratio)
     perimeter = np.linalg.norm(np.roll(wall, -1, axis=0)-wall, axis=1).sum()
     minimum_wall_count = max(len(wall), perimeter/(1.3*surface_size))
     if max(3., rows) * minimum_wall_count > cell_limit:
         raise ValueError(f"O-grid around element {body+1}: wall layers alone exceed the remaining cell budget ({cell_limit:,})")
-    n_layers = max(3, int(np.ceil(rows)))
-    if thickness < 1.025*n_layers*h0:
+    n_layers = layer_count or max(3, int(np.ceil(rows)))
+    minimum_thickness = n_layers*h0 if layer_count else 1.025*n_layers*h0
+    if thickness < minimum_thickness:
         raise ValueError("O-grid: requested wall-layer thickness cannot contain the first-height rows")
     coarse = _refine_linear_graded(wall, surface_size)
     wall, arc, coarse_arc = _graded_fan_wall(coarse, h0, surface_size, _FAN_TURN)
@@ -231,15 +235,17 @@ def _build_wall(wall, h0, ratio, thickness, surface_size, obstacles, body, cell_
     rings, quads = _layer_topology(first, last, sectors, n_layers)
     outer_ids = rings[-1]
     clearance = _clearance(coarse, obstacles)
-    if float(clearance.min()) < 1.025*n_layers*h0:
+    if float(clearance.min()) < minimum_thickness:
         raise ValueError(f"O-grid around element {body+1}: insufficient room for the requested wall rows")
     best_quality = -np.inf
     error = None
     wall_path = Path(wall)
     for scale in (1., .75, .50, .35, .20):
-        coarse_target = np.minimum(max(scale*thickness, 1.025*n_layers*h0), clearance)
+        coarse_target = np.minimum(max(scale*thickness, minimum_thickness), clearance)
         interpolated = np.interp(arc, coarse_arc, np.r_[coarse_target, coarse_target[0]])
         target = _refined_thickness(wall, h0, n_layers, interpolated)
+        if layer_count:
+            target = np.minimum(target, interpolated)
         heights = _heights(h0, target[bases], n_layers)
         # Grading later directions diffuses sharp changes of ring width from
         # the original polygon while keeping the prescribed first row fixed.
@@ -289,7 +295,8 @@ def _build_wall(wall, h0, ratio, thickness, surface_size, obstacles, body, cell_
 
 
 def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
-            wake_block, wake_size, wake_h1_growth, *, cell_limit=400_000, first_height=None):
+            wake_block, wake_size, wake_h1_growth, *, cell_limit=400_000, first_height=None,
+            layer_count=0):
     """Return closed source blocks and conformal, even exterior interfaces.
 
     The wake settings are accepted alongside the older backend. The wall
@@ -310,6 +317,10 @@ def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
         first_height = float(first_height)
         if not np.isfinite(first_height) or not 0. < first_height <= h0:
             raise ValueError("O-grid: reference first height must be positive and no larger than the seed height")
+    if layer_count and (not isinstance(layer_count, (int, np.integer)) or layer_count < 3):
+        raise ValueError("O-grid: задайте целое число пристеночных рядов не меньше 3.")
+    if layer_count and first_height is not None:
+        raise ValueError("O-grid: отдельное сгущение первой высоты меняет число рядов.")
     walls = [_wall_polygon(element, chord) for element in elements]
     if not walls:
         raise ValueError("O-grid: at least one wall contour is required")
@@ -320,7 +331,7 @@ def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
         others = [segments for index, segments in enumerate(wall_segments) if index != body]
         obstacles = np.concatenate(others) if others else ()
         source = _build_wall(wall, h0, ratio, thickness, surface_size, obstacles, body,
-                             cell_limit-cell_offset, first_height=first_height)
+                             cell_limit-cell_offset, first_height=first_height, layer_count=layer_count)
         outer = source['nodes'][source['outline']]
         for other in raw:
             other_outer = other['nodes'][other['outline']]

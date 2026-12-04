@@ -309,12 +309,14 @@ def _upper_refinement_points(elements, chord, height, size):
     return np.concatenate(strips) if strips else np.empty((0, 2))
 
 
-def _ratio_for(h1, t, n):
+def _ratio_for(h1, t, n, *, expand=False):
     """q: h1·(qⁿ − 1)/(q − 1) = t (сумма n слоёв с первым h1 равна t)."""
     if abs(h1 * n - t) < 1e-12 * t:
         return 1.0
     lo, hi = (1e-6, 1.0) if h1 * n > t else (1.0, 3.0)
     f = lambda q: h1 * (n if abs(q - 1) < 1e-12 else (q ** n - 1) / (q - 1)) - t
+    if expand and n > 1 and hi == 3.0 and f(hi) < 0:
+        hi = (t / h1) ** (1.0 / (n - 1))
     for _ in range(100):
         mid = 0.5 * (lo + hi)
         if f(mid) > 0:
@@ -324,8 +326,18 @@ def _ratio_for(h1, t, n):
     return 0.5 * (lo + hi)
 
 
+def _wall_layers(h0, ratio, thickness, layer_count):
+    """Keep the original automatic count and respect the manual layer thickness."""
+    if layer_count:
+        if thickness < layer_count * h0:
+            raise BlockError("заданное число рядов не помещается в толщину пристеночного слоя при данном y⁺")
+        return layer_count, min(thickness, 1.5 * h0 * layer_count)
+    count = int(np.ceil(np.log(1 + thickness * (ratio - 1) / h0) / np.log(ratio)))
+    return count, 1.5 * h0 * count
+
+
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
-            smooth=None, wake_h1_growth=None, corner_repair=False):
+            smooth=None, wake_h1_growth=None, corner_repair=False, *, layer_count=0):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у кромки над разрезом — вогнутый угол)."""
     xx, yy = np.asarray(x, float), np.asarray(y, float)
@@ -346,7 +358,7 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
         # or extruding a sharp C-cut from one of its lips.
         from ._cblock_closed import closed_block
         try:
-            return closed_block(xx, yy, h0, ratio, t, smin, obstacles)
+            return closed_block(xx, yy, h0, ratio, t, smin, obstacles, layer_count=layer_count)
         except (ValueError, RuntimeError) as error:
             # A measured contour can have microscopic segments where a uniform
             # ring cannot fit. Retain the previous C-block before resorting to
@@ -357,7 +369,8 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
                 # thickness floor reject a valid corner. Retry with local
                 # arclength grading before the smoothed C-cut fallback.
                 try:
-                    block = closed_block(xx, yy, h0, ratio, t, smin, obstacles, robust=True)
+                    block = closed_block(xx, yy, h0, ratio, t, smin, obstacles, robust=True,
+                                         layer_count=layer_count)
                     block["corner_repaired"] = True
                     block["previous_closed_failure"] = closed_error
                     return block
@@ -369,19 +382,21 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
         # тупая кромка: разрезы от обоих углов торца и полоса за торцом (как блок за торцом в
         # PyAero) — O-обход углов торца с 5–17 точками на торце выворачивался
         from . import _cblock_slot
-        b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles)
+        b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles,
+                                 layer_count=layer_count)
         b["out_size"] = _matched_sizes(b["nodes"], b["quads"], b["outline"])
         return annotated(b)
     err = None
     for sm in ((smooth,) if smooth is not None else (10, 30, 60, 120, 250)):
         try:
             b = _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles, wake_size, flow_dir, sm,
-                         wake_h1_growth=wake_h1_growth)
+                         wake_h1_growth=wake_h1_growth, layer_count=layer_count)
             if b.get("short"):
                 # кромка в щели: длинный блок следа не помещается — короткий разрез (как у
                 # NASA: след переднего элемента над закрылком разрешается сеткой вокруг закрылка)
                 from . import _cblock_slot
-                b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles)
+                b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles,
+                                         layer_count=layer_count)
                 b["out_size"] = _matched_sizes(b["nodes"], b["quads"], b["outline"])
                 return annotated(b)
             b["smooth"] = sm
@@ -424,9 +439,9 @@ def _closed_wall_needed(x, y):
     return bool(abs(turn[tip]) < np.radians(40.0))
 
 
-def _layers_z(h1, T, n):
+def _layers_z(h1, T, n, *, expand=False):
     """Высоты узлов столбцов: n слоёв, первый h1, сумма T (геометрическая прогрессия)."""
-    q = np.array([_ratio_for(h, Ti, n) for h, Ti in zip(h1, T)])
+    q = np.array([_ratio_for(h, Ti, n, expand=expand) for h, Ti in zip(h1, T)])
     j = np.arange(n + 1)
     qm = np.where(np.abs(q - 1) < 1e-12, 2.0, q)
     return np.where(np.abs(q - 1)[:, None] < 1e-12, h1[:, None] * j[None],
@@ -470,7 +485,7 @@ def _check(nodes, quads, what):
 
 
 def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
-             smooth=10, wake_growth=1.12, te_w=None, wake_h1_growth=None):
+             smooth=10, wake_growth=1.12, te_w=None, wake_h1_growth=None, *, layer_count=0):
     """С-блок четырёхугольников вокруг одного элемента и вдоль его следа (как С-сетка с
     разрезом в ICEM / гиперболическая С-сетка Mavriplis): путь «верх разреза → контур →
     низ разреза», слои — по сглаженным нормалям. Разрез — линия следа от острой задней
@@ -489,11 +504,10 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, 
     if area < 0:                                   # против часовой: снаружи — справа по обходу
         x, y = np.r_[x[:1], x[1:][::-1]], np.r_[y[:1], y[1:][::-1]]
     c_el = float(np.ptp(x))
-    n = int(np.ceil(np.log(1 + t * (ratio - 1) / h0) / np.log(ratio)))
-    t_min = 1.5 * h0 * n
+    n, t_min = _wall_layers(h0, ratio, t, layer_count)
     t = max(t, t_min)
     obst = np.asarray(obstacles) if len(obstacles) else None
-    ht = float(h0 * _ratio_for(h0, t, n) ** (n - 1))           # верхний ряд у стенки
+    ht = float(h0 * _ratio_for(h0, t, n, expand=bool(layer_count)) ** (n - 1))  # верхний ряд у стенки
     blunt = False                                  # тупые кромки — в c_block (_cblock_slot)
     # шаг у кромки — не крупнее половины шага блока: при 1,2·ht шаг выходил то 0,0042 (и
     # делился пополам по cap до 0,0021), то 0,0037 (не делился) — от округления числа слоёв;
@@ -525,7 +539,7 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, 
     wS = np.hypot(*np.diff(np.vstack([S, S[:1]]), axis=0).T)
     wS = np.minimum(wS, np.roll(wS, 1))
     Tg = np.geomspace(t_min, t, 60)
-    Hg = np.array([h0 * _ratio_for(h0, Ti, n) ** (n - 1) for Ti in Tg])
+    Hg = np.array([h0 * _ratio_for(h0, Ti, n, expand=bool(layer_count)) ** (n - 1) for Ti in Tg])
     TS = np.interp(1.5 * wS, Hg, Tg, left=t_min, right=t)
     for _ in range(M):
         T2 = np.minimum(TS, 1.2 * np.minimum(np.roll(TS, 1), np.roll(TS, -1)))
@@ -544,7 +558,7 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, 
             TS[i] = min(TS[i], TS[i + 1] + 0.2 * seg_S[i])
         TS[-1] = min(TS[-1], TS[0] + 0.2 * seg_S[-1])
     T0 = float(TS[0])
-    h_top0 = float(h0 * _ratio_for(h0, T0, n) ** (n - 1))
+    h_top0 = float(h0 * _ratio_for(h0, T0, n, expand=bool(layer_count)) ** (n - 1))
     # --- линия следа: биссектриса кромки, затем — направление потока
     f = np.asarray(flow_dir, float)
     f /= np.linalg.norm(f)
@@ -626,7 +640,10 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, 
         if np.allclose(T2, Tp):
             break
         Tp = T2
-    z = _layers_z(h1, np.maximum(Tp, 1.05 * n * h1), n)
+    minimum = 1.05 * n * h1
+    if layer_count:
+        minimum[~in_wake] = min(1.05 * n * h0, t)
+    z = _layers_z(h1, np.maximum(Tp, minimum), n, expand=bool(layer_count))
     layers = _march(path, z, smooth)
     nb = M + K
     nodes = np.vstack([S, W] + layers[1:])
@@ -698,7 +715,7 @@ def _crosses(A, B):
 
 def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes, wake_size, smin, growth,
                       wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None, corner_repair=False,
-                      capture_layers=False, wake_band=None, upper_zone=None):
+                      capture_layers=False, wake_band=None, upper_zone=None, *, layer_count=0):
     # wake_len — длина блока следа в хордах (0 — без блока следа, только короткий разрез)
     """Сетка: С-блоки у элементов + треугольники gmsh снаружи (см. описание модуля)."""
     import gmsh
@@ -715,7 +732,7 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
             obst = np.concatenate([p for k, p in enumerate(polys) if k != i]) if len(elements) > 1 else []
             blocks.append(c_block(e.x, e.y, h0, ratio, t, smin, scale[i] * wake_len * chord, obst,
                                   wake_size * chord, fd, wake_h1_growth=wake_h1_growth,
-                                  corner_repair=corner_repair))
+                                  corner_repair=corner_repair, layer_count=layer_count))
         # контуры блоков не должны пересекаться: блок следа, задевший соседа, — короче
         outl = [b["nodes"][b["outline"]] for b in blocks]
         clash = set()
@@ -847,6 +864,8 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
     cells += [list(gmap[tr]) for tr in tris]
     far_edges = {tuple(sorted(gmap[e])) for e in far_e}
     mesh = _connectivity(allnodes, cells, wall_edges, far_edges, elements)
+    if layer_count:
+        mesh.wall_layer_counts = tuple(int(block["layers"]) for block in blocks)
     mesh.closed_wall_blocks = [i for i, b in enumerate(blocks) if b.get("closed_wall")]
     mesh.closed_wall_fallbacks = {i: b["closed_wall_fallback"] for i, b in enumerate(blocks)
                                  if b.get("closed_wall_fallback")}

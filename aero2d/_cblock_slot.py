@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .cblock import _ratio_for, _wall_layers
+
 
 class BlockError(RuntimeError):
     pass
@@ -206,29 +208,15 @@ def _seg_dist(p, segs):
     return np.min(np.hypot(*(p[:, None, :] - q).transpose(2, 0, 1)), axis=1)
 
 
-def _ratio_for(h1, t, n):
-    """q: h1·(qⁿ − 1)/(q − 1) = t (сумма n слоёв с первым h1 равна t)."""
-    if abs(h1 * n - t) < 1e-12 * t:
-        return 1.0
-    lo, hi = (1e-6, 1.0) if h1 * n > t else (1.0, 3.0)
-    f = lambda q: h1 * (n if abs(q - 1) < 1e-12 else (q ** n - 1) / (q - 1)) - t
-    for _ in range(100):
-        mid = 0.5 * (lo + hi)
-        if f(mid) > 0:
-            hi = mid
-        else:
-            lo = mid
-    return 0.5 * (lo + hi)
-
-
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wake_growth=1.15,
-            smooth=None):
+            smooth=None, *, layer_count=0):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у острой кромки над разрезом — вогнутый угол)."""
     err = None
     for sm in ((smooth,) if smooth is not None else (10, 30, 60, 120, 250)):
         try:
-            b = _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles, clearance, wake_growth, sm)
+            b = _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles, clearance, wake_growth, sm,
+                         layer_count=layer_count)
             b["smooth"] = sm
             return b
         except BlockError as e:
@@ -239,7 +227,7 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wak
 
 
 def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wake_growth=1.15,
-             smooth=3, te_min=None):
+             smooth=3, te_min=None, *, layer_count=0):
     """Структурированный С-блок вокруг одного элемента.
 
     x, y — замкнутый контур, первая точка — задняя кромка (без повтора в конце).
@@ -258,10 +246,10 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wa
     # тупая задняя кромка — полоса за торцом; торец тоньше 0,02 % хорды (численный след
     # построения контура) — как острая кромка
     if Pb is not None and np.hypot(*(Pb[0] - Pb[-1])) > 2e-4 * float(np.ptp(x)):
-        return _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles, wake_growth, smooth, te_min)
+        return _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles, wake_growth, smooth, te_min,
+                              layer_count=layer_count)
     # --- толщина слоя t (по самой узкой щели), число слоёв n у всех столбцов одно
-    n = int(np.ceil(np.log(1 + t * (ratio - 1) / h0) / np.log(ratio)))
-    t_min = 1.5 * h0 * n
+    n, t_min = _wall_layers(h0, ratio, t, layer_count)
     obst = np.asarray(obstacles) if len(obstacles) else None
 
     def thickness(P):
@@ -271,7 +259,7 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wa
 
     def h_top(T):
         T = np.atleast_1d(T)
-        qq = np.array([_ratio_for(h0, Ti, n) for Ti in T])
+        qq = np.array([_ratio_for(h0, Ti, n, expand=bool(layer_count)) for Ti in T])
         return h0 * qq ** (n - 1)
     P0 = np.column_stack([x, y])
     T0 = thickness(P0)
@@ -330,7 +318,7 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wa
         # к конечному плавно, а не «сжимался» (скачок ширины столбцов у самой кромки)
         w_fit = h_end + max(L - 4 * h_end, 0.0) * (1 - 1 / wake_growth)
         return _c_block(x_in, y_in, h0, ratio, t, smin, wake_len, obstacles, clearance, wake_growth, smooth,
-                        te_min=max(w_fit, h_end))
+                        te_min=max(w_fit, h_end), layer_count=layer_count)
     L = min(L, max(wake_len, need))
     if L < 3 * max(min(w0, L / 3), h_end):
         raise BlockError("нет места для разреза за кромкой")
@@ -349,7 +337,7 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wa
     # --- слои: одинаковое число n у всех столбцов, высота первой ячейки на разрезе растёт
     h1 = h0 * (h_end / h0) ** np.clip(dist / L, 0.0, 1.0)
     Tp = np.r_[np.full(K, T_te), TS, TS[:1], np.full(K, T_te)]
-    q = np.array([_ratio_for(h, Ti, n) for h, Ti in zip(h1, Tp)])
+    q = np.array([_ratio_for(h, Ti, n, expand=bool(layer_count)) for h, Ti in zip(h1, Tp)])
     j = np.arange(n + 1)
     z = np.where(np.abs(q - 1)[:, None] < 1e-12, h1[:, None] * j[None],
                  h1[:, None] * (q[:, None] ** j[None] - 1) / np.where(np.abs(q - 1) < 1e-12, 1, q - 1)[:, None])
@@ -433,27 +421,27 @@ def _check(nodes, quads, what):
         raise BlockError(f"блок вывернулся ({what}): {bad.sum()} ячеек, например у ({c[0, 0]:.4f}; {c[0, 1]:.4f})")
 
 
-def _layers_z(h1, T, n):
-    q = np.array([_ratio_for(h, Ti, n) for h, Ti in zip(h1, T)])
+def _layers_z(h1, T, n, *, expand=False):
+    q = np.array([_ratio_for(h, Ti, n, expand=expand) for h, Ti in zip(h1, T)])
     j = np.arange(n + 1)
     qm = np.where(np.abs(q - 1) < 1e-12, 1.0, q)
     return np.where(np.abs(q - 1)[:, None] < 1e-12, h1[:, None] * j[None],
                     h1[:, None] * (qm[:, None] ** j[None] - 1) / np.where(np.abs(q - 1) < 1e-12, 1, q - 1)[:, None])
 
 
-def _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles=(), wake_growth=1.15, smooth=10, te_min=None):
+def _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles=(), wake_growth=1.15, smooth=10, te_min=None,
+                   *, layer_count=0):
     """С-блок для тупой задней кромки: разрезы от верхнего и нижнего углов торца по
     потоку, С-блок «верхний разрез → контур → нижний разрез» и структурированная полоса
     между разрезами за торцом (торец — стенка). Ряды полосы сгущаются к разрезам так же,
     как первые ячейки С-блока по ту сторону разреза."""
-    n = int(np.ceil(np.log(1 + t * (ratio - 1) / h0) / np.log(ratio)))
-    t_min = 1.5 * h0 * n
+    n, t_min = _wall_layers(h0, ratio, t, layer_count)
     t = max(t, t_min)
     obst = np.asarray(obstacles) if len(obstacles) else None
 
     def h_top(T):
         T = np.atleast_1d(T)
-        return h0 * np.array([_ratio_for(h0, Ti, n) for Ti in T]) ** (n - 1)
+        return h0 * np.array([_ratio_for(h0, Ti, n, expand=bool(layer_count)) for Ti in T]) ** (n - 1)
     ht = float(h_top(t)[0])
     h_te = te_min if te_min else 1.2 * ht
     P = _coarsen_start(Pb, h_te)
@@ -504,7 +492,7 @@ def _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles=(), wake_growth=1
     if L < need and te_min is None:            # короткий разрез в щели — мельче шаг у торца
         w_fit = h_cut + max(L - 4 * h_cut, 0.0) * (1 - 1 / wake_growth)
         return _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles, wake_growth, smooth,
-                              te_min=max(w_fit, h_cut))
+                              te_min=max(w_fit, h_cut), layer_count=layer_count)
     L = min(L, max(wake_len, need))
     if L < 3 * max(min(w0, L / 3), h_cut):
         raise BlockError("нет места для разреза за торцом")
@@ -522,7 +510,7 @@ def _c_block_blunt(Pb, h0, ratio, t, smin, wake_len, obstacles=(), wake_growth=1
     dist = np.r_[d[::-1], np.zeros(M), d]
     h1 = h0 * (h_cut / h0) ** np.clip(dist / L, 0.0, 1.0)
     Tp = np.r_[np.full(K, TS[0]), TS, np.full(K, TS[-1])]
-    z = _layers_z(h1, Tp, n)
+    z = _layers_z(h1, Tp, n, expand=bool(layer_count))
     layers = _march(path, z, smooth)
     # --- полоса за торцом: столбцы k = 0 (торец) … K, ряды j = 0 (верхний разрез) … mb
     dk = np.r_[0.0, d]

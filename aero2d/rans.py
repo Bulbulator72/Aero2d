@@ -2504,6 +2504,8 @@ def mesh_for(elements, alpha, re, chord=1.0, fine=False, opts=None):
               far_size=o.far_size, slot_size=near * chord, growth=o.growth or (0.25 if multi else 0.12),
               wake_block=(o.wake_length if o.wake_refine else 0.0), cblock=getattr(o, "cblock", True),
               upper_refine_height=o.upper_refine_height, upper_refine_size=o.upper_refine_size)
+    if o.layer_count:
+        kw["layer_count"] = o.layer_count
     if getattr(o, "all_quad", False):
         kw["all_quad"] = True
     if getattr(o, "structured", False):
@@ -2766,7 +2768,7 @@ def coarse_options(elements, opts=None):
     return replace(o, n_surface=max(40, int(n_side) // 2), near_size=2.5 * near, wake_size=2.5 * o.wake_size,
                    ratio=max(o.ratio, 1.3), growth=max(o.growth, 0.35), cblock=False,
                    transition_refine=False, all_quad=False, structured=False, icem=False,
-                   ogrid=False, ogrid_wake=False, cgrid_reference=False, upper_refine_height=0.0)
+                   ogrid=False, ogrid_wake=False, cgrid_reference=False, upper_refine_height=0.0, layer_count=0)
 
 
 class _ProcControl(RansControl):

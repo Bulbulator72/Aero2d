@@ -102,7 +102,7 @@ def _separate_coarse_loops(points, source_loops, coarse_indices):
 
 
 def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
-            wake_block, wake_size, wake_h1_growth):
+            wake_block, wake_size, wake_h1_growth, *, layer_count=0):
     """Double the layer topology while retaining the requested first height."""
     from aero2d.cblock import c_block, _crosses
     from aero2d._structured_layers import capture_layer_blocks
@@ -115,6 +115,10 @@ def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
     factor = 1. + ratio
     first = factor*h0
     normal_fraction = 1./factor
+    if layer_count and (layer_count < 4 or layer_count % 2):
+        raise ValueError('C/H/O blocking: для нескольких элементов или замкнутого блока '
+                         'задайте чётное число пристеночных рядов не меньше 4.')
+    seed_options = dict(layer_count=layer_count // 2) if layer_count else {}
     polys = []
     for element in elements:
         p = np.column_stack((element.x, element.y))
@@ -130,7 +134,7 @@ def _layers(elements, chord, re, yplus, ratio, thickness, surface_size,
                          obstacles, wake_size*chord, (1., 0.),
                          wake_h1_growth=((1.15 if yplus >= .99 else 0.)
                                          if wake_h1_growth is None else wake_h1_growth),
-                         corner_repair=True)
+                         corner_repair=True, **seed_options)
         raw.append(source)
     outlines = [np.asarray(s['nodes'])[s['outline']] for s in raw]
     for i, P in enumerate(outlines):
@@ -799,7 +803,7 @@ def build_multi_icem(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                      bl_thickness=None, far_radius=10., far_size=8., surf_ratio=1.,
                      wakes=None, wake_size=.01, slot_size=None, verbose=False,
                      growth=.25, wake_block=1., wake_h1_growth=None,
-                     cell_limit=None, layer_builder=None, arc_nodes=64, **unused):
+                     cell_limit=None, layer_builder=None, arc_nodes=64, layer_count=0, **unused):
     """Build a small automatic multiblock mesh for separated layer envelopes."""
     from aero2d._structured_refine import _stable_mesh, finalize_blocks
     if len(elements) < 1:
@@ -818,8 +822,9 @@ def build_multi_icem(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     pairing_retries = int(unused.pop('_pairing_retries', 0))
     if layer_cache is None:
         make_layers = _layers if layer_builder is None else layer_builder
+        options = dict(layer_count=layer_count) if layer_count else {}
         layer_cache = make_layers(elements, chord, re, yplus, ratio, thickness, surface_size,
-                                  wake_block, wake_size, wake_h1_growth)
+                                  wake_block, wake_size, wake_h1_growth, **options)
     layers, source_blocks, outlines, h0, raw = layer_cache
     blocks = [dict(block) for block in source_blocks]
     base_points = np.asarray(layers.nodes)
@@ -1005,7 +1010,7 @@ def build_multi_icem(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                     _coarse_extra=extra, _retry=retry+int(extra is not extras), cell_limit=cell_limit,
                     _skeleton_cache=next_skeleton, _excluded_diagonals=next_exclusions,
                     _pairing_retries=pairing_retries+int(next_skeleton is not None),
-                    layer_builder=layer_builder, arc_nodes=arc_nodes)
+                    layer_builder=layer_builder, arc_nodes=arc_nodes, layer_count=layer_count)
             if cell_limit is not None:
                 raise ValueError(f'O-grid: переходный блок {ti+1} складывается. '
                                  'Перестроить его при заданных параметрах не удалось. '
@@ -1107,6 +1112,8 @@ def build_multi_icem(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     mesh.generator = 'ICEM-style coarse skeleton multiblock (experimental)'
     mesh.structured_requested_h0 = h0
     mesh.structured_seed_fluid_area = float(mesh.volume.sum())
+    if layer_count:
+        mesh.wall_layer_counts = tuple(2 * int(source['layers']) for source in raw)
     mesh.icem_report = dict(experimental=True, topology='coarse curved quad/triangle skeleton + four farfield blocks',
                             coarse_triangles=len(triangles), coarse_body_vertices=[len(x) for x in loops],
                             blocks=len(blocks), wall_blocks=len(blocks)-outer_blocks,

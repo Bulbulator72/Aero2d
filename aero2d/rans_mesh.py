@@ -11,6 +11,8 @@ ratio, «веер» на острых задних кромках), снаруж
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import expm1, isfinite, log
+from numbers import Integral
 
 import numpy as np
 
@@ -98,6 +100,31 @@ class MeshOptions:
     wake_half_width: float = 0.0
     upper_refine_height: float = 0.0  # полоса вдоль нормалей к верхним сторонам элементов 2+, доли хорды
     upper_refine_size: float = 0.003  # целевой шаг внешних ячеек в полосе, доли хорды
+    layer_count: int = 0          # 0 — подобрать по толщине; иначе толщина следует из y⁺, числа рядов и ratio
+
+
+def validate_wall_layer_count(count, *, all_quad=False, structured=False, structured_subdivisions=2):
+    if isinstance(count, bool) or not isinstance(count, Integral) or (count != 0 and count < 2):
+        raise ValueError("Сетка: число рядов у стенки — 0 (авто) или целое число от 2.")
+    if count and (all_quad or structured):
+        factor = 2 * structured_subdivisions if structured else 2
+        if count < 2 * factor or count % factor:
+            raise ValueError(f"Сетка: число рядов после разбиения должно быть кратно {factor} "
+                             f"и не меньше {2 * factor}.")
+    return int(count)
+
+
+def wall_layer_thickness(h0, ratio, count):
+    """Nominal thickness of a prescribed geometric stack of wall cells."""
+    if not isfinite(h0) or h0 <= 0 or not isfinite(ratio) or ratio <= 1:
+        raise ValueError("Сетка: высота первой ячейки должна быть положительной, а рост слоя — больше 1.")
+    try:
+        thickness = h0 * (expm1(count * log(ratio)) / (ratio - 1))
+    except OverflowError:
+        thickness = np.inf
+    if not isfinite(thickness) or thickness <= 0:
+        raise ValueError("Сетка: уменьшите число рядов или коэффициент роста пристеночного слоя.")
+    return thickness
 
 
 def _point_size_field(gmsh, points, expression):
@@ -135,7 +162,7 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                wake_h1_growth=None, all_quad=False, _corner_repair=False,
                structured=False, structured_subdivisions=2, _capture_layers=False, icem=False, ogrid=False,
                ogrid_wake=False, cgrid_reference=False, wake_half_width=0.0,
-               upper_refine_height=0.0, upper_refine_size=0.003):
+               upper_refine_height=0.0, upper_refine_size=0.003, layer_count=0):
     """elements — список Airfoil (обход: ЗК → верх → носок → низ → ЗК), в общей
     системе координат; Re — по хорде chord. Первый шаг у стенки — по оценке
     y⁺ = yplus для турбулентной пластины (Cf ≈ 0,026 Re^(−1/7)).
@@ -144,12 +171,31 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
     wake_half_width — полуширина полосы вокруг линий следа во внешней области С-блока, хорд.
     upper_refine_height, upper_refine_size — высота и размер внешних ячеек в полосе над
     элементами 2 и далее, хорд (высота 0 — выключено).
+    layer_count — заданное число рядов у стенки, 0 — подобрать по толщине слоя.
+    При заданном числе рядов толщина следует из y⁺ и ratio.
     wake_h1_growth — рост первой ячейки у разреза следа на столбец (None — по y⁺: 1,15 при
     y⁺ ≥ 1, иначе выключен). За кромкой стенки нет, а высота ~h0 тянулась далеко по следу:
     ν̃ на оси следа неустойчив, и на сетках y⁺ 1–2 Cl NACA 0012 (α 10°) был 1,064 или
     расчёт не сходился; с ростом 1,15 — 1,086–1,089 (эталон 1,0909) за ~52 итерации.
     На сетках y⁺ ≤ 0,5 рост, наоборот, мешает (не сходится и за 1500 итераций), а без
     него они сходятся: Cl 1,0895 (0,5) и 1,0911 (0,25). Проверка 2026-11-06."""
+    layer_count = validate_wall_layer_count(layer_count, all_quad=all_quad)
+    if layer_count:
+        if bl_thickness not in (None, 0.0):
+            raise ValueError("Сетка: при заданном числе рядов толщина слоя вычисляется из y⁺ и роста.")
+        if cgrid_reference:
+            raise ValueError("Сетка: для C-grid по статье число рядов определяется автоматически.")
+        if not isfinite(re) or re <= 0:
+            raise ValueError("Сетка: Re должно быть конечным положительным числом.")
+        cf = 0.026 * re ** (-1 / 7)
+        first_height = yplus * chord / (re * np.sqrt(cf / 2))
+        target_thickness = wall_layer_thickness(first_height, ratio, layer_count)
+        if target_thickness >= far_radius * chord:
+            raise ValueError("Сетка: заданный слой не помещается внутри внешней границы. "
+                             "Уменьшите число рядов или рост слоя.")
+        bl_thickness = None
+    else:
+        target_thickness = None
     if cgrid_reference:
         if ogrid_wake:
             raise ValueError('Сетка: выберите один генератор — C-grid по статье или O-grid со следом')
@@ -166,32 +212,48 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
         wake_options = dict(wake_layout=True) if ogrid_wake else {}
         if cgrid_reference:
             wake_options['reference_layout'] = True
-        return build_blocking(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
-            bl_thickness=bl_thickness, far_radius=far_radius, far_size=far_size,
+        if layer_count:
+            wake_options["layer_count"] = layer_count
+        mesh = build_blocking(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
+            bl_thickness=target_thickness if layer_count else bl_thickness, far_radius=far_radius, far_size=far_size,
             surf_ratio=surf_ratio, wakes=wakes, wake_size=wake_size, slot_size=slot_size,
             verbose=verbose, growth=growth, wake_block=wake_block, wake_h1_growth=wake_h1_growth, **wake_options)
+        if layer_count:
+            mesh.wall_layer_target_thickness = target_thickness
+        return mesh
     if structured:
         if all_quad:
             raise ValueError("Сетка: выберите один генератор — all-quad или структурированный")
         from .structured_mesh import build_structured_mesh
-        return build_structured_mesh(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
+        mesh = build_structured_mesh(elements, chord=chord, re=re, yplus=yplus, ratio=ratio,
             bl_thickness=bl_thickness, far_radius=far_radius, far_size=far_size,
             surf_ratio=surf_ratio, wakes=wakes, wake_size=wake_size, slot_size=slot_size,
             verbose=verbose, growth=growth, wake_block=wake_block, wake_h1_growth=wake_h1_growth,
-            subdivisions=structured_subdivisions)
+            subdivisions=structured_subdivisions, layer_count=layer_count)
+        if layer_count:
+            mesh.wall_layer_target_thickness = target_thickness
+        return mesh
     if all_quad:
         # Отдельная ветка: старые генераторы и их параметры не изменяются.
         # Общие середины рёбер дают конформную all-quad сетку. Исходный
         # первый слой вдвое выше: после разбиения получаем запрошенный h0.
         from .allquad import subdivide_to_quads
-        seed = build_mesh(elements, chord=chord, re=re, yplus=2 * yplus, ratio=ratio,
+        seed_yplus = (1 + ratio) * yplus if layer_count else 2 * yplus
+        seed_ratio = ratio ** 2 if layer_count else ratio
+        seed = build_mesh(elements, chord=chord, re=re, yplus=seed_yplus, ratio=seed_ratio,
                           bl_thickness=bl_thickness, far_radius=far_radius, far_size=2 * far_size,
                           surf_ratio=2 * surf_ratio, wakes=wakes, wake_size=2 * wake_size,
                           slot_size=2 * (0.004 * chord if slot_size is None else slot_size),
                           verbose=verbose, growth=2 * growth, cblock=True, wake_block=wake_block,
                           wake_h1_growth=((1.15 if yplus >= 0.99 else 0.0) if wake_h1_growth is None
-                                          else wake_h1_growth), all_quad=False, _corner_repair=True)
-        m = subdivide_to_quads(seed, elements)
+                                          else wake_h1_growth), all_quad=False, _corner_repair=True,
+                          layer_count=layer_count // 2, _capture_layers=bool(layer_count))
+        if layer_count:
+            m = subdivide_to_quads(seed, elements, wall_ratio=ratio)
+            m.wall_layer_counts = tuple(2 * count for count in seed.wall_layer_counts)
+            m.wall_layer_target_thickness = target_thickness
+        else:
+            m = subdivide_to_quads(seed, elements)
         m.generator = "All-quad: четырёхугольники во всей области (эксп.)"
         m.all_quad = True
         m.all_quad_generation = ALL_QUAD_GENERATION
@@ -213,7 +275,16 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
             d = np.hypot(a.x[:, None] - b.x[None, :], a.y[:, None] - b.y[None, :]).min()
             gaps.append(d)
     min_gap = min(gaps) if gaps else np.inf
-    if bl_thickness is None:
+    if layer_count:
+        if cblock:
+            bl_thickness = min(target_thickness, 0.3 * min_gap)
+            if bl_thickness < layer_count * h0:
+                raise ValueError("Сетка: заданные ряды не помещаются в щели. "
+                                 "Уменьшите число рядов или y⁺ первой ячейки.")
+        else:
+            # Keep the last geometric row at floating-point thickness cutoffs in gmsh.
+            bl_thickness = target_thickness * (1 + 1e-10)
+    elif bl_thickness is None:
         # 0,01c: веер у острой задней кромки тем шире, чем толще слой, а последний ряд
         # слоя тем выше — при 0,02c у кромки перепад объёмов соседних ячеек был ~30
         bl_thickness = min(0.01 * chord, 0.3 * min_gap)
@@ -252,7 +323,10 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                                   wake_len=wake_block, verbose=verbose,
                                   wake_h1_growth=(1.15 if yplus >= 0.99 else 0.0) if wake_h1_growth is None
                                   else wake_h1_growth, corner_repair=_corner_repair,
-                                  capture_layers=_capture_layers, wake_band=band, upper_zone=upper_zone)
+                                  capture_layers=_capture_layers, wake_band=band, upper_zone=upper_zone,
+                                  layer_count=layer_count)
+            if layer_count:
+                m.wall_layer_target_thickness = target_thickness
             m.generator = "С-блок у каждого элемента + треугольники"
             if getattr(m, "closed_wall_blocks", None):
                 m.generator += f"; замкнутый слой у тупых кромок/выемок: {len(m.closed_wall_blocks)}"
@@ -260,6 +334,8 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                 m.generator += f"; прежний С-блок сохранён у элементов: {len(m.closed_wall_fallbacks)}"
             return m
         except Exception as e:                         # noqa: BLE001 — запасной вариант ниже
+            if layer_count:
+                raise ValueError(f"С-блок с заданным числом рядов не построился. {e}") from e
             fallback = str(e) or type(e).__name__
     # interruptible=False: не ставить обработчик Ctrl+C — иначе gmsh падает,
     # когда сетка строится не в главном потоке (расчёт из окна программы)
@@ -406,6 +482,8 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
         gmsh.finalize()
     m = _connectivity(nodes, cells, wall_edges, far_edges, elements)
     m.generator = "слой gmsh с веером у кромки" + (f" (С-блок не построился: {fallback})" if fallback else "")
+    if layer_count:
+        m.wall_layer_target_thickness = target_thickness
     return m
 
 

@@ -1999,7 +1999,8 @@ class App(tk.Tk):
     )
     MESH_FIELDS = [
         ("yplus", "y⁺ первой ячейки", "1", "1 — для SA без пристеночных функций; больше — грубее и быстрее"),
-        ("ratio", "рост высоты слоя", "1.2", "отношение высот соседних слоёв у стенки (1.1–1.3)"),
+        ("ratio", "рост высоты слоя", "1.2", "целевое отношение высот соседних рядов (может уменьшаться в узких местах)"),
+        ("layer_count", "Рядов у стенки (0 — авто)", "0", ""),
         ("bl_thickness", "толщина слоя четырёхуг., c", "0", "0 — авто: O-grid 0,006c; 0,02c у одного профиля, 0,01c с механизацией (до 0,3 ширины щели)"),
         ("n_surface", "точек на сторону (осн. эл.)", "0", "0 — как в контуре; у закрылков — пропорц. хорде. Для O-grid с механизацией оставьте 0."),
         ("near_size", "ячейки у стенок и в щелях, c", "0", "0 — авто: 0,004c у профиля, 0,001c с механизацией. Для O-grid с механизацией — 0,01c до подстройки под щель."),
@@ -2029,6 +2030,15 @@ class App(tk.Tk):
             ttk.Label(side, text=lbl).grid(row=2 * r + 1, column=0, sticky="w", pady=(3, 0))
             entry = ttk.Entry(side, textvariable=v, width=8)
             entry.grid(row=2 * r + 1, column=1, sticky="w", pady=(3, 0))
+            if key == "layer_count":
+                self._mesh_layer_count_entry = entry
+                Tooltip(entry, "Число ячеек по нормали к стенке. При 0 программа подбирает его по толщине слоя. "
+                               "При ручном числе рядов толщина рассчитывается по y⁺ и росту высоты. "
+                               "Для слоя gmsh число рядов служит целью. "
+                               "В режиме all-quad введите чётное число от 4. Для структурированной сетки "
+                               "число рядов кратно удвоенному числу делений внешнего блока, с минимумом в две такие группы.")
+            if key == "bl_thickness":
+                self._mesh_bl_thickness_entry = entry
             if key == "wake_half_width":
                 self._wake_half_width_entry = entry
                 Tooltip(entry, "Полоса мелких внешних ячеек вокруг линий следа за последней задней кромкой. "
@@ -2086,6 +2096,7 @@ class App(tk.Tk):
                   foreground="#555", font="SmallFont", wraplength=230).grid(row=0, column=0, sticky="w")
         ttk.Button(self._reference_controls, text="Хорда c = 1", command=self._reference_chord_preset).grid(
             row=1, column=0, sticky="w", pady=(2, 0))
+        self.mesh_vars["layer_count"].trace_add("write", self._sync_wall_layer_controls)
         self._sync_structured_controls()
         self.mesh_tr = tk.BooleanVar(value=True)
         cbt = ttk.Checkbutton(side, text="сгущать у точки перехода (SA-AFT)", variable=self.mesh_tr)
@@ -2174,7 +2185,8 @@ class App(tk.Tk):
         self._sync_structured_controls()
 
     def _sync_structured_controls(self):
-        generator = self.MESH_GENERATORS.get(self.mesh_gen.get())
+        generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
+        self._sync_wall_layer_controls()
         self._sync_wake_band_control()
         upper_button = self.__dict__.get("_upper_refinement_button")
         if upper_button is not None:
@@ -2196,6 +2208,19 @@ class App(tk.Tk):
                 reference_controls.grid_remove()
         if getattr(self, "_mesh", None):
             self.draw_mesh()
+
+    def _sync_wall_layer_controls(self, *_):
+        entry = self.__dict__.get("_mesh_layer_count_entry")
+        if entry is None:
+            return
+        generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
+        enabled = generator in self.WALL_LAYER_GENERATORS
+        try:
+            prescribed_count = enabled and int(self.mesh_vars["layer_count"].get()) > 0
+        except ValueError:
+            prescribed_count = False
+        entry.configure(state="normal" if enabled else "disabled")
+        self._mesh_bl_thickness_entry.configure(state="disabled" if prescribed_count else "normal")
 
     def _sync_wake_band_control(self):
         entry = self.__dict__.get("_wake_half_width_entry")
@@ -2282,13 +2307,22 @@ class App(tk.Tk):
                        "O-grid blocking (до 400 000 ячеек)": "ogrid",
                        "O-grid со следом закрылка": "ogrid_wake",
                        "C-grid по статье (NLR 7301)": "cgrid_reference"}
+    WALL_LAYER_GENERATORS = (True, False, "all_quad", "structured", "icem", "ogrid", "ogrid_wake")
 
     def mesh_opts(self):
-        from .rans_mesh import MeshOptions
+        from .rans_mesh import MeshOptions, validate_wall_layer_count
         generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
         wake_refine = self.mesh_wake.get()
+        layer_count = 0
+        if generator in self.WALL_LAYER_GENERATORS:
+            try:
+                layer_count = int(self.mesh_vars["layer_count"].get())
+            except ValueError:
+                raise ValueError("Сетка: число рядов у стенки — целое число, 0 — авто") from None
         kw = {}
         for key, lbl, _, _ in self.MESH_FIELDS:
+            if key == "layer_count" or (layer_count > 0 and key == "bl_thickness"):
+                continue
             if key == "wake_half_width" and (generator is not True or not wake_refine):
                 continue
             if key in ("upper_refine_height", "upper_refine_size") and generator is not True:
@@ -2312,8 +2346,11 @@ class App(tk.Tk):
                     raise ValueError
             except (ValueError, AttributeError):
                 raise ValueError("Структурированная сетка: делений внешнего блока — целое число от 2 до 4") from None
+        validate_wall_layer_count(layer_count, all_quad=generator == "all_quad",
+                                  structured=structured, structured_subdivisions=divisions)
         return MeshOptions(wake_refine=wake_refine, transition_refine=None if self.mesh_tr.get() else False,
                            cblock=generator is not False, all_quad=generator == "all_quad",
+                           layer_count=layer_count,
                            structured=structured, structured_subdivisions=divisions,
                            icem=generator == "icem", ogrid=generator in ("ogrid", "ogrid_wake", "cgrid_reference"),
                            ogrid_wake=generator == "ogrid_wake", cgrid_reference=generator == "cgrid_reference", **kw)
@@ -2406,6 +2443,23 @@ class App(tk.Tk):
         ni, nj = zip(*sizes)
         span = lambda a: str(min(a)) if min(a) == max(a) else f"{min(a)}–{max(a)}"
         return f"\nБлоков: {len(sizes)}; ячеек по направлениям блока: {span(ni)} × {span(nj)}."
+
+    @staticmethod
+    def _wall_layer_info(mesh, chord, show_requested=True):
+        parts = []
+        counts = getattr(mesh, "wall_layer_counts", ())
+        target = getattr(mesh, "wall_layer_target_thickness", None)
+        requested = (getattr(mesh, "mesh_opts", None) or {}).get("layer_count", 0)
+        if counts:
+            if all(count == counts[0] for count in counts):
+                parts.append(f"Рядов у стенки — {counts[0]}.")
+            else:
+                parts.append("Рядов у стенки по элементам — " + ", ".join(map(str, counts)) + ".")
+        elif requested and show_requested:
+            parts.append(f"Целевое число рядов у стенки — {requested}.")
+        if target is not None and chord:
+            parts.append(f"Расчётная толщина слоя — {target / chord:.4g} c.")
+        return " ".join(parts)
 
     def _mesh_inputs(self):
         af = self.get_config()
@@ -2569,6 +2623,7 @@ class App(tk.Tk):
                                                   if only_singular else ""))
         self.mesh_qsum_lbl.configure(foreground=["#1e7b34", "#9a5b00", "#b03a2e"][st])
         readiness = rejection if rejection else "Эта сетка будет использована в расчёте RANS."
+        layers = self._wall_layer_info(m, chord)
         detail = ""
         if getattr(m, "ogrid", False):
             report = m.icem_report
@@ -2597,7 +2652,7 @@ class App(tk.Tk):
             f"Построение: {getattr(m, 'generator', 'gmsh')}.\n"
             f"Опорная хорда c = {chord:.8g} (в координатах профиля).\n"
             f"Граней на стенках: {q['wall_faces']}. Высота первой ячейки ≈ {h1_over_c:.2e} c, оценка y⁺ ≈ {yp:.2f} "
-            f"(по Cf пластины). {readiness}" + self._structured_block_info(m) + detail +
+            f"(по Cf пластины). {readiness}" + (f"\n{layers}" if layers else "") + self._structured_block_info(m) + detail +
             ("\n⚠ y⁺ > 2: для модели SA без пристеночных функций слой у стенки грубоват." if yp > 2 else "") +
             ("\n⚠ Резкий скачок размеров соседних ячеек (> 300): возможен развал счёта — уменьшите "
              "«рост ячеек внешней области» или «ячейки у стенок и в щелях»." if q["vol_ratio_max"] > 300 else ""))
@@ -3804,12 +3859,21 @@ class App(tk.Tk):
         lines = [p.label, f"Генератор — {generator}", f"Число ячеек — {count}"]
         if ctx.get("chord") is not None:
             lines.append(f"Опорная хорда — {ctx['chord']:.12g}")
+        layers = self._wall_layer_info(mesh, ctx.get("chord"), show_requested=False)
+        if layers:
+            lines.append(layers)
         opts = ctx.get("mesh_opts")
         if opts:
             lines.append("")
             for key, label, _, _ in self.MESH_FIELDS:
+                if key == "bl_thickness" and opts.get("layer_count", 0):
+                    continue
                 if key in opts:
-                    lines.append(f"{label} — {opts[key]:.12g}")
+                    if key == "layer_count":
+                        value = f"{opts[key]:.12g}" if opts[key] else "авто"
+                        lines.append(f"Заданное число рядов у стенки — {value}")
+                    else:
+                        lines.append(f"{label} — {opts[key]:.12g}")
             for key, label in (("wake_refine", "Сгущение по линиям следа"),
                                ("transition_refine", "Сгущение у точки перехода")):
                 if key in opts:

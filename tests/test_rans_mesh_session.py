@@ -40,7 +40,7 @@ def save_and_open(polar, tmp_path):
 
 @pytest.mark.parametrize("use_preview", [False, True])
 def test_mesh_recipe_and_working_field_survive_restart(monkeypatch, tmp_path, use_preview):
-    opts = rans_mesh.MeshOptions(yplus=0.73, ratio=1.19, growth=0.155,
+    opts = rans_mesh.MeshOptions(yplus=0.73, ratio=1.19, growth=0.155, layer_count=18,
                                  wake_refine=False, far_radius=18.0, far_size=2.1)
     criterion = rans.Convergence(orders=5.0, hold=7, cl_tol=1e-4, stall_ok=False)
     foil = naca4("0012")
@@ -64,6 +64,7 @@ def test_mesh_recipe_and_working_field_survive_restart(monkeypatch, tmp_path, us
     p = core.run_rans(foil, [2.0], 0.15, 1e6, mesh=preview, mesh_opts=current_opts,
                       conv=criterion, coarse_start=False)
     assert len(builds) == 1 and builds[0]["growth"] == 0.155
+    assert builds[0]["layer_count"] == 18
     assert p.field_ctx["mesh"] is mesh
     assert p.field_ctx["mesh_opts"] == mesh.mesh_opts == asdict(opts)
     assert p.field_ctx["conv"] == asdict(criterion)
