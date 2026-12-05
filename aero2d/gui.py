@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import os
 import copy
+import json
 import queue
+import tempfile
 import threading
 import time
 import traceback
@@ -18,9 +20,11 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure  # noqa: E402
 from matplotlib import colors as mpl_colors  # noqa: E402
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # noqa: E402
+from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk  # noqa: E402
 
 from . import core  # noqa: E402
+from .gui_theme import GuiTheme  # noqa: E402
+from .plot_theme import ThemedCanvas  # noqa: E402
 
 COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"]
 
@@ -31,7 +35,7 @@ class PlotTab:
         nb.add(self.frame, text=title)
         self.fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
         self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.fig, master=self.frame)
+        self.canvas = ThemedCanvas(self.fig, master=self.frame)
         NavigationToolbar2Tk(self.canvas, self.frame).update()
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
 
@@ -85,18 +89,23 @@ class App(tk.Tk):
         self.title(f"aero2d — аэродинамика профилей · версия {__version__}")
         self.geometry("1280x880")
         self.minsize(1000, 650)
-        self._init_fonts()
+        settings = self._read_ui_settings()
+        self.dark_theme = tk.BooleanVar(self, value=settings.get("theme") == "dark")
+        self._gui_theme = GuiTheme(self)
+        self._init_fonts(settings)
         self.polars: list[core.Polar] = []
         self.airfoil = None
         self.q: queue.Queue = queue.Queue()
         self.worker = None
         self.stop_flag = threading.Event()
         self._build()
+        self._apply_theme(save=False)
         self.preview_airfoil()
         self.after(100, self._poll)
 
     # ------------------------------------------------------------------ UI
     def _build(self):
+        ttk.Style(self).configure("Bad.TEntry", fieldbackground="#fde2df")
         # строка состояния внизу окна (всегда видна)
         sb = ttk.Frame(self, padding=(8, 3))
         sb.pack(side="bottom", fill="x")
@@ -336,6 +345,8 @@ class App(tk.Tk):
         vm.add_command(label="Крупнее шрифт", accelerator="Ctrl++", command=lambda: self.set_font_scale(+1))
         vm.add_command(label="Мельче шрифт", accelerator="Ctrl+−", command=lambda: self.set_font_scale(-1))
         vm.add_command(label="Обычный размер", accelerator="Ctrl+0", command=lambda: self.set_font_scale(0))
+        vm.add_separator()
+        vm.add_checkbutton(label="Тёмная тема", variable=self.dark_theme, command=self._apply_theme)
         mb.add_cascade(label="Вид", menu=vm)
         rm = tk.Menu(mb, tearoff=0)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
@@ -719,7 +730,59 @@ class App(tk.Tk):
 
     SETTINGS = os.path.join(os.path.expanduser("~"), ".aero2d_gui.json")
 
-    def _init_fonts(self):
+    def _read_ui_settings(self):
+        try:
+            with open(self.SETTINGS, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_ui_settings(self, **changes):
+        data = self._read_ui_settings()
+        data.update(changes)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=os.path.dirname(os.path.abspath(self.SETTINGS)),
+                                             prefix=".aero2d-", suffix=".tmp", delete=False) as fh:
+                temporary = fh.name
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(temporary, self.SETTINGS)
+            temporary = None
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def _plot_canvases(self):
+        canvases = [tab.canvas for tab in vars(self).values() if isinstance(tab, PlotTab)]
+        canvases.extend(self.__dict__[name] for name in ("mesh_canvas", "res_canvas", "mesh_hcanvas")
+                        if name in self.__dict__)
+        return canvases
+
+    def _apply_theme(self, save=True):
+        dark = self.dark_theme.get()
+        self._gui_theme.apply(dark)
+        for canvas in self._plot_canvases():
+            canvas.set_dark(dark)
+        # ttk row sizes belong to the active theme.
+        self.set_font_scale(None)
+        if save:
+            self._save_ui_settings(theme="dark" if dark else "light")
+
+    def _set_foreground(self, widget, color):
+        theme = self.__dict__.get("_gui_theme")
+        if theme is None:
+            widget.configure(foreground=color)
+        else:
+            theme.set_foreground(widget, color)
+
+    def _init_fonts(self, settings):
         """Именованные шрифты окна; их размер меняется меню «Вид» и запоминается между запусками."""
         from tkinter import font as tkfont
         self._fonts = {n: tkfont.nametofont(n) for n in ("TkDefaultFont", "TkTextFont", "TkFixedFont",
@@ -732,10 +795,8 @@ class App(tk.Tk):
         self._font_base["SmallFont"] = max(self._font_base["TkDefaultFont"] - 1, 7)
         self._font_step = 0
         try:
-            import json
-            with open(self.SETTINGS, encoding="utf-8") as fh:
-                self._font_step = int(json.load(fh).get("font_step", 0))
-        except (OSError, ValueError, AttributeError):
+            self._font_step = min(max(int(settings.get("font_step", 0)), -3), 6)
+        except (TypeError, ValueError, OverflowError):
             pass
         self.set_font_scale(None)
 
@@ -754,10 +815,7 @@ class App(tk.Tk):
             for c, w in self._table_widths.items():
                 self.table.column(c, width=int(w * k))
         # графики: надписи matplotlib крупнее вместе со шрифтом окна (dpi фигуры, размер в пикселях тот же)
-        canv = [t.canvas for t in vars(self).values() if isinstance(t, PlotTab)]
-        canv += [c for c in (getattr(self, "mesh_canvas", None), getattr(self, "res_canvas", None),
-                             getattr(self, "mesh_hcanvas", None)) if c]
-        for c in canv:
+        for c in self._plot_canvases():
             fig, w = c.figure, c.get_tk_widget()
             fig._original_dpi = 100 * k              # Tk-бэкенд пересчитывает dpi от исходного
             fig.set_dpi(100 * k)
@@ -765,12 +823,7 @@ class App(tk.Tk):
                 fig.set_size_inches(w.winfo_width() / fig.dpi, w.winfo_height() / fig.dpi, forward=False)
             c.draw_idle()
         if d is not None:
-            try:
-                import json
-                with open(self.SETTINGS, "w", encoding="utf-8") as fh:
-                    json.dump({"font_step": self._font_step}, fh)
-            except OSError:
-                pass
+            self._save_ui_settings(font_step=self._font_step)
 
     def show_error(self, title, text, details=""):
         """Понятное сообщение об ошибке; техническая трасса — по кнопке «Подробнее»."""
@@ -832,7 +885,7 @@ class App(tk.Tk):
         self.sst_inlet_button.configure(state="normal" if m == "rans" and model.startswith("sst") else "disabled")
         for key, (lb, fr_) in self._cond_rows.items():
             st = "normal" if need.get(key, True) else "disabled"
-            lb.configure(foreground="" if st == "normal" else "#999")
+            self._set_foreground(lb, "" if st == "normal" else "#999")
             for ch_ in fr_.winfo_children():
                 try:
                     ch_.configure(state=st)
@@ -1005,7 +1058,6 @@ class App(tk.Tk):
                     continue
             except tk.TclError:
                 continue
-            ttk.Style(self).configure("Bad.TEntry", fieldbackground="#fde2df")
             old = w.cget("style")
             w.configure(style="Bad.TEntry")
             w.focus_set()
@@ -2163,13 +2215,13 @@ class App(tk.Tk):
         ttk.Label(qp, textvariable=self.mesh_qhint, foreground="#555", wraplength=560).grid(
             row=3, column=0, sticky="w")
         self.mesh_hfig = Figure(figsize=(2.6, 1.6), dpi=100, layout="constrained")
-        self.mesh_hcanvas = FigureCanvasTkAgg(self.mesh_hfig, master=qp)
+        self.mesh_hcanvas = ThemedCanvas(self.mesh_hfig, master=qp)
         self.mesh_hcanvas.get_tk_widget().grid(row=2, column=1, rowspan=2, sticky="nsew", padx=(8, 0))
         qp.columnconfigure(0, weight=1)
         self._mesh_qrows = {}
         self._draw_quality_hist(None)
         self.mesh_fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
-        self.mesh_canvas = FigureCanvasTkAgg(self.mesh_fig, master=right)
+        self.mesh_canvas = ThemedCanvas(self.mesh_fig, master=right)
         NavigationToolbar2Tk(self.mesh_canvas, right).update()
         self.mesh_canvas.get_tk_widget().pack(fill="both", expand=True)
         self._mesh = None            # (подпись, сетка)
@@ -2517,7 +2569,7 @@ class App(tk.Tk):
         self._mesh_qrows = {}
         self.mesh_qt.delete(*self.mesh_qt.get_children())
         self.mesh_qsum.set("Постройте сетку для текущих параметров.")
-        self.mesh_qsum_lbl.configure(foreground="#555")
+        self._set_foreground(self.mesh_qsum_lbl, "#555")
         self.mesh_qsum2.set("")
         self.mesh_qhint.set("")
         self._draw_quality_hist(None)
@@ -2621,7 +2673,7 @@ class App(tk.Tk):
         self.mesh_qsum2.set(f"Ячеек {q['cells']:,} (четырёхугольников {q['quads']:,}), y⁺ ≈ {yp:.2f}"
                             .replace(",", " ") + ("; вершины острых кромок (ЗК) в итог не входят"
                                                   if only_singular else ""))
-        self.mesh_qsum_lbl.configure(foreground=["#1e7b34", "#9a5b00", "#b03a2e"][st])
+        self._set_foreground(self.mesh_qsum_lbl, ["#1e7b34", "#9a5b00", "#b03a2e"][st])
         readiness = rejection if rejection else "Эта сетка будет использована в расчёте RANS."
         layers = self._wall_layer_info(m, chord)
         detail = ""
@@ -2989,7 +3041,7 @@ class App(tk.Tk):
         timing_label.bind("<Configure>", lambda e: timing_label.configure(wraplength=max(180, e.width - 6)))
 
         self.res_fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
-        self.res_canvas = FigureCanvasTkAgg(self.res_fig, master=fr)
+        self.res_canvas = ThemedCanvas(self.res_fig, master=fr)
         NavigationToolbar2Tk(self.res_canvas, fr).update()
         self.res_canvas.get_tk_widget().pack(fill="both", expand=True)
         self._live = None
