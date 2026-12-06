@@ -62,6 +62,8 @@ class RansResult:
     status: str = ""                                # «сошлось», «не сошлось», «принято вручную», …
     history: dict = field(default_factory=dict)     # невязки по уравнениям, Cl, Cd по итерациям
     hinge_moments: list = field(default_factory=list)  # Ch в порядке заданных осей
+    hinge_pressure: list = field(default_factory=list)
+    hinge_friction: list = field(default_factory=list)
 
 
 @dataclass
@@ -1444,8 +1446,6 @@ class RansSolver:
         ut = ww[:, 1] * (-n[:, 1]) + ww[:, 2] * n[:, 0]
         tau = mu * ut / dn                       # вдоль t = (−ny, nx)
         q = 0.5 * self.mach**2
-        fx = (pw - 1 / GAM) * n[:, 0] * A - (-tau * (-n[:, 1])) * A
-        fy = (pw - 1 / GAM) * n[:, 1] * A - (-tau * n[:, 0]) * A
         # сила на тело: давление действует по нормали грани (в тело), трение — по направлению течения у стенки
         fxp = (pw - 1 / GAM) * n[:, 0] * A
         fyp = (pw - 1 / GAM) * n[:, 1] * A
@@ -1479,8 +1479,10 @@ class RansSolver:
         if include_hinges and self.hinges:
             walls = self.m.face_nodes[self.m.face_tag == 1]
             segments = self.m.nodes[walls]
-            force_over_q = np.column_stack((fxp + fxv, fyp + fyv)) / q
-            result["hinge_moments"] = integrate_hinge_loads(self.hinges, segments, self.body_w, force_over_q)
+            pressure = integrate_hinge_loads(self.hinges, segments, self.body_w, np.column_stack((fxp, fyp)) / q)
+            friction = integrate_hinge_loads(self.hinges, segments, self.body_w, np.column_stack((fxv, fyv)) / q)
+            result.update(hinge_moments=[p + f for p, f in zip(pressure, friction)],
+                          hinge_pressure=pressure, hinge_friction=friction)
         return result
 
     # ------------------------------------------------------------------
@@ -2163,7 +2165,9 @@ class RansSolver:
             control.monitor(dict(alpha=float(alpha), it=it, timing_summary=summary))
         return RansResult(alpha, fr["cl"], fr["cd"], fr["cdp"], fr["cdf"], fr["cm"], conv, it,
                           [h[0] for h in hist], fr["elements"], Q, status, H,
-                          hinge_moments=fr.get("hinge_moments", []))
+                          hinge_moments=fr.get("hinge_moments", []),
+                          hinge_pressure=fr.get("hinge_pressure", []),
+                          hinge_friction=fr.get("hinge_friction", []))
 
 
     def _turb_from(self, Q, out, winf):

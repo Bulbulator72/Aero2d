@@ -350,6 +350,7 @@ class App(tk.Tk):
         mb.add_cascade(label="Вид", menu=vm)
         rm = tk.Menu(mb, tearoff=0)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
+        rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
         rm.add_command(label="Переименовать расчёт…", command=self.rename_result)
         rm.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
@@ -548,43 +549,81 @@ class App(tk.Tk):
         except (OSError, ValueError) as error:
             messagebox.showerror("Оси шарниров", str(error), parent=self)
             return
-        window = tk.Toplevel(self)
+
+        def remember(hinges):
+            self._file_hinges[path] = hinges
+            self.preview_airfoil()
+
+        self._edit_hinge_axes(self, elements, self._file_hinges.get(path, ()), remember)
+
+    def _edit_hinge_axes(self, parent, elements, specs, on_apply, *, saved_field=False):
+        window = tk.Toplevel(parent)
         window.title("Оси шарниров")
-        window.transient(self)
+        window.transient(parent)
         frame = ttk.Frame(window, padding=10)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Отметьте подвижные элементы. X, Y и хорда органа задаются в единицах файла.",
-                  wraplength=450).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
-        for col, label in enumerate(("Орган", "X оси", "Y оси", "Хорда органа")):
+        labels = ("Орган", "X оси", "Y оси", "Хорда органа")
+        intro = "Отметьте подвижные элементы. X, Y и хорда органа задаются в единицах геометрии."
+        if saved_field:
+            labels += ("Направление к ЗК, °",)
+            intro += ("\nДля отдельного элемента оставьте направление пустым. Для руля на цельном контуре "
+                      "задайте угол от +X против часовой стрелки. Нагрузка будет взята за осью в этом направлении.")
+        ttk.Label(frame, text=intro, wraplength=560).grid(
+            row=0, column=0, columnspan=len(labels), sticky="w", pady=(0, 6))
+        for col, label in enumerate(labels):
             ttk.Label(frame, text=label).grid(row=1, column=col, sticky="w", padx=4)
-        saved = {entry["body"]: entry for entry in self._file_hinges.get(path, ())}
+        saved = {entry["body"]: entry for entry in specs}
         rows = []
         for body, element in enumerate(elements):
-            name = element.name.capitalize()
             hinge = saved.get(body)
+            name = hinge["name"] if hinge else element.name.capitalize()
             include = tk.BooleanVar(window, value=hinge is not None)
             values = (*hinge["axis"], hinge["chord"]) if hinge is not None else ("", "", "")
+            direction, angle = None, ""
+            if saved_field:
+                direction = hinge.get("direction") if hinge else None
+                if direction is not None:
+                    angle = str(float(np.degrees(np.arctan2(direction[1], direction[0]))))
+                values += (angle,)
             entries = [tk.StringVar(window, value=str(value)) for value in values]
             ttk.Checkbutton(frame, text=name, variable=include).grid(row=body + 2, column=0, sticky="w", padx=4)
             for col, entry in enumerate(entries, 1):
                 ttk.Entry(frame, textvariable=entry, width=12).grid(row=body + 2, column=col, padx=4, pady=2)
-            rows.append((body, name, include, entries))
+            rows.append((body, name, include, entries, direction, angle))
 
         def apply():
             try:
-                hinges = tuple(self._file_hinge(body, name, [entry.get() for entry in entries])
-                               for body, name, include, entries in rows if include.get())
+                hinges = []
+                for body, name, include, entries, direction, initial_angle in rows:
+                    if not include.get():
+                        continue
+                    fields = [entry.get() for entry in entries]
+                    hinge = self._file_hinge(body, name, fields[:3])
+                    if saved_field and fields[3].strip():
+                        try:
+                            angle = float(fields[3].strip().replace(",", "."))
+                            if not np.isfinite(angle):
+                                raise ValueError
+                        except ValueError:
+                            raise ValueError(f"{name}. Введите числом угол направления к задней кромке.") from None
+                        if fields[3].strip() == initial_angle:
+                            hinge["direction"] = direction
+                        else:
+                            angle = np.radians(angle)
+                            hinge["direction"] = (float(np.cos(angle)), float(np.sin(angle)))
+                    hinges.append(hinge)
+                if saved_field and not hinges:
+                    raise ValueError("Отметьте хотя бы один орган управления и задайте его ось.")
             except ValueError as error:
                 messagebox.showerror("Оси шарниров", str(error), parent=window)
                 return
-            self._file_hinges[path] = hinges
             window.destroy()
-            self.preview_airfoil()
+            on_apply(tuple(hinges))
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=len(rows) + 2, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        buttons.grid(row=len(rows) + 2, column=0, columnspan=len(labels), sticky="e", pady=(8, 0))
         ttk.Button(buttons, text="Отмена", command=window.destroy).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Применить", command=apply).pack(side="left")
+        ttk.Button(buttons, text="Пересчитать" if saved_field else "Применить", command=apply).pack(side="left")
         window.bind("<Escape>", lambda _: window.destroy())
         window.grab_set()
 
@@ -1314,6 +1353,8 @@ class App(tk.Tk):
                     self._save_rans_timing(msg[2])
                     self.replace_polar(msg[1], msg[2])
                     self._autosave()
+                elif msg[0] == "hinge_done":
+                    self._finish_hinge_postprocess(*msg[1:])
                 elif msg[0] == "field":
                     self._draw_field(*msg[1:])
                 elif msg[0] == "field_error":
@@ -1412,16 +1453,24 @@ class App(tk.Tk):
             choices[label] = p
         return choices
 
+    @staticmethod
+    def _has_hinge_field(p):
+        ctx = p.field_ctx or {}
+        states = ctx.get("states")
+        return (p.method == "rans" and ctx.get("mesh") is not None
+                and bool(ctx.get("elements")) and states is not None
+                and len(states) == len(p.alpha) and any(state is not None for state in states))
+
     def hinge_results_dialog(self):
-        choices = self._polar_choices(p for p in self.polars if self._hinge_series(p))
+        choices = self._polar_choices(p for p in self.polars if self._hinge_series(p) or self._has_hinge_field(p))
         if not choices:
-            messagebox.showinfo("Шарнирные моменты", "Сначала рассчитайте профиль с заданными осями шарниров.",
-                                parent=self)
+            messagebox.showinfo("Шарнирные моменты", "Откройте расчёт .a2d с сохранённым полем RANS "
+                                "или выполните расчёт с заданными осями шарниров.", parent=self)
             return
-        picked = self._selected_results()
+        picked = self._result_for_edit()
         selected = next(reversed(choices))
-        if len(picked) == 1:
-            selected = next((label for label, p in choices.items() if p is picked[0]), selected)
+        if picked is not None:
+            selected = next((label for label, p in choices.items() if p is picked), selected)
         window = tk.Toplevel(self)
         window.title("Шарнирные моменты")
         window.transient(self)
@@ -1431,14 +1480,19 @@ class App(tk.Tk):
         controls.pack(fill="x")
         ttk.Label(controls, text="Расчёт").pack(side="left", padx=(0, 6))
         current = tk.StringVar(window, value=selected)
-        selector = ttk.Combobox(controls, textvariable=current, values=list(choices), state="readonly", width=64)
+        selector = ttk.Combobox(controls, textvariable=current, values=list(choices), state="readonly", width=54)
         selector.pack(side="left", fill="x", expand=True)
         ttk.Label(frame, justify="left", text="Ch = M′ш / (q∞ · c²орг), где cорг — хорда органа.\n"
-                   "Положительный момент направлен по часовой стрелке на чертеже.").pack(anchor="w", pady=6)
-        columns = ("alpha", "organ", "ch", "x", "y", "chord", "ok")
+                   "Положительный момент направлен по часовой стрелке на чертеже.\n"
+                   "По опорной хорде — тот же момент относительно оси шарнира с нормировкой на q∞ · c²оп.").pack(
+                       anchor="w", pady=6)
+        message = tk.StringVar(window)
+        ttk.Label(frame, textvariable=message, anchor="w").pack(fill="x", pady=(0, 4))
+        columns = ("alpha", "organ", "ch", "pressure", "friction", "reference", "x", "y", "chord", "ok")
         table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=14)
-        labels = ("α, °", "Орган", "Ch", "X оси", "Y оси", "Хорда органа", "Надёжно")
-        for key, label, width in zip(columns, labels, (65, 175, 85, 90, 90, 110, 80)):
+        labels = ("α, °", "Орган", "Ch", "Давление", "Трение", "По опорной хорде", "X оси", "Y оси",
+                  "Хорда органа", "Надёжно")
+        for key, label, width in zip(columns, labels, (50, 130, 85, 84, 84, 128, 83, 83, 108, 80)):
             table.heading(key, text=label)
             table.column(key, width=width, anchor="w" if key == "organ" else "e", stretch=key == "organ")
         table.tag_configure("bad", foreground="#b03a2e")
@@ -1450,16 +1504,82 @@ class App(tk.Tk):
         def refresh(_=None):
             table.delete(*table.get_children())
             p = choices[current.get()]
+            entries = self._hinge_series(p)
+            has_field = self._has_hinge_field(p)
+            edit.configure(state="normal" if has_field else "disabled")
+            message.set("" if entries else "Задайте оси, чтобы вычислить моменты по сохранённому полю RANS.")
             show = lambda value: "—" if value is None or not np.isfinite(value) else f"{value:.6g}"
             for k, alpha in enumerate(p.alpha):
-                for entry in self._hinge_series(p):
+                for entry in entries:
                     x, y = entry.get("axis", (None, None))
+                    chord = entry.get("chord")
+                    ch = entry["ch"][k]
+                    pressure, friction = entry.get("ch_pressure"), entry.get("ch_friction")
                     table.insert("", "end", tags=() if p.ok[k] else ("bad",), values=(
-                        f"{alpha:g}", entry["name"], show(entry["ch"][k]), show(x), show(y),
-                        show(entry.get("chord")), "да" if p.ok[k] else "нет"))
+                        f"{alpha:g}", entry["name"], show(ch),
+                        show(pressure[k] if pressure is not None else None),
+                        show(friction[k] if friction is not None else None),
+                        show(ch * (chord / p.chord_ref)**2 if chord is not None else None),
+                        show(x), show(y), show(chord), "—" if not np.isfinite(ch) else ("да" if p.ok[k] else "нет")))
 
+        def recalculate():
+            if not self._edit_results_allowed() or getattr(self, "_hinge_pending", False):
+                return
+            label = current.get()
+            p = choices[label]
+            if not any(result is p for result in self.polars):
+                messagebox.showinfo("Шарнирные моменты", "Этот расчёт изменился. Откройте список заново.",
+                                    parent=window)
+                return
+            ctx = p.field_ctx
+            specs = (ctx.get("solver_opts") or {}).get("hinges") or self._hinge_series(p)
+            specs = tuple(spec for spec in specs if "body" in spec)
+
+            def on_finish(replacement):
+                if window.winfo_exists():
+                    if replacement is not None:
+                        choices[label] = replacement
+                    refresh()
+
+            def apply(hinges):
+                edit.configure(state="disabled")
+                message.set("Интегрирование нагрузки по сохранённому полю…")
+                self._start_hinge_postprocess(p, hinges, on_finish)
+
+            self._edit_hinge_axes(window, ctx["elements"], specs, apply, saved_field=True)
+
+        edit = ttk.Button(controls, text="Задать оси и пересчитать…", command=recalculate)
+        edit.pack(side="left", padx=(6, 0))
         selector.bind("<<ComboboxSelected>>", refresh)
         refresh()
+
+    def _start_hinge_postprocess(self, p, hinges, on_finish):
+        self._hinge_pending = True
+        self.status.set("Шарнирные моменты по сохранённому полю RANS…")
+
+        def job():
+            try:
+                new = core.recompute_rans_hinges(p, hinges)
+                self.q.put(("hinge_done", p, new, on_finish, None))
+            except Exception as error:  # noqa: BLE001
+                self.q.put(("hinge_done", p, None, on_finish, (str(error), traceback.format_exc())))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _finish_hinge_postprocess(self, old, new, on_finish, error):
+        self._hinge_pending = False
+        if error is not None:
+            self.status.set("Ошибка пересчёта шарнирных моментов")
+            self.show_error("Шарнирные моменты", *error)
+        elif any(p is old for p in self.polars):
+            self._remember_result_edit()
+            self.replace_polar(old, new, preserve_undo=True)
+            self._autosave()
+            self.status.set(f"Шарнирные моменты пересчитаны · {new.label}")
+        else:
+            new = None
+            self.status.set("Выбранный расчёт был изменён, шарнирные моменты не записаны.")
+        on_finish(new)
 
     def _style(self, ax, xl, yl):
         ax.grid(alpha=0.3)
@@ -3554,7 +3674,7 @@ class App(tk.Tk):
             if p.method == "rans" and p.label == src and p.field_ctx:
                 D = self._new_res()
                 D["timing"] = p.field_ctx.get("run_timing") or D["timing"]
-                for a, H in zip(p.field_ctx["alpha"], p.field_ctx["history"]):
+                for a, H in zip(p.field_ctx.get("alpha", p.alpha), p.field_ctx.get("history") or ()):
                     if H is None or not len(H["it"]):
                         continue
                     cf_ = H.get("cfl")

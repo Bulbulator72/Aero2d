@@ -1,0 +1,8 @@
+source,pdf_page,figure,alpha_deg,delta_flap_deg,delta_tab_deg,flap_gap_over_c,cl,ch_flap
+NACA WR L-377,26,6b,0,0,0,0,0.00,0.00
+NACA WR L-377,26,6b,0,5,0,0,0.35,-0.06
+NACA WR L-377,26,6b,0,10,0,0,0.60,-0.12
+NACA WR L-377,26,6b,0,15,0,0,0.79,-0.19
+NACA WR L-377,26,6b,0,0,0,0.005,0.00,0.00
+NACA WR L-377,26,6b,0,10,0,0.005,0.46,-0.11
+NACA WR L-377,26,6b,0,15,0,0.005,0.66,-0.20

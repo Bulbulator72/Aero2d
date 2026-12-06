@@ -97,7 +97,9 @@ def deflect(af: Airfoil, x_hinge: float, deflection: float, y_rel: float = 0.5) 
     y = np.concatenate([uy[::-1], ly[1:]])
     x[0] = x[-1] = 0.5 * (x[0] + x[-1])
     y[0] = y[-1] = 0.5 * (y[0] + y[-1])
-    return Airfoil(x, y, af.name + f", руль {deflection:g}°")
+    # При δ = 0 дуга вырождается, а на оси может уже быть исходный узел.
+    keep = np.r_[True, np.hypot(np.diff(x), np.diff(y)) > 1e-10]
+    return Airfoil(x[keep], y[keep], af.name + f", руль {deflection:g}°")
 
 
 def hinge_moment(x, y, cp, hinge, x_hinge, deflection, balance=0.0):

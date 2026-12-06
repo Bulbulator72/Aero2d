@@ -97,11 +97,16 @@ def _legacy_hinge_series(control, ch):
     return tuple(dict(spec, ch=ch) for spec in control_hinges(control)) or None
 
 
-def _hinge_series(specs, rows):
+_HINGE_ARRAYS = ('ch', 'ch_pressure', 'ch_friction')
+
+
+def _hinge_series(specs, rows, *, pressure=None, friction=None):
     if not specs:
         return None
-    values = np.asarray(rows, float).reshape(-1, len(specs))
-    return tuple(dict(spec, ch=values[:, i].copy()) for i, spec in enumerate(specs))
+    values = {key: np.asarray(table, float).reshape(-1, len(specs))
+              for key, table in zip(_HINGE_ARRAYS, (rows, pressure, friction)) if table is not None}
+    return tuple(dict(spec, **{key: table[:, i].copy() for key, table in values.items()})
+                 for i, spec in enumerate(specs))
 
 
 def _hinge_notes(specs, loads):
@@ -766,7 +771,12 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     if len(elements) > 1:
         notes.append("Cl по элементам: " + "; ".join(
             f"{r.alpha:g}°: " + ", ".join(f"{e['cl']:.3f}" for e in r.elements) for r in res if r))
-    hinge_rows = [r.hinge_moments if r is not None else [nan] * len(hinges) for r in res] if hinges else []
+    def hinge_rows(key):
+        rows = [getattr(r, key, ()) for r in res]
+        return [row if len(row) else [nan] * len(hinges) for row in rows]
+
+    series = (_hinge_series(hinges, hinge_rows('hinge_moments'), pressure=hinge_rows('hinge_pressure'),
+                            friction=hinge_rows('hinge_friction')) if hinges else None)
     notes += _hinge_notes(hinges, 'давление и трение')
     if any(spec['direction'] is not None for spec in hinges):
         notes.append('У руля в общем контуре учитывается поверхность за осью. '
@@ -787,7 +797,7 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     return Polar(f"{nm}, RANS-{tname}, Re={re:.3g}, M={mach:g}" + inlet_label, "rans", mach, alphas, cl, cd, cm, ok,
                  xs_all, cps_all, notes, re=re, cdf=cdf, chord_ref=float(chord), xref=xr_,
                  elem=(elem if len(elements) > 1 else None),
-                 hinge_moments=_hinge_series(hinges, hinge_rows),
+                 hinge_moments=series,
                  xtr_u=xtr_u if np.isfinite(xtr_u).any() else None,
                  xtr_l=xtr_l if np.isfinite(xtr_l).any() else None,
                  field_ctx=dict(method="rans", mesh=mesh, elements=elements, mach=mach, re=re, chord=chord,
@@ -797,6 +807,51 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
                                 solver_opts=copy.deepcopy(solver_opts or {}), sst_inlet=inlet,
                                 alpha=alphas, states=[r.state if r else None for r in res],
                                 history=[r.history if r else None for r in res]))
+
+
+def recompute_rans_hinges(p: Polar, hinges) -> Polar:
+    """Integrate wall loads for new axes on saved RANS states without advancing the flow."""
+    from .rans import RansSolver
+
+    ctx = p.field_ctx or {}
+    mesh, states = ctx.get('mesh'), ctx.get('states')
+    if ctx.get('method') != 'rans' or mesh is None or states is None or len(states) != len(p.alpha):
+        raise ValueError('Нужен расчёт RANS с сохранённой рабочей сеткой и полем течения.')
+    if all(state is None for state in states):
+        raise ValueError('В выбранном расчёте нет сохранённого поля ни для одного угла атаки.')
+    elements = ctx.get('elements')
+    if elements is None or len(elements) == 0:
+        raise ValueError('В выбранном расчёте отсутствует геометрия элементов профиля.')
+    specs = _hinge_specs(hinges, len(elements))
+    if not specs:
+        raise ValueError('Задайте хотя бы одну ось шарнира.')
+
+    options = dict(ctx.get('solver_opts') or {})
+    solver = RansSolver(mesh, ctx.get('mach', p.mach), ctx.get('re', p.re),
+                        chord=ctx.get('chord', p.chord_ref), xref=p.xref,
+                        structured_kernel=bool(options.get('structured_kernel')))
+    solver.turb_model = ctx.get('turb_model', options.get('turb_model', 'sa'))
+    solver.hinges = specs
+    keys = ('hinge_moments', 'hinge_pressure', 'hinge_friction')
+    rows = {key: np.full((len(states), len(specs)), np.nan) for key in keys}
+    for i, (state, alpha) in enumerate(zip(states, p.alpha)):
+        if state is None:
+            continue
+        state = np.asarray(state, float)
+        if state.ndim != 2 or state.shape[0] != mesh.n_cells or state.shape[1] not in (5, 6, 7):
+            raise ValueError(f'Сохранённое поле при α = {alpha:g}° несовместимо с рабочей сеткой RANS.')
+        loads = solver.forces(state, float(alpha), include_hinges=True)
+        for key in keys:
+            rows[key][i] = loads[key]
+
+    out = copy.copy(p)
+    out.hinge_moments = _hinge_series(specs, rows['hinge_moments'], pressure=rows['hinge_pressure'],
+                                      friction=rows['hinge_friction'])
+    options['hinges'] = specs
+    out.field_ctx = dict(ctx, solver_opts=options)
+    note = 'Шарнирные моменты пересчитаны по сохранённому полю RANS (давление и трение).'
+    out.notes = [n for n in p.notes if n != note] + [note]
+    return out
 
 
 def _rans_xtr(xc, jnode, x, gam, chord=1.0):
@@ -867,11 +922,14 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
     series_by_axis = {_hinge_key(s): s for s in p.hinge_moments or ()}
     for series in q.hinge_moments or ():
         key = _hinge_key(series)
-        old_series = series_by_axis.get(key)
-        values = (np.asarray(old_series['ch']).copy() if old_series is not None
-                  else np.full(len(alphas), np.nan))
-        values[updated] = series['ch'][finished]
-        series_by_axis[key] = dict(series, ch=values)
+        old_series = series_by_axis.get(key, {})
+        combined = dict(series)
+        for field in _HINGE_ARRAYS:
+            if field in series or field in old_series:
+                values = np.asarray(old_series[field]).copy() if field in old_series else np.full(len(alphas), np.nan)
+                values[updated] = np.asarray(series[field])[finished] if field in series else np.nan
+                combined[field] = values
+        series_by_axis[key] = combined
     out.hinge_moments = tuple(series_by_axis.values()) or None
     out.cp_x, out.cp = list(p.cp_x), list(p.cp)
     states, hist = list(ctx["states"]), list(ctx["history"])
@@ -968,31 +1026,40 @@ class _Stop(Exception):
 def save_csv(polars, path):
     polars = list(polars)
     axes = {}
+    components = {}
     legacy = None
     for p in polars:
         for series in p.hinge_moments or ():
             key = _hinge_key(series)
             name, body, (x, y), chord, direction = key
             region = '' if direction is None else f', δ={np.degrees(np.arctan2(-direction[1], direction[0])):.8g}°'
-            axes[key] = f'Ch {name} (элемент {body+1}, x={x:.12g}, y={y:.12g}, c={chord:.12g}{region})'
+            label = f'{name} (элемент {body+1}, x={x:.12g}, y={y:.12g}, c={chord:.12g}{region})'
+            axes[key, 'ch'] = f'Ch {label}'
+            for field, part in (('ch_pressure', 'давление'), ('ch_friction', 'трение')):
+                if field in series and np.isfinite(series[field]).any():
+                    components[key, field] = f'Ch {part} — {label}'
         if p.ch is not None and not p.hinge_moments:
             legacy = 'Ch руля (прежний расчёт)'
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f, delimiter=";")
         w.writerow(["расчёт", "метод", "M", "Re", "alpha", "Cl", "Cd", "Cdf", "Cm",
-                    "xtr_верх", "xtr_низ", "надёжно", *axes.values()] + ([legacy] if legacy else []))
+                    "xtr_верх", "xtr_низ", "надёжно", *axes.values(),
+                    *([legacy] if legacy else []), *components.values()])
         f6 = lambda v: "" if v is None or not np.isfinite(v) else f"{v:.6f}"
         for p in polars:
-            hinge_values = {_hinge_key(s): s['ch'] for s in p.hinge_moments or ()}
+            hinge_values = {(_hinge_key(s), field): s[field] for s in p.hinge_moments or ()
+                            for field in _HINGE_ARRAYS if field in s}
             for k in range(len(p.alpha)):
+                legacy_values = [f6(p.ch[k]) if p.ch is not None and not p.hinge_moments else ''] if legacy else []
                 w.writerow([p.label, p.method, f"{p.mach:g}",
                             "" if not np.isfinite(p.re) else f"{p.re:.4g}", f"{p.alpha[k]:g}",
                             f6(p.cl[k]), f6(p.cd[k]), f6(None if p.cdf is None else p.cdf[k]),
                             f6(p.cm[k]), f6(None if p.xtr_u is None else p.xtr_u[k]),
                             f6(None if p.xtr_l is None else p.xtr_l[k]),
                             "да" if p.ok[k] else "нет",
-                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in axes)]
-                           + ([f6(p.ch[k]) if p.ch is not None and not p.hinge_moments else ''] if legacy else []))
+                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in axes),
+                            *legacy_values,
+                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in components)])
 
 
 # ----------------------------------------------------------------------------
@@ -1017,7 +1084,9 @@ def take_angles(p: Polar, idx) -> Polar:
     n = len(p.alpha)
     q = copy.copy(p)
     if p.hinge_moments:
-        q.hinge_moments = tuple(dict(series, ch=np.asarray(series['ch'])[idx]) for series in p.hinge_moments)
+        q.hinge_moments = tuple(dict(series, **{key: np.asarray(series[key])[idx]
+                                               for key in _HINGE_ARRAYS if key in series})
+                                for series in p.hinge_moments)
     for name in _ANGLE_ARRAYS:
         v = getattr(p, name)
         if v is not None:
@@ -1073,10 +1142,16 @@ def merge_polars(old: Polar, new: Polar) -> Polar:
     q = copy.copy(old)
     old_hinges = {_hinge_key(s): s for s in o.hinge_moments or ()}
     new_hinges = {_hinge_key(s): s for s in w.hinge_moments or ()}
-    q.hinge_moments = tuple(
-        dict(spec, ch=np.concatenate((old_hinges[key]['ch'] if key in old_hinges else np.full(no, np.nan),
-                                     new_hinges[key]['ch'] if key in new_hinges else np.full(nw, np.nan))))
-        for key, spec in (old_hinges | new_hinges).items()) or None
+    all_hinges = []
+    for key, spec in (old_hinges | new_hinges).items():
+        first, second = old_hinges.get(key, {}), new_hinges.get(key, {})
+        combined = dict(spec)
+        for field in _HINGE_ARRAYS:
+            if field in first or field in second:
+                combined[field] = np.concatenate((first.get(field, np.full(no, np.nan)),
+                                                  second.get(field, np.full(nw, np.nan))))
+        all_hinges.append(combined)
+    q.hinge_moments = tuple(all_hinges) or None
     for name in _ANGLE_ARRAYS:
         u, v = getattr(o, name), getattr(w, name)
         if u is None and v is None:

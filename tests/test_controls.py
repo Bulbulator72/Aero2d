@@ -34,6 +34,19 @@ def test_hinge_moment_thin_airfoil_limit():
             assert abs(hinge_moment(r.x, r.y, r.cp, h, xh, de) / ch - 1) < 0.06
 
 
+def test_control_contour_with_neutral_deflection_or_hinge_at_existing_node():
+    af = naca4("0009", 61)
+    for xh, delta in ((.7, 0.), (af.x[21], 10.)):
+        shape = deflect(af, xh, delta)
+        assert np.all(np.hypot(np.diff(shape.x), np.diff(shape.y)) > 1e-10)
+        result = PanelSolver(shape).solve(0.)
+        ch = hinge_moment(result.x, result.y, result.cp, hinge_point(af, xh), xh, delta)
+        if delta == 0.:
+            assert abs(result.cl) < 1e-10 and abs(ch) < 1e-10
+        else:
+            assert result.cl > 0. and ch < 0.
+
+
 def test_balance_reduces_hinge_moment():
     af = naca4("0012", 201)
     h = hinge_point(af, 0.7)
