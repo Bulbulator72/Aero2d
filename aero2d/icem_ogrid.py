@@ -1,10 +1,30 @@
 """Automatic O-layer blocking with a bounded exterior cell budget."""
+from copy import copy
 from math import isfinite, sqrt
 
 from .icem_multi import build_multi_icem
 
 
 CELL_LIMIT = 400_000
+
+
+def _reject_reference_preview(mesh, elements, reflected, error, stage, topology):
+    from .icem_cgrid_reference import restore_reference_orientation
+    from .icem_quality import ICEMQualityError
+    from .rans_mesh import ICEM_GENERATION, OGRID_GENERATION
+
+    if reflected:
+        mesh = restore_reference_orientation(mesh, elements, cell_limit=CELL_LIMIT)
+    mesh.cgrid_reference = mesh.ogrid = mesh.icem = True
+    mesh.ogrid_quality_passed = False
+    mesh.ogrid_generation = OGRID_GENERATION
+    mesh.icem_generation = ICEM_GENERATION
+    mesh.generator = 'C-grid, предварительный каркас'
+    mesh.icem_topology = topology
+    message = f'{error} Показан предварительный каркас. Расчёт отключён.'
+    rejection = ICEMQualityError(message, dict(passed=False, stage=stage))
+    rejection.mesh = mesh
+    raise rejection from error
 
 
 def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
@@ -78,26 +98,18 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
             wake_size=wake_size, wake_block=wake_block, wake_h1_growth=wake_h1_growth,
             cell_limit=CELL_LIMIT, _layer_cache=layer_data, arc_nodes=32)
     if reference_layout and mesh.icem_report.get('adaptive_slot_spacing'):
-        from .icem_cgrid_reference import _reference_blocks, restore_reference_orientation
+        from .icem_cgrid_reference import _reference_blocks
 
         try:
             _reference_blocks(mesh, elements, chord, wake_size)
         except CompactLayoutError as error:
-            if reflected:
-                mesh = restore_reference_orientation(mesh, physical_elements, cell_limit=CELL_LIMIT)
-            mesh.ogrid = mesh.icem = True
-            mesh.ogrid_quality_passed = False
-            mesh.ogrid_generation = OGRID_GENERATION
-            mesh.icem_generation = ICEM_GENERATION
-            mesh.generator = 'C-grid, предварительный каркас'
-            mesh.icem_topology = 'Стык в щели собран. Для полос следа требуется другой каркас'
-            message = f'{error} Показан предварительный каркас. Расчёт отключён.'
-            rejection = ICEMQualityError(message, dict(passed=False, stage='wake_topology'))
-            rejection.mesh = mesh
-            raise rejection from error
-    if first_height is not None:
-        from copy import copy
-        coarse_seed = copy(mesh)  # Coordinate repair replaces arrays; keep the original node positions.
+            _reject_reference_preview(mesh, physical_elements, reflected, error, 'wake_topology',
+                                      'Стык в щели собран. Для полос следа требуется другой каркас')
+    paired_layout = reference_layout and mesh.icem_report.get('paired_slot_paths', False)
+    if first_height is not None or paired_layout:
+        # Coordinate repair replaces arrays; keep the original node positions.
+        coarse_seed = copy(mesh)
+        coarse_seed.icem_report = dict(mesh.icem_report)
     mesh = repair_determinant(mesh, elements, target=OGRID_DETERMINANT_LIMIT, cell_limit=CELL_LIMIT,
                               preserve_wall_rows=bool(layer_count))
     if reference_layout:
@@ -121,8 +133,19 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
             if refined is not None:
                 mesh = refined
         wake_alpha = -REFERENCE_ALPHA if reflected else REFERENCE_ALPHA
-        prepare_reference_envelope(mesh, elements, chord=chord, size=wake_size, length=wake_block,
-                                   wake_alpha=wake_alpha)
+        envelope_options = dict(chord=chord, size=wake_size, length=wake_block, wake_alpha=wake_alpha)
+        try:
+            prepare_reference_envelope(mesh, elements, **envelope_options)
+        except CompactLayoutError as error:
+            if not paired_layout:
+                raise
+            mesh = expanded if first_height is not None else coarse_seed
+            try:
+                prepare_reference_envelope(mesh, elements, smooth=False, **envelope_options)
+            except CompactLayoutError as seed_error:
+                _reject_reference_preview(mesh, physical_elements, reflected, seed_error, 'reference_envelope',
+                                          'Стык в щели собран. Показана исходная внешняя граница')
+            mesh.icem_report['reference_envelope_recovery'] = str(error)
         mesh = build_reference_layout(mesh, elements, chord=chord, size=wake_size, cell_limit=CELL_LIMIT)
         if reflected:
             elements = physical_elements
