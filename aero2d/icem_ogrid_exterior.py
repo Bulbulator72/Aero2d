@@ -36,8 +36,9 @@ def _count(stats, key, amount=1):
 def _slot_report(standard, adaptive, alternatives=None):
     layout_reasons = (
         ('no_paths', 'нет допустимых сторон одного из колец'),
-        ('no_wake_paths', 'нет допустимых раскладок со сторонами вдоль следа'),
+        ('no_wake_paths', 'нет допустимой раскладки при привязке к следу'),
         ('no_count', 'разное число интервалов на стыке'),
+        ('box_projection', 'габариты переходных блоков несовместимы в проекции'),
         ('radius', 'блоки выходят за внешнюю область'),
         ('budget', 'превышен лимит ячеек'),
         ('flat_fold', 'складки при построении блоков'),
@@ -52,6 +53,12 @@ def _slot_report(standard, adaptive, alternatives=None):
         ('side_step', 'не удалось согласовать шаг соседних сторон'),
         ('lp_error', 'сбой решателя распределения узлов'),
     )
+    screening_reasons = (
+        ('screen_side_order', 'нет допустимого порядка узлов на всей стороне'),
+        ('screen_split', 'неподходящая опорная точка стыка'),
+        ('screen_bounds', 'диапазоны положений общих узлов не пересекаются'),
+        ('screen_order', 'нет общего порядка узлов'),
+    )
     lines = []
     for mode, counts in (('Обычный подбор', standard), ('Подбор общих узлов', adaptive),
                          ('Подбор пар раскладок колец', alternatives)):
@@ -64,6 +71,18 @@ def _slot_report(standard, adaptive, alternatives=None):
         if counts['pairs']:
             lines.append('. '.join([f'Пар с одинаковым числом интервалов проверено — {counts["pairs"]}',
                                     *pairs]) + '.')
+        if counts['screen_pairs']:
+            screen = [f'{label} — {counts[key]}' for key, label in screening_reasons if counts[key]]
+            lines.append('. '.join([f'Первично проверено пар — {counts["screen_pairs"]}', *screen]) + '.')
+            lines.append(f'Прошли первичный отбор — {counts["screen_eligible"]}. '
+                         f'Вне лимита перебора — {counts["screen_eligible"] - counts["shortlisted"]}. '
+                         f'Передано на согласование — {counts["joint_attempts"]}. '
+                         f'Из отобранных не проверено — {counts["shortlisted"] - counts["joint_attempts"]}.')
+            if pairs:
+                lines.append('. '.join(pairs) + '.')
+        if counts['screen_pairs'] or counts['lp_attempts']:
+            lines.append(f'Запусков линейной оптимизации — {counts["lp_attempts"]}. '
+                         f'Найдены позиции узлов — {counts["lp_accepted"]}.')
     return SLOT_DIAGNOSTICS_MARKER + '\n'.join(lines) if lines else ''
 
 
@@ -232,6 +251,11 @@ def _ring_paths(ring, normals, corners, quality, divider_side, split, *, alterna
     paths = {}
     for (first, last), (ids, param) in edges[0].items():
         lo, hi = (v[ids] for v in bounds[divider_side])
+        if alternatives:
+            # A pinned cut must also admit every node on the nonshared
+            # part of its side. Apply this before keeping one path per cut.
+            lo = np.maximum.accumulate(lo)
+            hi = np.minimum.accumulate(hi[::-1])[::-1]
         cuts = np.flatnonzero((lo <= split) & (hi >= split))
         cuts = cuts[(cuts >= 2) & (cuts <= len(ids)-3)]
         if not len(cuts):
@@ -280,10 +304,11 @@ def _rect(x0, y0, x1, y1):
 
 
 def _layout(main, flap, chord, min_quality, margin, *, alternatives=False,
-            wake_stations=(None, None), slot_tail_margin=.045):
+            wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045):
     all_points = np.concatenate((main, flap))
     x0, x3 = all_points[:, 0].min()-margin*chord, all_points[:, 0].max()+margin*chord
-    x1, x2 = flap[:, 0].min()-.035*chord, main[:, 0].max()+slot_tail_margin*chord
+    x1 = flap[:, 0].min()-slot_head_margin*chord
+    x2 = main[:, 0].max()+slot_tail_margin*chord
     y0, y3 = all_points[:, 1].min()-margin*chord, all_points[:, 1].max()+margin*chord
     sy = .5*(main[:, 1].min()+flap[:, 1].max())
     if not x0 < x1 < x2 < x3:
@@ -297,15 +322,33 @@ def _layout(main, flap, chord, min_quality, margin, *, alternatives=False,
 
 
 def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
-                   wake_stations=(None, None), slot_tail_margin=.045):
-    rotation, gap = _frame(main, flap)
-    rings = main @ rotation, flap @ rotation
-    for margin in (.18, .28, .38):
-        for q in (.5, .35, .2, .05):
+                   wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045,
+                   separator_axes=False, compact_search=False):
+    if separator_axes:
+        # A certified curved separator already places the flattened rings
+        # on opposite sides of its local x axis.
+        rotation = np.eye(2)
+        gap = float(main[:, 1].min()-flap[:, 1].max())
+        if gap <= 0.:
+            raise StraightSeparatorError('Для координат разделителя нет зазора в проекции.')
+        rings = main, flap
+    else:
+        rotation, gap = _frame(main, flap)
+        rings = main @ rotation, flap @ rotation
+    margins = (.18, .28) if compact_search else (.18, .28, .38)
+    grades = (.2, .05) if compact_search else (.5, .35, .2, .05)
+    for margin in margins:
+        for q in grades:
             _count(stats, 'layouts')
-            boxes, splits, paths = _layout(*rings, chord, q, margin,
-                                           alternatives=alternatives, wake_stations=wake_stations,
-                                           slot_tail_margin=slot_tail_margin)
+            try:
+                boxes, splits, paths = _layout(*rings, chord, q, margin,
+                                               alternatives=alternatives, wake_stations=wake_stations,
+                                               slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin)
+            except CompactLayoutError:
+                if not alternatives:
+                    raise
+                _count(stats, 'box_projection')
+                continue
             if not all(paths):
                 _count(stats, 'no_wake_paths' if any(station is not None for station in wake_stations) else 'no_paths')
             elif paths[0].keys() & paths[1].keys():
@@ -527,11 +570,13 @@ def _joint_slot_sides(picks, rings, boxes, count, *, stats=None):
     ident = eye(n, format='csr')
     limits = vstack((grading, hstack((ident, -ident)), hstack((-ident, -ident))), format='csr')
     bounds = np.column_stack((np.r_[lower, np.zeros(n)], np.r_[upper, np.full(n, np.inf)]))
+    _count(stats, 'lp_attempts')
     solution = linprog(np.r_[np.zeros(n), weight], A_ub=limits, b_ub=np.r_[rhs, target, -target],
                        bounds=bounds, method='highs')
     if not solution.success:
         _count(stats, 'step' if solution.status == 2 else 'lp_error')
         return None
+    _count(stats, 'lp_accepted')
     chosen = []
     for body, layout in enumerate(layouts):
         sides = [(ids, (solution.x[index] - origin) / span) for ids, index, origin, span in layout]
@@ -554,10 +599,21 @@ def _join_slot_adaptive(paths, main, flap, boxes, maximum_attempts=32, *, stats=
 
 
 def _seam_window(path, split, reverse=False):
-    """Bounds in the shared left-to-right coordinate, including both anchors."""
+    """Bounds on the overlap after enforcing monotonicity on the whole side."""
     _, sides, cut, (lower, upper) = path
-    ids = sides[0][0][cut:]
-    low, high = (lower[ids]-split)/(1.-split), (upper[ids]-split)/(1.-split)
+    ids = sides[0][0]
+    low, high = lower[ids].copy(), upper[ids].copy()
+    anchors = [0, cut, len(ids)-1]
+    positions = np.array([0., split, 1.])
+    tol = 1.e-12
+    if np.any(positions < low[anchors]-tol) or np.any(positions > high[anchors]+tol):
+        return None
+    low[anchors] = high[anchors] = positions
+    low = np.maximum.accumulate(low)
+    high = np.minimum.accumulate(high[::-1])[::-1]
+    if np.any(low > high+tol):
+        return None
+    low, high = (low[cut:]-split)/(1.-split), (high[cut:]-split)/(1.-split)
     return (1.-high[::-1], 1.-low[::-1]) if reverse else (low, high)
 
 
@@ -567,10 +623,18 @@ def _compatible_slot_pairs(paths, splits, stats):
     endpoints = np.array([0., 1.])
     for count in sorted(paths[0].keys() & paths[1].keys()):
         main_paths, flap_paths = (body[count] for body in paths)
-        lower_flap, upper_flap = np.asarray([
-            _seam_window(path, splits[1], reverse=True) for path in flap_paths]).transpose(1, 0, 2)
-        for main_path in main_paths:
-            low, high = _seam_window(main_path, splits[0])
+        windows_main = [(path, _seam_window(path, splits[0])) for path in main_paths]
+        windows_flap = [(path, _seam_window(path, splits[1], reverse=True)) for path in flap_paths]
+        windows_main = [(path, window) for path, window in windows_main if window is not None]
+        windows_flap = [(path, window) for path, window in windows_flap if window is not None]
+        total_pairs = len(main_paths)*len(flap_paths)
+        _count(stats, 'screen_pairs', total_pairs)
+        _count(stats, 'screen_side_order', total_pairs-len(windows_main)*len(windows_flap))
+        if not windows_main or not windows_flap:
+            continue
+        flap_paths, flap_bounds = zip(*windows_flap)
+        lower_flap, upper_flap = np.asarray(flap_bounds).transpose(1, 0, 2)
+        for main_path, (low, high) in windows_main:
             lower = np.maximum(lower_flap, low)
             upper = np.minimum(upper_flap, high)
             anchored = np.all((lower[:, [0, -1]] <= endpoints+tol)
@@ -579,10 +643,10 @@ def _compatible_slot_pairs(paths, splits, stats):
             overlaps = np.all(lower <= upper+tol, axis=1) & anchored
             ordered = np.all(np.maximum.accumulate(lower, axis=1) <= upper+tol, axis=1)
             eligible = np.flatnonzero(overlaps & ordered)
-            _count(stats, 'pairs', len(flap_paths))
-            _count(stats, 'split', np.count_nonzero(~anchored))
-            _count(stats, 'bounds', np.count_nonzero(anchored & ~overlaps))
-            _count(stats, 'order', np.count_nonzero(overlaps & ~ordered))
+            _count(stats, 'screen_split', np.count_nonzero(~anchored))
+            _count(stats, 'screen_bounds', np.count_nonzero(anchored & ~overlaps))
+            _count(stats, 'screen_order', np.count_nonzero(overlaps & ~ordered))
+            _count(stats, 'screen_eligible', len(eligible))
             for index in eligible:
                 flap_path = flap_paths[index]
                 yield main_path[0]+flap_path[0], count, (main_path, flap_path)
@@ -590,9 +654,26 @@ def _compatible_slot_pairs(paths, splits, stats):
 
 def _join_slot_alternatives(paths, main, flap, boxes, splits, maximum_attempts=32, *, stats=None):
     """Pair ring mappings with feasible shared bounds before solving the grading LP."""
-    candidates = nlargest(maximum_attempts, _compatible_slot_pairs(paths, splits, stats),
-                          key=lambda candidate: candidate[0])
+    best_per_count = {}
+
+    def ranked_pairs():
+        for candidate in _compatible_slot_pairs(paths, splits, stats):
+            score, count, _ = candidate
+            previous = best_per_count.get(count)
+            if previous is None or score > previous[0]:
+                best_per_count[count] = candidate
+            yield candidate
+
+    candidates = nlargest(maximum_attempts, ranked_pairs(), key=lambda candidate: candidate[0])
+    # Keep the original ranking first. If it only explores a few interval
+    # counts, a bounded reserve can still try different cap dimensions.
+    for _, count, _ in candidates:
+        best_per_count.pop(count, None)
+    candidates.extend(nlargest(min(8, maximum_attempts), best_per_count.values(),
+                                key=lambda candidate: candidate[0]))
+    _count(stats, 'shortlisted', len(candidates))
     for _, count, picks in candidates:
+        _count(stats, 'joint_attempts')
         chosen = _joint_slot_sides(picks, (main, flap), boxes, count, stats=stats)
         if chosen is not None:
             yield chosen
@@ -643,14 +724,16 @@ def _cap(horizontal_side, vertical_side):
 def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                        far_rows, last_height, source_cells, cell_limit, radius,
                        curved=None, adaptive=False, alternatives=False, wake_stations=(None, None),
-                       slot_tail_margin=.045, stats=None):
+                       slot_head_margin=.035, slot_tail_margin=.045, separator_axes=False,
+                       compact_search=False, stats=None):
     """Check integer dimensions before mapping the exterior nodes."""
     least_cells = None
     folded = False
     best = None
     diagnostics = {} if stats is None else dict(stats=stats)
     layout_options = (dict(diagnostics, alternatives=True, wake_stations=wake_stations,
-                           slot_tail_margin=slot_tail_margin) if alternatives else diagnostics)
+                           slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin,
+                           separator_axes=separator_axes, compact_search=compact_search) if alternatives else diagnostics)
     for margin, q, boxes, splits, paths, rings, rotation, gap in _search_layout(main, flap, chord, **layout_options):
         projected = np.vstack(boxes)
         if .5*np.ptp(projected, axis=0).max() >= radius:
@@ -699,7 +782,8 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                     nearbox_margin=margin*chord, slot_intervals=mi[0]-a,
                     adaptive_slot_spacing=adaptive or alternatives)
                 if alternatives:
-                    mapped[-1].update(paired_slot_paths=True, slot_tail_margin=slot_tail_margin*chord)
+                    mapped[-1].update(paired_slot_paths=True, slot_head_margin=slot_head_margin*chord,
+                                      slot_tail_margin=slot_tail_margin*chord, slot_separator_axes=separator_axes)
                 if not (adaptive or alternatives):
                     return mapped
                 if best is None or quality > best[-1]['seed_quality']:
@@ -817,16 +901,27 @@ def _curve_pairs(separators, rings):
 
 
 def _curved_pair_layout(pairs, radial, arguments, stats):
-    for separator, flattened in pairs:
-        try:
-            diagnostics = {} if stats is None else dict(stats=stats)
-            M, F, upper, lower, rotation, plan = _mapped_nearfield(
-                *flattened, **arguments, curved=(separator, radial), alternatives=True, **diagnostics)
-        except CompactLayoutError:
-            continue
-        plan.update(slot_separator='curved', separator_clearance=separator.clearance,
-                    separator_max_slope=separator.slope)
-        return M, F, upper, lower, rotation, plan, separator
+    shapes = ({},)
+    if 'wake_stations' in arguments:
+        pairs = tuple(pairs)
+        # Keep the existing search first, then free the two cap corner
+        # positions. The flattened separator's axes give a second choice of
+        # downstream direction when maximum projected clearance tilts a box.
+        shapes += (dict(slot_tail_margin=.02, compact_search=True),
+                   dict(slot_head_margin=.02, slot_tail_margin=.012, compact_search=True),
+                   dict(slot_head_margin=.02, slot_tail_margin=.012,
+                        separator_axes=True, compact_search=True))
+    diagnostics = {} if stats is None else dict(stats=stats)
+    for shape in shapes:
+        for separator, flattened in pairs:
+            try:
+                M, F, upper, lower, rotation, plan = _mapped_nearfield(
+                    *flattened, **arguments, curved=(separator, radial), alternatives=True, **shape, **diagnostics)
+            except CompactLayoutError:
+                continue
+            plan.update(slot_separator='curved', separator_clearance=separator.clearance,
+                        separator_max_slope=separator.slope)
+            return M, F, upper, lower, rotation, plan, separator
     return None
 
 
