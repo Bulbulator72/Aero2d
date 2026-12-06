@@ -59,7 +59,7 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                          layer_count=layer_count)
     mesh = None
     layout_error = None
-    separator_options = dict(allow_curved_separator=True) if reference_layout else {}
+    separator_options = dict(allow_curved_separator=True, align_wakes=True) if reference_layout else {}
     if len(elements) == 2:
         try:
             mesh = build_compact_exterior(elements, layer_data, chord=chord,

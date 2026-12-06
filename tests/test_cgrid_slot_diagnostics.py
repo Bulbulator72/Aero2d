@@ -7,17 +7,27 @@ import pytest
 
 from aero2d import icem_cgrid_separator, icem_ogrid_exterior as exterior
 from aero2d.gui import App
+from aero2d.icem_cgrid_reference import build_reference_layout
 from aero2d.icem_ogrid_layers import _layers
 from aero2d.multi import load_multi
+from aero2d.rans_mesh import cell_quality
 
 
-def test_real_gap13_distinguishes_common_count_from_incompatible_positions():
+@pytest.fixture(scope='module')
+def gap13_compact():
     path = Path(__file__).resolve().parents[1] / 'examples' / 'nlr7301_gap13.dat'
     elements = load_multi(path)
     layers = _layers(elements, 1., 1e6, 1., 1.2, .006, .01, 1.2, .008, None)
+    options = dict(chord=1., far_radius=50., far_size=8., growth=.25,
+                   cell_limit=400_000, allow_curved_separator=True)
+    return elements, layers, options
+
+
+def test_real_gap13_distinguishes_common_count_from_incompatible_positions(gap13_compact, monkeypatch):
+    elements, layers, options = gap13_compact
+    monkeypatch.setattr(exterior, '_join_slot_alternatives', lambda *args, **kwargs: iter(()))
     with pytest.raises(exterior.CompactLayoutError) as rejected:
-        exterior.build_compact_exterior(elements, layers, chord=1., far_radius=50., far_size=8.,
-                                        growth=.25, cell_limit=400_000, allow_curved_separator=True)
+        exterior.build_compact_exterior(elements, layers, **options)
 
     message = str(rejected.value)
     summary, marker, report = message.partition(exterior.SLOT_DIAGNOSTICS_MARKER)
@@ -27,6 +37,30 @@ def test_real_gap13_distinguishes_common_count_from_incompatible_positions():
     assert len(counts) == 2 and min(counts) > 0
     assert incompatible == counts
     assert 'ограничения шага узлов несовместимы' not in report
+
+
+def test_gap13_builds_conforming_slot_without_moving_wall_layers(gap13_compact):
+    elements, layers, options = gap13_compact
+    mesh = exterior.build_compact_exterior(elements, layers, **options, align_wakes=True)
+
+    assert mesh.all_quad and 0 < mesh.n_cells <= options['cell_limit']
+    assert mesh.icem_report['paired_slot_paths']
+    np.testing.assert_array_equal(mesh.nodes[:len(layers[0].nodes)], layers[0].nodes)
+    assert cell_quality(mesh)['det'].min() > 0.
+    slot_faces = 0
+    for link in mesh.structured_interfaces:
+        blocks = [mesh.structured_blocks[link[key]] for key in ('block_a', 'block_b')]
+        if all(block['kind'] == 'outer' for block in blocks) and {block['body'] for block in blocks} == {0, 1}:
+            np.testing.assert_array_equal(link['node_ids_a'], link['node_ids_b'][::-1])
+            assert np.all(mesh.face_tag[link['face_ids']] == 0)
+            slot_faces += len(link['face_ids'])
+    assert 0 < slot_faces == mesh.icem_report['slot_intervals']
+
+    reference = build_reference_layout(mesh, elements, chord=1., size=.008, cell_limit=options['cell_limit'])
+    assert reference.n_cells == mesh.n_cells
+    assert {block['name'] for block in reference.structured_blocks if block.get('region') == 'wake'} == {
+        'Main wake', 'Flap wake'}
+    np.testing.assert_array_equal(reference.nodes[:len(layers[0].nodes)], layers[0].nodes)
 
 
 def test_curved_failure_aggregates_standard_and_adaptive_counts(monkeypatch):
@@ -45,6 +79,7 @@ def test_curved_failure_aggregates_standard_and_adaptive_counts(monkeypatch):
     message = str(failure.value)
     assert 'Обычный подбор\nРаскладок проверено — 72' in message
     assert 'Подбор общих узлов\nРаскладок проверено — 48' in message
+    assert 'Подбор пар раскладок колец\nРаскладок проверено — 72' in message
     assert 'разное число интервалов на стыке — 12' in message
 
 

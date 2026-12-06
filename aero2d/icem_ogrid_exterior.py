@@ -8,6 +8,7 @@ to the assembled mesh before use by the solver.
 from __future__ import annotations
 
 from collections import Counter
+from heapq import nlargest
 
 import numpy as np
 try:
@@ -32,9 +33,10 @@ def _count(stats, key, amount=1):
         stats[key] += amount
 
 
-def _slot_report(standard, adaptive):
+def _slot_report(standard, adaptive, alternatives=None):
     layout_reasons = (
         ('no_paths', 'нет допустимых сторон одного из колец'),
+        ('no_wake_paths', 'нет допустимых раскладок со сторонами вдоль следа'),
         ('no_count', 'разное число интервалов на стыке'),
         ('radius', 'блоки выходят за внешнюю область'),
         ('budget', 'превышен лимит ячеек'),
@@ -51,7 +53,8 @@ def _slot_report(standard, adaptive):
         ('lp_error', 'сбой решателя распределения узлов'),
     )
     lines = []
-    for mode, counts in (('Обычный подбор', standard), ('Подбор общих узлов', adaptive)):
+    for mode, counts in (('Обычный подбор', standard), ('Подбор общих узлов', adaptive),
+                         ('Подбор пар раскладок колец', alternatives)):
         if not counts:
             continue
         lines.append(mode)
@@ -211,7 +214,7 @@ def _corner_links(ring, normals, corners, quality):
     return edges, bounds
 
 
-def _ring_paths(ring, normals, corners, quality, divider_side, split):
+def _ring_paths(ring, normals, corners, quality, divider_side, split, *, alternatives=False, wake_station=None):
     edges, bounds = _corner_links(ring, normals, corners, quality)
     edges = edges[divider_side:] + edges[:divider_side]
     corner_scores = []
@@ -235,7 +238,15 @@ def _ring_paths(ring, normals, corners, quality, divider_side, split):
             continue
         best = None
         for second in following.get(last, ()):
+            if wake_station is not None and divider_side == 0:
+                # Main downstream side immediately follows its slot side.
+                if not 2 <= (wake_station-last)%n <= (second-last)%n-2:
+                    continue
             for third in previous.get(first, ()):
+                if wake_station is not None and divider_side == 2:
+                    # The flap downstream side comes before the slot side.
+                    if not 2 <= (wake_station-third)%n <= (first-third)%n-2:
+                        continue
                 if (second, third) not in edges[2]:
                     continue
                 width = (last-first)%n + (second-last)%n + (third-second)%n + (first-third)%n
@@ -253,39 +264,50 @@ def _ring_paths(ring, normals, corners, quality, divider_side, split):
         for cut in cuts:
             count = len(ids)-1-cut
             candidate = (score-abs(param[cut]-split), sides, int(cut), bounds[divider_side])
-            if count not in paths or candidate[0] > paths[count][0]:
-                paths[count] = candidate
-    return paths
+            group = paths.setdefault(count, {})
+            # At equal interval count the cut node determines the complete
+            # sequence along the seam, regardless of the other three sides.
+            station = int(ids[cut]) if alternatives else None
+            if station not in group or candidate[0] > group[station][0]:
+                group[station] = candidate
+    if alternatives:
+        return {count: list(group.values()) for count, group in paths.items()}
+    return {count: group[None] for count, group in paths.items()}
 
 
 def _rect(x0, y0, x1, y1):
     return np.array(((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
 
 
-def _layout(main, flap, chord, min_quality, margin):
+def _layout(main, flap, chord, min_quality, margin, *, alternatives=False,
+            wake_stations=(None, None), slot_tail_margin=.045):
     all_points = np.concatenate((main, flap))
     x0, x3 = all_points[:, 0].min()-margin*chord, all_points[:, 0].max()+margin*chord
-    x1, x2 = flap[:, 0].min()-.035*chord, main[:, 0].max()+.045*chord
+    x1, x2 = flap[:, 0].min()-.035*chord, main[:, 0].max()+slot_tail_margin*chord
     y0, y3 = all_points[:, 1].min()-margin*chord, all_points[:, 1].max()+margin*chord
     sy = .5*(main[:, 1].min()+flap[:, 1].max())
     if not x0 < x1 < x2 < x3:
         raise CompactLayoutError("По проекции контуров нельзя разместить переходные блоки около щели.")
     boxes = _rect(x0, sy, x2, y3), _rect(x1, y0, x3, sy)
     splits = (x1-x0)/(x2-x0), (x3-x2)/(x3-x1)
-    paths = [_ring_paths(ring, _normals(ring), box, min_quality, side, split)
-             for ring, box, side, split in zip((main, flap), boxes, (0, 2), splits)]
+    paths = [_ring_paths(ring, _normals(ring), box, min_quality, side, split,
+                         alternatives=alternatives, wake_station=wake_station)
+             for ring, box, side, split, wake_station in zip((main, flap), boxes, (0, 2), splits, wake_stations)]
     return boxes, splits, paths
 
 
-def _search_layout(main, flap, chord, stats=None):
+def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
+                   wake_stations=(None, None), slot_tail_margin=.045):
     rotation, gap = _frame(main, flap)
     rings = main @ rotation, flap @ rotation
     for margin in (.18, .28, .38):
         for q in (.5, .35, .2, .05):
             _count(stats, 'layouts')
-            boxes, splits, paths = _layout(*rings, chord, q, margin)
+            boxes, splits, paths = _layout(*rings, chord, q, margin,
+                                           alternatives=alternatives, wake_stations=wake_stations,
+                                           slot_tail_margin=slot_tail_margin)
             if not all(paths):
-                _count(stats, 'no_paths')
+                _count(stats, 'no_wake_paths' if any(station is not None for station in wake_stations) else 'no_paths')
             elif paths[0].keys() & paths[1].keys():
                 yield margin, q, boxes, splits, paths, rings, rotation, gap
             else:
@@ -531,6 +553,51 @@ def _join_slot_adaptive(paths, main, flap, boxes, maximum_attempts=32, *, stats=
     return None
 
 
+def _seam_window(path, split, reverse=False):
+    """Bounds in the shared left-to-right coordinate, including both anchors."""
+    _, sides, cut, (lower, upper) = path
+    ids = sides[0][0][cut:]
+    low, high = (lower[ids]-split)/(1.-split), (upper[ids]-split)/(1.-split)
+    return (1.-high[::-1], 1.-low[::-1]) if reverse else (low, high)
+
+
+def _compatible_slot_pairs(paths, splits, stats):
+    """Filter candidates by the anchors, common intervals and their order."""
+    tol = 1.e-12
+    endpoints = np.array([0., 1.])
+    for count in sorted(paths[0].keys() & paths[1].keys()):
+        main_paths, flap_paths = (body[count] for body in paths)
+        lower_flap, upper_flap = np.asarray([
+            _seam_window(path, splits[1], reverse=True) for path in flap_paths]).transpose(1, 0, 2)
+        for main_path in main_paths:
+            low, high = _seam_window(main_path, splits[0])
+            lower = np.maximum(lower_flap, low)
+            upper = np.minimum(upper_flap, high)
+            anchored = np.all((lower[:, [0, -1]] <= endpoints+tol)
+                              & (upper[:, [0, -1]] >= endpoints-tol), axis=1)
+            lower[:, [0, -1]] = upper[:, [0, -1]] = endpoints
+            overlaps = np.all(lower <= upper+tol, axis=1) & anchored
+            ordered = np.all(np.maximum.accumulate(lower, axis=1) <= upper+tol, axis=1)
+            eligible = np.flatnonzero(overlaps & ordered)
+            _count(stats, 'pairs', len(flap_paths))
+            _count(stats, 'split', np.count_nonzero(~anchored))
+            _count(stats, 'bounds', np.count_nonzero(anchored & ~overlaps))
+            _count(stats, 'order', np.count_nonzero(overlaps & ~ordered))
+            for index in eligible:
+                flap_path = flap_paths[index]
+                yield main_path[0]+flap_path[0], count, (main_path, flap_path)
+
+
+def _join_slot_alternatives(paths, main, flap, boxes, splits, maximum_attempts=32, *, stats=None):
+    """Pair ring mappings with feasible shared bounds before solving the grading LP."""
+    candidates = nlargest(maximum_attempts, _compatible_slot_pairs(paths, splits, stats),
+                          key=lambda candidate: candidate[0])
+    for _, count, picks in candidates:
+        chosen = _joint_slot_sides(picks, (main, flap), boxes, count, stats=stats)
+        if chosen is not None:
+            yield chosen
+
+
 def _graded_parameters(h0, h1, nr):
     """Endpoint layer spacings with a constrained log-quadratic interior."""
     t = np.linspace(0., 1., nr)[:, None]
@@ -575,62 +642,71 @@ def _cap(horizontal_side, vertical_side):
 
 def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                        far_rows, last_height, source_cells, cell_limit, radius,
-                       curved=None, adaptive=False, stats=None):
+                       curved=None, adaptive=False, alternatives=False, wake_stations=(None, None),
+                       slot_tail_margin=.045, stats=None):
     """Check integer dimensions before mapping the exterior nodes."""
     least_cells = None
     folded = False
     best = None
     diagnostics = {} if stats is None else dict(stats=stats)
-    for margin, q, boxes, splits, paths, rings, rotation, gap in _search_layout(main, flap, chord, **diagnostics):
+    layout_options = (dict(diagnostics, alternatives=True, wake_stations=wake_stations,
+                           slot_tail_margin=slot_tail_margin) if alternatives else diagnostics)
+    for margin, q, boxes, splits, paths, rings, rotation, gap in _search_layout(main, flap, chord, **layout_options):
         projected = np.vstack(boxes)
         if .5*np.ptp(projected, axis=0).max() >= radius:
             _count(stats, 'radius')
             continue
-        if adaptive:
-            chosen = _join_slot_adaptive(paths, *rings, boxes, **diagnostics)
+        if alternatives:
+            layouts = _join_slot_alternatives(paths, *rings, boxes, splits, **diagnostics)
+        elif adaptive:
+            layouts = (_join_slot_adaptive(paths, *rings, boxes, **diagnostics),)
         else:
-            chosen = _join_slot(paths, *rings, boxes, splits, last_height, **diagnostics)
-        if chosen is None:
-            continue
-        (ms, a), (fs, b) = chosen
-        mi = tuple(len(ids)-1 for ids, _ in ms)
-        fi = tuple(len(ids)-1 for ids, _ in fs)
-        cap_cells = b*mi[1] + a*fi[3]
-        near_cells = radial_rows*(len(main)+len(flap)) + cap_cells
-        far_cells = far_rows*(mi[2]+mi[3]+fi[0]+fi[1]+a+b+mi[1]+fi[3])
-        planned = source_cells + near_cells + far_cells
-        if planned > cell_limit:
-            _count(stats, 'budget')
-            least_cells = planned if least_cells is None else min(least_cells, planned)
-            continue
-        M, F = [_annulus(ring, radial_rows, box, sides, h0, last_height)
-                for ring, box, (sides, _), h0 in zip(rings, boxes, chosen, first_heights)]
-        ur = _cap(F[2][-1, :b+1][::-1], M[1][-1])
-        ll = _cap(M[0][-1, :a+1], F[3][-1, ::-1])
-        quality = min(float(_sine(g).min()) for g in (*M,*F))
-        if quality > 0:
-            if curved is not None:
-                separator, radial = curved
-                exterior = _farfield(M, F, ur, ll, radial, radius)
-                restored_quality = min(_restored_sine(grid, rotation, separator)
-                                       for grid in (*M, *F, ur, ll, *exterior))
-                if restored_quality <= 1.e-12:
-                    _count(stats, 'restored_fold')
-                    folded = True
-                    continue
-                if adaptive:
-                    quality = restored_quality
-            mapped = M, F, ur, ll, rotation, dict(
-                seed_quality=quality, compact_slot_clearance=gap, cap_cells=cap_cells,
-                near_exterior_cells=near_cells, far_cells=far_cells, planned_cells=planned,
-                nearbox_margin=margin*chord, slot_intervals=mi[0]-a,
-                adaptive_slot_spacing=adaptive)
-            if not adaptive:
-                return mapped
-            if best is None or quality > best[-1]['seed_quality']:
-                best = mapped
-        else:
-            _count(stats, 'flat_fold')
+            layouts = (_join_slot(paths, *rings, boxes, splits, last_height, **diagnostics),)
+        for chosen in layouts:
+            if chosen is None:
+                continue
+            (ms, a), (fs, b) = chosen
+            mi = tuple(len(ids)-1 for ids, _ in ms)
+            fi = tuple(len(ids)-1 for ids, _ in fs)
+            cap_cells = b*mi[1] + a*fi[3]
+            near_cells = radial_rows*(len(main)+len(flap)) + cap_cells
+            far_cells = far_rows*(mi[2]+mi[3]+fi[0]+fi[1]+a+b+mi[1]+fi[3])
+            planned = source_cells + near_cells + far_cells
+            if planned > cell_limit:
+                _count(stats, 'budget')
+                least_cells = planned if least_cells is None else min(least_cells, planned)
+                continue
+            M, F = [_annulus(ring, radial_rows, box, sides, h0, last_height)
+                    for ring, box, (sides, _), h0 in zip(rings, boxes, chosen, first_heights)]
+            ur = _cap(F[2][-1, :b+1][::-1], M[1][-1])
+            ll = _cap(M[0][-1, :a+1], F[3][-1, ::-1])
+            quality = min(float(_sine(g).min()) for g in (*M,*F))
+            if quality > 0:
+                if curved is not None:
+                    separator, radial = curved
+                    exterior = _farfield(M, F, ur, ll, radial, radius)
+                    restored_quality = min(_restored_sine(grid, rotation, separator)
+                                           for grid in (*M, *F, ur, ll, *exterior))
+                    if restored_quality <= 1.e-12:
+                        _count(stats, 'restored_fold')
+                        folded = True
+                        continue
+                    if adaptive or alternatives:
+                        quality = restored_quality
+                mapped = M, F, ur, ll, rotation, dict(
+                    seed_quality=quality, compact_slot_clearance=gap, cap_cells=cap_cells,
+                    near_exterior_cells=near_cells, far_cells=far_cells, planned_cells=planned,
+                    nearbox_margin=margin*chord, slot_intervals=mi[0]-a,
+                    adaptive_slot_spacing=adaptive or alternatives)
+                if alternatives:
+                    mapped[-1].update(paired_slot_paths=True, slot_tail_margin=slot_tail_margin*chord)
+                if not (adaptive or alternatives):
+                    return mapped
+                if best is None or quality > best[-1]['seed_quality']:
+                    best = mapped
+                break
+            else:
+                _count(stats, 'flat_fold')
     if best is not None:
         return best
     if folded:
@@ -735,15 +811,59 @@ def _restored_sine(grid, rotation, separator):
     return float(sine.min()) if np.isfinite(sine).all() else -np.inf
 
 
+def _curve_pairs(separators, rings):
+    for separator in separators:
+        yield separator, tuple(separator.flatten(points) for points in rings)
+
+
+def _curved_pair_layout(pairs, radial, arguments, stats):
+    for separator, flattened in pairs:
+        try:
+            diagnostics = {} if stats is None else dict(stats=stats)
+            M, F, upper, lower, rotation, plan = _mapped_nearfield(
+                *flattened, **arguments, curved=(separator, radial), alternatives=True, **diagnostics)
+        except CompactLayoutError:
+            continue
+        plan.update(slot_separator='curved', separator_clearance=separator.clearance,
+                    separator_max_slope=separator.slope)
+        return M, F, upper, lower, rotation, plan, separator
+    return None
+
+
+def _recover_straight_slot(pair, radial, arguments, stats):
+    try:
+        return (*_mapped_nearfield(*pair, **arguments, alternatives=True, stats=stats), None)
+    except CompactLayoutError:
+        if 'wake_stations' not in arguments:
+            raise
+    # Shorten the slot-facing edge behind the main element. With a small
+    # projected gap the longer edge can put the trailing edge at a corner.
+    try:
+        return (*_mapped_nearfield(*pair, **arguments, alternatives=True,
+                                   slot_tail_margin=.02, stats=stats), None)
+    except CompactLayoutError:
+        pass
+
+    from .icem_cgrid_separator import separator_candidates
+
+    pairs = _curve_pairs(separator_candidates(*pair, arguments['chord']), pair)
+    curved = _curved_pair_layout(pairs, radial, arguments, stats)
+    if curved is not None:
+        return curved
+    # Keep a geometrically valid preview when the wake strips cannot fit
+    # through the reference layout. The downstream quality guard rejects it.
+    preview_args = {key: value for key, value in arguments.items() if key != 'wake_stations'}
+    return (*_mapped_nearfield(*pair, **preview_args, alternatives=True, stats=stats), None)
+
+
 def _curved_nearfield(pair, radial, arguments, *, diagnose=False):
     from .icem_cgrid_separator import separator_candidates
 
-    standard, adaptive = (Counter(), Counter()) if diagnose else (None, None)
+    standard, adaptive, alternatives = (Counter(), Counter(), Counter()) if diagnose else (None, None, None)
     standard_stats = dict(stats=standard) if diagnose else {}
     adaptive_stats = dict(stats=adaptive) if diagnose else {}
     failures, fallback = {}, []
-    for separator in separator_candidates(*pair, arguments['chord']):
-        flattened = tuple(separator.flatten(points) for points in pair)
+    for separator, flattened in _curve_pairs(separator_candidates(*pair, arguments['chord']), pair):
         try:
             M, F, upper, lower, rotation, plan = _mapped_nearfield(
                 *flattened, **arguments, curved=(separator, radial), **standard_stats)
@@ -767,6 +887,12 @@ def _curved_nearfield(pair, radial, arguments, *, diagnose=False):
         plan.update(slot_separator='curved', separator_clearance=separator.clearance,
                     separator_max_slope=separator.slope)
         return M, F, upper, lower, rotation, plan, separator
+    recovered = _curved_pair_layout(fallback, radial, arguments, alternatives)
+    if recovered is None and 'wake_stations' in arguments:
+        preview_args = {key: value for key, value in arguments.items() if key != 'wake_stations'}
+        recovered = _curved_pair_layout(fallback, radial, preview_args, alternatives)
+    if recovered is not None:
+        return recovered
     if not failures:
         raise CompactLayoutError('C-grid: не найдена гладкая линия, проходящая между внешними '
                                  'границами двух пристеночных слоёв.')
@@ -778,11 +904,11 @@ def _curved_nearfield(pair, radial, arguments, *, diagnose=False):
     elif adaptive_failures:
         details += f'. Повторное согласование общих узлов также не удалось ({sum(adaptive_failures.values())})'
     raise CompactLayoutError(f'C-grid: линии через щель найдены, но каркас собрать не удалось. {details}.'
-                             + _slot_report(standard, adaptive))
+                             + _slot_report(standard, adaptive, alternatives))
 
 
 def build_compact_exterior(elements, layer_data, *, chord, far_radius, far_size,
-                           growth, cell_limit, radial_rows=20, allow_curved_separator=False):
+                           growth, cell_limit, radial_rows=20, allow_curved_separator=False, align_wakes=False):
     """Build a conforming 14-block exterior around two existing O-grids."""
     from aero2d._structured_refine import _stable_mesh, finalize_blocks
     from aero2d.icem_multi import _key, _capped_radial_parameters
@@ -804,8 +930,16 @@ def build_compact_exterior(elements, layer_data, *, chord, far_radius, far_size,
     arguments = dict(chord=chord, first_heights=heights, radial_rows=radial_rows,
                      far_rows=radial_count, last_height=last_height, source_cells=layers.n_cells,
                      cell_limit=cell_limit, radius=radius)
+    if align_wakes:
+        from .icem_cgrid_reference import _trailing_edge
+
+        # Transforming the slot and the rings can change which node is
+        # closest to the edge; define the wake stations in physical space.
+        arguments['wake_stations'] = tuple(
+            int(np.argmin(np.linalg.norm(ring-_trailing_edge(elements[i]), axis=1)))
+            for ring, i in zip(pair, order))
     separator = None
-    standard, adaptive = Counter(), Counter()
+    standard, adaptive, alternatives = Counter(), Counter(), Counter()
     try:
         diagnostics = dict(stats=standard) if allow_curved_separator else {}
         M, F, upper, lower, rotation, plan = _mapped_nearfield(*pair, **arguments, **diagnostics)
@@ -818,8 +952,12 @@ def build_compact_exterior(elements, layer_data, *, chord, far_radius, far_size,
             raise
         try:
             M, F, upper, lower, rotation, plan = _mapped_nearfield(*pair, **arguments, adaptive=True, stats=adaptive)
-        except CompactLayoutError as error:
-            raise CompactLayoutError(str(error) + _slot_report(standard, adaptive)) from error
+        except CompactLayoutError:
+            try:
+                M, F, upper, lower, rotation, plan, separator = _recover_straight_slot(
+                    pair, radial, arguments, alternatives)
+            except CompactLayoutError as error:
+                raise CompactLayoutError(str(error) + _slot_report(standard, adaptive, alternatives)) from error
     wall = {_key(a,b):int(owner) for (a,b), owner in zip(
         layers.face_nodes[layers.face_tag==1], layers.face_body[layers.face_tag==1])}
     far_grids = _farfield(M, F, upper, lower, radial, radius)
