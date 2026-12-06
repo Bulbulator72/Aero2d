@@ -1,3 +1,4 @@
+from copy import copy
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -5,10 +6,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from aero2d import icem_cgrid_separator, icem_ogrid_exterior as exterior
+from aero2d import icem_cgrid_envelope, icem_cgrid_separator, icem_ogrid_exterior as exterior, icem_ogrid_layers
 from aero2d.gui import App
 from aero2d.icem_cgrid_reference import build_reference_layout
 from aero2d.icem_ogrid_layers import _layers
+from aero2d.icem_ogrid import build_ogrid_mesh
+from aero2d.icem_quality import ICEMQualityError
 from aero2d.multi import load_multi
 from aero2d.rans_mesh import cell_quality
 
@@ -39,10 +42,15 @@ def test_real_gap13_distinguishes_common_count_from_incompatible_positions(gap13
     assert 'ограничения шага узлов несовместимы' not in report
 
 
-def test_gap13_builds_conforming_slot_without_moving_wall_layers(gap13_compact):
+@pytest.fixture(scope='module')
+def gap13_aligned(gap13_compact):
     elements, layers, options = gap13_compact
-    mesh = exterior.build_compact_exterior(elements, layers, **options, align_wakes=True)
+    return exterior.build_compact_exterior(elements, layers, **options, align_wakes=True)
 
+
+def test_gap13_builds_conforming_slot_without_moving_wall_layers(gap13_compact, gap13_aligned):
+    elements, layers, options = gap13_compact
+    mesh = gap13_aligned
     assert mesh.all_quad and 0 < mesh.n_cells <= options['cell_limit']
     assert mesh.icem_report['paired_slot_paths']
     np.testing.assert_array_equal(mesh.nodes[:len(layers[0].nodes)], layers[0].nodes)
@@ -61,6 +69,38 @@ def test_gap13_builds_conforming_slot_without_moving_wall_layers(gap13_compact):
     assert {block['name'] for block in reference.structured_blocks if block.get('region') == 'wake'} == {
         'Main wake', 'Flap wake'}
     np.testing.assert_array_equal(reference.nodes[:len(layers[0].nodes)], layers[0].nodes)
+
+
+@pytest.mark.parametrize('seed_folds', [False, True])
+def test_failed_rounding_leaves_a_quality_gated_reference_preview(
+        gap13_compact, gap13_aligned, seed_folds, monkeypatch):
+    elements, layers, _ = gap13_compact
+    monkeypatch.setattr(icem_ogrid_layers, '_layers', lambda *args, **kwargs: layers)
+    monkeypatch.setattr(exterior, 'build_compact_exterior', lambda *args, **kwargs: copy(gap13_aligned))
+    monkeypatch.setattr('aero2d.icem_ogrid_refine.repair_determinant', lambda mesh, *args, **kwargs: mesh)
+    original_rounding = icem_cgrid_envelope.round_envelope
+    attempts = []
+
+    def round_envelope(mesh, *args, **kwargs):
+        attempts.append(mesh)
+        if len(attempts) == 1 or seed_folds:
+            raise exterior.CompactLayoutError('C-grid: скругление внешней границы складывает один из блоков')
+        return original_rounding(mesh, *args, **kwargs)
+
+    monkeypatch.setattr(icem_cgrid_envelope, 'round_envelope', round_envelope)
+    with pytest.raises(ICEMQualityError) as rejected:
+        build_ogrid_mesh(elements, reference_layout=True)
+
+    assert len(attempts) == 2 and attempts[0] is not attempts[1]
+    mesh = rejected.value.mesh
+    assert mesh.cgrid_reference and mesh.all_quad and not mesh.ogrid_quality_passed
+    assert np.min(mesh.volume) > 0.
+    if seed_folds:
+        assert rejected.value.report['stage'] == 'reference_envelope'
+        np.testing.assert_array_equal(mesh.nodes, gap13_aligned.nodes)
+    else:
+        assert mesh.icem_report.get('reference_envelope_recovery')
+        assert mesh.icem_report['reference_layout']
 
 
 def test_curved_failure_aggregates_standard_and_adaptive_counts(monkeypatch):
