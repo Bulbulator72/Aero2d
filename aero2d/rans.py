@@ -247,6 +247,103 @@ def integrate_hinge_loads(hinges, segments, bodies, force_over_q):
     return moments
 
 
+@dataclass(frozen=True)
+class _CFLStep:
+    order: int
+    cfl: float
+    rn: float
+    steps: int
+    retried: bool
+    linear_residual: float
+    scale: float
+
+
+class _AdaptiveCFL:
+    """Выбирает шаг по изменению невязки и работе GMRES на принятых шагах."""
+
+    def __init__(self, start, growth, gmres_iter):
+        self.start = start
+        self.growth = growth
+        self.cost_limit = min(18, max(8, gmres_iter // 3))
+        self.recovery_cap = float("inf")
+        self.clear()
+
+    def clear(self):
+        self.pending = None
+        self.ratios = []
+        self.costly = 0
+        self.healthy = 0
+
+    def reject(self, used_cfl):
+        self.recovery_cap = min(self.recovery_cap, max(self.start, 0.65 * used_cfl))
+        self.clear()
+
+    def retry(self, used_cfl, factor, reference_cfl=None):
+        self.reject(used_cfl)
+        if reference_cfl is not None:
+            used_cfl = min(used_cfl, reference_cfl)
+        return max(0.02 * self.start, factor * used_cfl)
+
+    def applied(self, order, cfl, rn, *, steps, retried, linear_residual, scale):
+        self.pending = _CFLStep(order, cfl, rn, steps, retried, linear_residual, scale)
+
+    def next(self, cfl, ceiling, rn, order):
+        cap = min(self.recovery_cap, ceiling)
+        cfl = min(cfl, cap)
+        step, self.pending = self.pending, None
+        if step is None:
+            return cfl, None
+        if step.order != order or not np.isfinite(rn):
+            self.clear()
+            return cfl, None
+
+        ratio = rn / max(step.rn, 1e-300)
+        self.ratios.append(ratio)
+        self.ratios = self.ratios[-5:]
+        expensive = step.retried or step.steps >= self.cost_limit or step.linear_residual >= 0.25
+        clean = not expensive and step.scale >= 0.8
+        self.costly = self.costly + 1 if expensive else 0
+        self.healthy = self.healthy + 1 if clean and ratio < 0.99 else 0
+
+        reason = None
+        if step.scale < 0.25:
+            reason = "сильное ограничение шага Ньютона"
+        elif self.costly >= 2:
+            reason = "повторно дорогой GMRES"
+        elif ratio >= 1.5 or sum(r > 1.10 for r in self.ratios[-3:]) >= 2:
+            reason = "рост невязки на принятых шагах"
+        if reason is not None:
+            # Мягкое снижение после применённого шага не должно надолго
+            # запирать холодный старт на малом CFL. Строгий потолок задаётся
+            # при фактической отмене шага или отказе линейного решения.
+            reduced = max(self.start, 0.65 * step.cfl)
+            self.recovery_cap = min(self.recovery_cap, max(4 * self.start, reduced))
+            self.clear()
+            # Другие защиты могли уже уменьшить CFL. В том числе допускается
+            # значение ниже начального при сильном ограничении шага.
+            reduced = min(cfl, reduced)
+            return reduced, reason if reduced < cfl else None
+
+        if self.recovery_cap < ceiling and cfl >= 0.9 * self.recovery_cap and self.healthy >= 10:
+            self.recovery_cap = min(ceiling, 1.25 * self.recovery_cap)
+            self.healthy = 0
+            return min(cfl * self.growth, self.recovery_cap), "повышен потолок после устойчивого спада невязки"
+
+        if not clean or ratio > 1.07:
+            return cfl, None
+        # На первых шагах допустим небольшой рост при колеблющейся невязке.
+        # После выхода на умеренный CFL разгон требует устойчивого спада.
+        startup = cfl < min(8 * self.start, 40.0)
+        declining = len(self.ratios) >= 2 and median(self.ratios) < 0.98
+        if declining:
+            growth = self.growth
+        elif startup:
+            growth = min(self.growth, 1.10)
+        else:
+            return cfl, None
+        return min(cap, cfl * growth), None
+
+
 class RansSolver:
     _block_faces = None
 
@@ -274,7 +371,8 @@ class RansSolver:
         # «дребезжит» и не даёт невязке падать), "all" — везде, "off" — нигде
         self.limiter_zone = "te"
         self.limiter_te_radius = 0.05          # радиус зоны у задней кромки, доли хорды
-        # шаг по псевдовремени: "grow" — рост в cfl_growth раз, пока шаги удаются (линейная
+        # шаг по псевдовремени: "adaptive" учитывает динамику невязки и работу GMRES;
+        # "grow" — рост в cfl_growth раз, пока шаги удаются (линейная
         # задача решена и невязка не растёт; как адаптивный CFL в SU2); "fixed" — до
         # cfl_limit и дальше постоянный (как число Куранта во Fluent); "ser" — по отношению невязок
         self.cfl_mode = "grow"
@@ -1554,6 +1652,12 @@ class RansSolver:
         cfl_max = self.cfl_limit if cfl_max is None else cfl_max
         if self.sst:
             cfl_max = min(cfl_max, self.sst_cfl_max)
+        adaptive = None
+        if self.cfl_mode == "adaptive" and not self.transition:
+            cfl0 = min(cfl0, cfl_max)
+            adaptive = _AdaptiveCFL(cfl0, self.cfl_growth, gmres_iter)
+        if timing_meta is not None:
+            timing_meta["cfl_mode"] = "grow" if self.cfl_mode == "adaptive" and adaptive is None else self.cfl_mode
         cfl_max_full = cfl_max
         if self.transition:          # переход: большой шаг заставляет точку перехода «прыгать»
             cfl_max = min(cfl_max, self.aft_cfl_max)
@@ -1630,6 +1734,7 @@ class RansSolver:
             # (иначе первые итерации идут с Γ = 0, граница «дёргается» и невязка скачет)
             self.gamma_vortex = 0.5 * self.forces(Q, alpha)["cl"] * self.mach * self.chord
         prev = None                                   # (Q, невязка, порядок) до последнего шага
+        last_step_cfl = cfl0
         n_rej = 0
         ok_streak = 0                                 # итераций подряд без отмены шага
         n_tiny = 0                                    # итераций подряд с шагом, урезанным почти до нуля
@@ -1710,6 +1815,8 @@ class RansSolver:
                     control.cfl_set = None
                     cfl = float(v_)
                     self.cfl_hold_value = cfl if control.cfl_hold else None
+                    if adaptive is not None:
+                        adaptive = _AdaptiveCFL(cfl0, self.cfl_growth, gmres_iter)
                     events.append((it, f"CFL вручную = {cfl:.3g}" + (" (держать)" if control.cfl_hold else ""),
                                    np.nan, []))
                     if control.monitor is not None:
@@ -1723,12 +1830,15 @@ class RansSolver:
                 f_ = float(control.cfl_factor)
                 if f_ != 1.0:
                     cfl = max(1.0, cfl * f_)
+                    if adaptive is not None:
+                        adaptive.clear()
                     if getattr(self, "cfl_hold_value", None) is not None:
                         self.cfl_hold_value = cfl
                     control.cfl_factor = 1.0
                     events.append((it, f"CFL вручную → {cfl:.3g}", np.nan, []))
             if timing_meta is not None:
                 attempt_started = perf_counter()
+            auto_cfl = adaptive if getattr(self, "cfl_hold_value", None) is None else None
             order = 1 if (it <= first_order_iters and Q0 is None) or it <= first_until else self.order
             if (order == 2 and getattr(self, "_prev_order", order) == 1 and self.cfl_reset_on_order
                     and getattr(self, "cfl_hold_value", None) is None):
@@ -1738,6 +1848,8 @@ class RansSolver:
                 # тот же случай сходится за 52 итерации
                 cfl = cfl0
                 ilu_state = None
+                if auto_cfl is not None:
+                    auto_cfl.clear()
             self._prev_order = order
             if order == 1:
                 resf, jvpf = res1, jvp1
@@ -1766,10 +1878,13 @@ class RansSolver:
                 self._tb = 1.0
                 why = "вручную" if manual else ("NaN" if not np.isfinite(rn) else
                                                   f"невязка ×{rn / best['rn']:.3g} от наименьшей")
+                restart_cfl = max(cfl0, min(cfl, best["cfl"]) * 0.1)
+                if auto_cfl is not None and not manual:
+                    restart_cfl = auto_cfl.retry(last_step_cfl, 0.1, best["cfl"])
                 events.append((it, f"откат к итерации {best['it']} ({why})", rn, worst_cells(R)))
                 if verbose:
                     print(f"  it {it:4d}: откат к итерации {best['it']} ({why}), CFL → "
-                          f"{max(cfl0, min(cfl, best['cfl']) * 0.1):.3g}", flush=True)
+                          f"{restart_cfl:.3g}", flush=True)
                 if control is not None and control.monitor is not None:
                     control.monitor(dict(alpha=alpha, it=it, event=f"откат к итерации {best['it']} ({why})"))
                 if n_back > self.max_rollbacks:
@@ -1778,7 +1893,11 @@ class RansSolver:
                     break
                 Q = best["Q"].copy()
                 ilu_state = None
-                cfl = max(cfl0, min(cfl, best["cfl"]) * 0.1)
+                cfl = restart_cfl
+                if auto_cfl is not None:
+                    prev = None
+                    if manual:
+                        auto_cfl.clear()
                 first_until = it + (self.rollback_first_order if not np.isfinite(rn) else 0)
                 phi = None
                 best.update(rn=np.inf, it=it)
@@ -1791,15 +1910,19 @@ class RansSolver:
                 n_rej += 1
                 ilu_state = None
                 Q = prev[0].copy()
-                if self.sst:
-                    # SST: потолок CFL этого угла — половина CFL неудачного шага (иначе «пила»: рост до
-                    # потолка, отмена, ×0,3, снова рост — механизация при Re 6·10⁶, сотни отмен за угол)
-                    cfl_max = max(4.0 * cfl0, 0.5 * cfl)
-                    ok_streak = 0
-                cfl = max(cfl0, cfl * 0.3)
-                events.append((it, f"шаг отменён (невязка ×{rn / prev[1]:.3g}), CFL → {cfl:.3g}", rn, []))
+                jump = rn / max(prev[1], 1e-300)
+                if auto_cfl is not None:
+                    cfl = auto_cfl.retry(last_step_cfl, 0.3)
+                    prev = None
+                else:
+                    if self.sst and adaptive is None:
+                        # SST: потолок CFL этого угла — половина CFL неудачного шага (иначе «пила»).
+                        cfl_max = max(4.0 * cfl0, 0.5 * cfl)
+                        ok_streak = 0
+                    cfl = max(cfl0, cfl * 0.3)
+                events.append((it, f"шаг отменён (невязка ×{jump:.3g}), CFL → {cfl:.3g}", rn, []))
                 if verbose:
-                    print(f"  it {it:4d}: шаг отменён (невязка ×{rn / prev[1]:.3g}), CFL → {cfl:.3g}", flush=True)
+                    print(f"  it {it:4d}: шаг отменён (невязка ×{jump:.3g}), CFL → {cfl:.3g}", flush=True)
                 if control is not None and control.monitor is not None:
                     control.monitor(dict(alpha=alpha, it=it, event=f"шаг отменён, CFL → {cfl:.3g}"))
                 continue
@@ -1808,7 +1931,7 @@ class RansSolver:
             # долго без отмен у потолка — потолок выше: ×2 за 10 удачных шагов (с ×1,5 за 25 — ступеньки:
             # механизация, α 0°, после отмен в начале потолок ~30 возвращался к 3000 ~250 итераций,
             # невязка всё это время падала медленно, 400 итераций на угол)
-            if self.sst and ok_streak >= 10 and cfl >= 0.9 * cfl_max and cfl_max < cfl_max_full:
+            if adaptive is None and self.sst and ok_streak >= 10 and cfl >= 0.9 * cfl_max and cfl_max < cfl_max_full:
                 cfl_max = min(cfl_max_full, 2.0 * cfl_max)
                 ok_streak = 0
             if not np.isfinite(rn):
@@ -1903,7 +2026,10 @@ class RansSolver:
                     # неудачного шага — без отдельного «штрафа»
                     self._cfl_target, self._cfl_pen, cfl = target, 1.0, target
                     target = None
-            if self.cfl_mode == "formula" and target is None:
+            cfl_note = None
+            if auto_cfl is not None:
+                cfl, cfl_note = auto_cfl.next(cfl, cfl_max, rn, order)
+            elif self.cfl_mode == "formula" and target is None:
                 pass
             elif self.cfl_mode == "formula":
                 # защита от развала (отмена шага, откат) уменьшает CFL — после неё CFL возвращается
@@ -1965,7 +2091,8 @@ class RansSolver:
                     self._tb = min(self.turb_boost, 1.5 * self._tb)
                 elif not ok_ or (len(hist) >= 2 and rn >= 1.2 * hist[-2][0]):
                     self._tb = max(1.0, self._tb / 4.0)
-            dt = self._local_dt_primitive(w, cfl)
+            used_cfl = cfl
+            dt = self._local_dt_primitive(w, used_cfl)
             N5 = nv * self.nc
             if self.prec == "lu":
                 if lu is None or it - lu_it >= max(1, self.prec_reuse):
@@ -1980,7 +2107,7 @@ class RansSolver:
                         lu_it = it
                     except RuntimeError:                # вырожденная матрица — уменьшить шаг
                         lu = None
-                        cfl = max(cfl0, cfl / 10)
+                        cfl = auto_cfl.retry(used_cfl, 0.1) if auto_cfl is not None else max(cfl0, cfl / 10)
                         continue
                 ilu = lu
             else:
@@ -1993,9 +2120,10 @@ class RansSolver:
                     blocks = self._jac1_values(Qj, winf_j, gm, dt)
                     ilu = self._tri.factor(blocks) if self._tri is not None else self._bilu.factor(blocks)
                     if not np.all(np.isfinite(ilu.invU)):
+                        retry_cfl = auto_cfl.retry(used_cfl, 0.1) if auto_cfl is not None else max(cfl0, cfl / 10)
                         if verbose:
-                            print(f"  it {it:4d}: ILU вырождена, CFL {cfl:.3g} → {max(cfl0, cfl / 10):.3g}", flush=True)
-                        cfl = max(cfl0, cfl / 10)
+                            print(f"  it {it:4d}: ILU вырождена, CFL {cfl:.3g} → {retry_cfl:.3g}", flush=True)
+                        cfl = retry_cfl
                         ilu_state = None
                         continue
                     ilu_state = (it, cfl, order)
@@ -2049,21 +2177,25 @@ class RansSolver:
                 lin2 = float(np.linalg.norm(mv(dq2) + Rf) / rnorm)
                 if np.isfinite(lin2) and (not np.isfinite(lin) or lin2 < lin):
                     dq, lin = dq2, lin2
+            linear_steps = len(gh)
             if timing_meta is not None:
                 # Count the GMRES callbacks before the separate true-residual sample.
                 # This CFL has already passed through growth/limits for this attempt.
-                linear_attempt = dict(attempt=it, cfl=float(cfl), order=order, steps=len(gh),
-                                      retry_steps=len(gh) - primary_steps, retried=retried,
+                linear_attempt = dict(attempt=it, cfl=float(used_cfl), order=order, steps=linear_steps,
+                                      retry_steps=linear_steps - primary_steps, retried=retried,
                                       linear_seconds=perf_counter() - linear_started,
                                       residual=lin if np.isfinite(lin) else None)
+                if cfl_note is not None:
+                    linear_attempt["cfl_note"] = cfl_note
             gh.append(lin)
             self._last_ok = bool(np.isfinite(lin) and lin < 0.5)
             self._last_lin = lin
             if not np.isfinite(lin) or lin > 0.9:      # линейная задача не решилась — уменьшить шаг
+                retry_cfl = auto_cfl.retry(used_cfl, 0.25) if auto_cfl is not None else max(cfl0, cfl / 4)
                 if verbose:
                     print(f"  it {it:4d}: GMRES не сошёлся ({lin:.2g}), невязка {rn:.3e}, CFL {cfl:.3g} → "
-                          f"{max(cfl0, cfl / 4):.3g}", flush=True)
-                cfl = max(cfl0, cfl / 4)
+                          f"{retry_cfl:.3g}", flush=True)
+                cfl = retry_cfl
                 continue
             dq = dq.reshape(-1, nv)
             if nv > 5:
@@ -2114,6 +2246,10 @@ class RansSolver:
                 break
             prev = (Q.copy(), rn, order)
             Q = Q + (lam_c if lam_c is not None else lam) * dq
+            last_step_cfl = used_cfl
+            if auto_cfl is not None:
+                auto_cfl.applied(order, used_cfl, rn, steps=linear_steps, retried=retried,
+                                 linear_residual=lin, scale=lam if lam_c is None else 1.0)
             # циркуляция для вихревой поправки
             if self.vortex_bc and it % 5 == 0:
                 fr = self.forces(Q, alpha)

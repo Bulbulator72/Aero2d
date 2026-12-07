@@ -68,7 +68,7 @@ def test_legacy_history_without_timing_has_empty_timing_text():
     app.res_timing = Value("предыдущая сводка")
     app.res_src.set("Старый расчёт")
     angle = np.array([4.])
-    app.polars = [SimpleNamespace(label=app.res_src.get(), method="rans",
+    app.polars = [SimpleNamespace(label=app.res_src.get(), method="rans", alpha=angle,
                                   field_ctx={"history": [None], "alpha": angle})]
     app._show_res_timing(app._res_data())
     assert app.res_timing.get() == ""

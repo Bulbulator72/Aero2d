@@ -3052,6 +3052,9 @@ class App(tk.Tk):
                            state="readonly", width=15)
         cp_.grid(row=0, column=1, columnspan=2, sticky="we", pady=1)
         cp_.bind("<<ComboboxSelected>>", lambda _: self._apply_cfl_preset())
+        Tooltip(cp_, "«адаптивный (отрыв)»: рост CFL зависит от спада невязки и числа шагов GMRES. "
+                     "После неудачного шага CFL восстанавливается постепенно. "
+                     "Для SA-AFT действует обычное правило роста и собственный предел CFL перехода.")
         self.cfl_vars = {}
         ttk.Label(g2, text="CFL нач. / наиб.").grid(row=1, column=0, sticky="w", padx=(0, 4))
         for key, lbl, val, r, c in (("cfl_start", None, "5", 1, 1), ("cfl_limit", None, "1e6", 1, 2),
@@ -3234,6 +3237,8 @@ class App(tk.Tk):
     # Fluent: по умолчанию 200, при плохой сходимости советуют 50–100); «осторожный» — медленно
     CFL_PRESETS = {"обычный": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25", first_order="30",
                                    rollback_factor="100", mode="grow"),
+                   "адаптивный (отрыв)": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25",
+                                             first_order="30", rollback_factor="100", mode="adaptive"),
                    "как Fluent (Courant 200)": dict(cfl_start="5", cfl_limit="200", cfl_growth="1.25",
                                                     first_order="30", rollback_factor="100", mode="fixed"),
                    "осторожный": dict(cfl_start="2", cfl_limit="1e4", cfl_growth="1.1", first_order="60",
@@ -3261,6 +3266,7 @@ class App(tk.Tk):
     def _apply_cfl_preset(self):
         p = self.CFL_PRESETS.get(self.cfl_preset.get())
         if p:
+            self._cfl_preset_selected = True
             for k, v in p.items():
                 if k == "mode":
                     self.cfl_mode_v = v
@@ -3374,16 +3380,29 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Применить", command=apply).pack(side="right")
         win.grab_set()
 
+    @staticmethod
+    def _cfl_step_options(variables):
+        keys = ("cfl_start", "cfl_limit", "cfl_growth")
+        try:
+            options = {key: float(variables[key].get().replace(",", ".")) for key in keys}
+        except ValueError:
+            raise ValueError("Невязки: параметры шага — проверьте числа") from None
+        if (not all(np.isfinite(value) for value in options.values())
+                or not (0 < options["cfl_start"] <= options["cfl_limit"] and options["cfl_growth"] >= 1)):
+            raise ValueError("Невязки: CFL нач. > 0 и ≤ наибольшего, рост ≥ 1")
+        return options
+
     def solver_settings(self, include_sst_inlet=True):
         """Параметры решателя RANS из окна (для RansSolver через solver_opts)."""
         num = lambda v: float(v.get().replace(",", "."))
+        o = App._cfl_step_options(self.cfl_vars)
         try:
-            o = {k: num(v) for k, v in self.cfl_vars.items()}
-        except ValueError:
-            raise ValueError("Невязки: параметры шага — проверьте числа") from None
-        if not (0 < o["cfl_start"] <= o["cfl_limit"]) or o["cfl_growth"] < 1.0 or o["rollback_factor"] <= 1.0:
-            raise ValueError("Невязки: CFL нач. > 0 и ≤ наибольшего, рост ≥ 1, откат при росте > 1")
-        o["first_order"] = int(o["first_order"])
+            o["first_order"] = int(num(self.cfl_vars["first_order"]))
+            o["rollback_factor"] = num(self.cfl_vars["rollback_factor"])
+        except (ValueError, OverflowError):
+            raise ValueError("Невязки: проверьте число итераций 1-го порядка и порог отката") from None
+        if not np.isfinite(o["rollback_factor"]) or o["rollback_factor"] <= 1:
+            raise ValueError("Невязки: порог отката должен быть больше 1")
         o["cfl_mode"] = getattr(self, "cfl_mode_v", "grow")
         o["rollback_auto"] = bool(self.rb_auto.get())
         if o["cfl_mode"] == "formula":
@@ -3595,6 +3614,8 @@ class App(tk.Tk):
                 parts.append(f"из них повтор GMRES {attempt['retry_steps']} шаг.")
             if attempt['residual'] is not None:
                 parts.append(f"истинная линейная невязка {attempt['residual']:.2g}")
+            if attempt.get("cfl_note"):
+                parts.append(f"CFL · {attempt['cfl_note']}")
         return ", ".join(parts)
 
     def _show_res_timing(self, data):
@@ -3644,6 +3665,8 @@ class App(tk.Tk):
                 details.append(f"Re={stage['re']:g}")
             if stage.get("ilu_fill") is not None:
                 details.append(f"ILU({stage['ilu_fill']})")
+            if stage.get("cfl_mode") == "adaptive":
+                details.append("адаптивный CFL")
             backend = self._timing_ilu_name(stage)
             if backend:
                 details.append(backend)
@@ -3848,6 +3871,12 @@ class App(tk.Tk):
             conv = None if ctx.get("conv") is not None else self.conv_settings()
             from .parallel import resolve_workers
             nw = resolve_workers(self.cores.get()) if self.rans_parallel.get() else 1
+            overrides = {}
+            mode = self.__dict__.get("cfl_mode_v", "grow")
+            stored_mode = (ctx.get("solver_opts") or {}).get("cfl_mode")
+            if mode == "adaptive" or (mode == "grow" and stored_mode == "adaptive"
+                                      and self.__dict__.get("_cfl_preset_selected")):
+                overrides["solver_opts"] = dict(App._cfl_step_options(self.cfl_vars), cfl_mode=mode)
         except ValueError as e:
             messagebox.showerror("Ошибка", str(e))
             return
@@ -3855,6 +3884,9 @@ class App(tk.Tk):
         has_state = states is not None and any(state is not None for state in states)
         starting_point = ("Начальное поле берётся из сохранённых решений."
                           if has_state else "Начальное поле будет построено из условий набегающего потока.")
+        if overrides:
+            cfl_label = "адаптивный" if mode == "adaptive" else "обычный"
+            starting_point += f"\nБудет применён {cfl_label} CFL."
         if not messagebox.askyesno("Досчитать",
                                    f"Продолжить «{p.label}» на сохранённой сетке ({mesh.n_cells} ячеек)?\n\n"
                                    f"Углы α = {', '.join(bad)}°. До {rit} дополнительных итераций на угол.\n"
@@ -3876,7 +3908,7 @@ class App(tk.Tk):
                 def cb(text, frac):
                     self.q.put(("progress", text, frac))
                     return self.stop_flag.is_set()
-                q = core.continue_rans(p, cb, rit, conv=conv, control=self._rans_ctl, workers=nw)
+                q = core.continue_rans(p, cb, rit, conv=conv, control=self._rans_ctl, workers=nw, **overrides)
                 self.q.put(("resumed", q))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))

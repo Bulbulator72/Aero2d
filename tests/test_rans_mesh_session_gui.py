@@ -16,7 +16,7 @@ def test_saved_residuals_show_numpy_cfl():
     app.res_src.set("Открытый расчёт")
     history = dict(it=np.array([1, 2]), cfl=np.array([5.0, 7.0]), res=np.ones((2, 6)),
                    rn=np.array([5.0, 3.0]), cl=np.array([0.1, 0.1]), cd=np.array([0.01, 0.01]))
-    app.polars = [SimpleNamespace(label="Открытый расчёт", method="rans",
+    app.polars = [SimpleNamespace(label="Открытый расчёт", method="rans", alpha=[4.0],
                                  field_ctx=dict(alpha=[4.0], history=[history]))]
 
     angle = app._res_data()["angles"][4.0]
@@ -55,12 +55,14 @@ def test_result_mesh_dialog_reads_saved_values_without_changing_inputs(monkeypat
     assert app.mesh_vars["ratio"].get() == "1.3"
 
 
-def test_resume_mesh_only_result_uses_saved_solver_settings_and_focuses_result(monkeypatch):
+@pytest.mark.parametrize("preset", [None, "адаптивный (отрыв)", "обычный"])
+def test_resume_mesh_only_result_uses_saved_solver_settings_and_focuses_result(monkeypatch, preset):
     app, _ = residual_view()
     app.worker = None
     app.polars = [SimpleNamespace(label="Открытый расчёт", method="rans", alpha=[4.0], ok=[False],
                                  field_ctx=dict(mesh=SimpleNamespace(n_cells=150123), states=[None],
-                                                conv={"orders": 4.5}))]
+                                                conv={"orders": 4.5},
+                                                solver_opts={"cfl_mode": "adaptive" if preset == "обычный" else "grow"}))]
     app.res_src.set("Открытый расчёт")
     app.res_angle = Value("4")
     app.rans_iter = Value("7")
@@ -71,6 +73,16 @@ def test_resume_mesh_only_result_uses_saved_solver_settings_and_focuses_result(m
     app._begin_live_res = app._reset_pause = lambda: None
     app.conv_settings = app.solver_settings = lambda **kw: pytest.fail("used current solver settings")
     app.progress = {}
+    if preset:
+        app.cfl_preset = Value(preset)
+        app.cfl_vars = {key: Value("") for key in ("cfl_start", "cfl_limit", "cfl_growth",
+                                                    "first_order", "rollback_factor")}
+        app._check_cfl_formula = app._sync_formula_frame = lambda: None
+        app._apply_cfl_preset()
+        app.cfl_vars["cfl_limit"].set("300")
+        # A saved run keeps its own first-order and rollback settings.
+        app.cfl_vars["first_order"].set("")
+        app.cfl_vars["rollback_factor"].set("")
     prompts = []
     monkeypatch.setattr(gui.messagebox, "askyesno",
                         lambda title, message: prompts.append(message) or True)
@@ -97,7 +109,14 @@ def test_resume_mesh_only_result_uses_saved_solver_settings_and_focuses_result(m
     assert "из условий набегающего потока" in prompts[0]
     original, requested, options = calls[0]
     assert original is app.polars[0] and requested == 7
-    assert options["conv"] is None and "solver_opts" not in options
+    assert options["conv"] is None
+    if preset:
+        mode = gui.App.CFL_PRESETS[preset]["mode"]
+        assert options["solver_opts"] == dict(cfl_mode=mode, cfl_start=5.,
+                                               cfl_limit=300., cfl_growth=1.25)
+        assert f"{preset.split()[0]} CFL" in prompts[0]
+    else:
+        assert "solver_opts" not in options
 
     tabs = []
     app.nb = SimpleNamespace(select=tabs.append)

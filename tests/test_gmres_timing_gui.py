@@ -58,6 +58,16 @@ def test_clipboard_combines_completed_and_active_phases_without_duplication():
     assert "этап продолжается" not in copied[0]
 
 
+def test_copied_timing_includes_adaptive_cfl_note():
+    app, copied = clipboard_view()
+    stage = dict(summary(), **diagnostics(), cfl_mode="adaptive")
+    stage["linear_last"]["cfl_note"] = "повторы GMRES"
+    app._on_iter(dict(alpha=4., it=106, timing_summary=stage))
+    app.copy_rans_timing()
+    assert "адаптивный CFL" in copied[0]
+    assert "CFL · повторы GMRES" in copied[0]
+
+
 def test_linear_windows_survive_session_round_trip(tmp_path):
     app, copied = clipboard_view()
     app._on_iter(dict(alpha=4., it=106, timing_summary=dict(summary(), **diagnostics())))
