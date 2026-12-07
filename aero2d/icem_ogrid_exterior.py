@@ -39,6 +39,7 @@ def _slot_report(standard, adaptive, alternatives=None):
         ('no_wake_paths', 'нет допустимой раскладки при привязке к следу'),
         ('no_count', 'разное число интервалов на стыке'),
         ('box_projection', 'габариты переходных блоков несовместимы в проекции'),
+        ('flexible_layouts', 'из них с поперечным перемещением узлов стыка'),
         ('radius', 'блоки выходят за внешнюю область'),
         ('budget', 'превышен лимит ячеек'),
         ('flat_fold', 'складки при построении блоков'),
@@ -159,24 +160,31 @@ def _candidates(ring, normals, corner, side, limit=24):
     return best
 
 
-def _ray_bounds(ring, normals, a, b, min_quality):
-    """Allowed positions along a straight side from both incident normals."""
+def _ray_cone(normals, side_normal, shape, min_quality):
+    cot = min_quality / np.sqrt(1-min_quality**2)
+    for normal in (*normals[:2], np.broadcast_to(side_normal, shape)):
+        for sign in (-1, 1):
+            yield normal + sign*cot*_right(normal)
+
+
+def _ray_bounds(ring, normals, a, b, min_quality, *, seam_band=0.):
+    """Bounds along a side, optionally projected from an admissible vertical band."""
     delta = b-a
     base = a-ring
-    tangent = _unit(delta)
-    side_normal = _right(tangent)
-    cot = min_quality / np.sqrt(1-min_quality**2)
+    side_normal = _right(_unit(delta))
     low, high = np.zeros(len(ring)), np.ones(len(ring))
-    for n in (*normals[:2], np.broadcast_to(side_normal, ring.shape)):
-        for sign in (-1, 1):
-            bound_normal = n + sign*cot*_right(n)
-            v0 = np.sum(bound_normal*base, axis=1)
-            slope = bound_normal @ delta
-            with np.errstate(divide="ignore", invalid="ignore"):
-                s = -v0/slope
-            low = np.maximum(low, np.where(slope > 1e-14, s, 0.))
-            high = np.minimum(high, np.where(slope < -1e-14, s, 1.))
-            high = np.where((np.abs(slope) <= 1e-14) & (v0 < -1e-14), -1., high)
+    for bound_normal in _ray_cone(normals, side_normal, ring.shape, min_quality):
+        v0 = np.sum(bound_normal*base, axis=1)
+        if seam_band:
+            # A necessary bound, allowing each cone inequality its most
+            # favorable y. The joint fit later enforces a single shared y.
+            v0 += seam_band*np.abs(bound_normal[:, 1])
+        slope = bound_normal @ delta
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = -v0/slope
+        low = np.maximum(low, np.where(slope > 1e-14, s, 0.))
+        high = np.minimum(high, np.where(slope < -1e-14, s, 1.))
+        high = np.where((np.abs(slope) <= 1e-14) & (v0 < -1e-14), -1., high)
     return low, high
 
 
@@ -207,7 +215,7 @@ def _side_positions(ring, a, b, low, high, ids, force=None):
     return result
 
 
-def _corner_links(ring, normals, corners, quality):
+def _corner_links(ring, normals, corners, quality, *, divider_side=None, seam_band=0.):
     sr = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
     possible = [_candidates(ring, normals, p, s) for p, s in zip(corners, sr)]
     edges = []
@@ -216,7 +224,9 @@ def _corner_links(ring, normals, corners, quality):
     for k in range(4):
         a, b = corners[k], corners[(k+1)%4]
         low, high = _ray_bounds(ring, normals, a, b, quality)
-        bounds.append((low, high))
+        side_bounds = (_ray_bounds(ring, normals, a, b, quality, seam_band=seam_band)
+                       if k == divider_side and seam_band else (low, high))
+        bounds.append(side_bounds)
         links = {}
         for i in possible[k]:
             for j in possible[(k+1)%4]:
@@ -226,15 +236,17 @@ def _corner_links(ring, normals, corners, quality):
                 if low[i] > 1e-12 or high[i] < -1e-12 or low[j] > 1+1e-12 or high[j] < 1-1e-12:
                     continue
                 ids = (i+np.arange(span+1))%n
-                param = _side_positions(ring, a, b, low, high, ids)
+                param = _side_positions(ring, a, b, *side_bounds, ids)
                 if param is not None:
                     links[int(i), int(j)] = (ids, param)
         edges.append(links)
     return edges, bounds
 
 
-def _ring_paths(ring, normals, corners, quality, divider_side, split, *, alternatives=False, wake_station=None):
-    edges, bounds = _corner_links(ring, normals, corners, quality)
+def _ring_paths(ring, normals, corners, quality, divider_side, split, *,
+                alternatives=False, wake_station=None, seam_band=0.):
+    edges, bounds = _corner_links(ring, normals, corners, quality,
+                                  divider_side=divider_side, seam_band=seam_band)
     edges = edges[divider_side:] + edges[:divider_side]
     corner_scores = []
     for corner in np.roll(corners, -divider_side, axis=0):
@@ -248,6 +260,9 @@ def _ring_paths(ring, normals, corners, quality, divider_side, split, *, alterna
         following.setdefault(a, []).append(b)
     for a, b in edges[3]:
         previous.setdefault(b, []).append(a)
+    if seam_band:
+        start, stop = corners[divider_side], corners[(divider_side+1)%4]
+        planar_low, planar_high = _ray_bounds(ring, normals, start, stop, quality)
     paths = {}
     for (first, last), (ids, param) in edges[0].items():
         lo, hi = (v[ids] for v in bounds[divider_side])
@@ -258,6 +273,14 @@ def _ring_paths(ring, normals, corners, quality, divider_side, split, *, alterna
             hi = np.minimum.accumulate(hi[::-1])[::-1]
         cuts = np.flatnonzero((lo <= split) & (hi >= split))
         cuts = cuts[(cuts >= 2) & (cuts <= len(ids)-3)]
+        if seam_band:
+            # The extension before the overlap cannot bend. Reject cuts
+            # whose prefix or anchored start already violates planar bounds.
+            prefix_low = np.maximum.accumulate(planar_low[ids])
+            prefix_high = planar_high[ids]
+            ordered_prefix = np.logical_and.accumulate(prefix_low <= prefix_high+1e-12)
+            cuts = cuts[ordered_prefix[cuts] & (prefix_low[cuts] <= split+1e-12)
+                        & (prefix_high[cuts] >= split-1e-12)]
         if not len(cuts):
             continue
         best = None
@@ -304,26 +327,29 @@ def _rect(x0, y0, x1, y1):
 
 
 def _layout(main, flap, chord, min_quality, margin, *, alternatives=False,
-            wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045):
+            wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045,
+            slot_fraction=.5, flexible_seam=False):
     all_points = np.concatenate((main, flap))
     x0, x3 = all_points[:, 0].min()-margin*chord, all_points[:, 0].max()+margin*chord
     x1 = flap[:, 0].min()-slot_head_margin*chord
     x2 = main[:, 0].max()+slot_tail_margin*chord
     y0, y3 = all_points[:, 1].min()-margin*chord, all_points[:, 1].max()+margin*chord
-    sy = .5*(main[:, 1].min()+flap[:, 1].max())
+    gap_top, gap_bottom = main[:, 1].min(), flap[:, 1].max()
+    sy = .5*(gap_top+gap_bottom) + (slot_fraction-.5)*(gap_top-gap_bottom)
     if not x0 < x1 < x2 < x3:
         raise CompactLayoutError("По проекции контуров нельзя разместить переходные блоки около щели.")
     boxes = _rect(x0, sy, x2, y3), _rect(x1, y0, x3, sy)
     splits = (x1-x0)/(x2-x0), (x3-x2)/(x3-x1)
+    seam_options = dict(seam_band=.8*min(gap_top-sy, sy-gap_bottom)) if flexible_seam else {}
     paths = [_ring_paths(ring, _normals(ring), box, min_quality, side, split,
-                         alternatives=alternatives, wake_station=wake_station)
+                         alternatives=alternatives, wake_station=wake_station, **seam_options)
              for ring, box, side, split, wake_station in zip((main, flap), boxes, (0, 2), splits, wake_stations)]
     return boxes, splits, paths
 
 
 def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
                    wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045,
-                   separator_axes=False, compact_search=False):
+                   separator_axes=False, compact_search=False, slot_fraction=.5, flexible_seam=False):
     if separator_axes:
         # A certified curved separator already places the flattened rings
         # on opposite sides of its local x axis.
@@ -340,10 +366,13 @@ def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
     for margin in margins:
         for q in grades:
             _count(stats, 'layouts')
+            if flexible_seam:
+                _count(stats, 'flexible_layouts')
             try:
                 boxes, splits, paths = _layout(*rings, chord, q, margin,
                                                alternatives=alternatives, wake_stations=wake_stations,
-                                               slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin)
+                                               slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin,
+                                               slot_fraction=slot_fraction, flexible_seam=flexible_seam)
             except CompactLayoutError:
                 if not alternatives:
                     raise
@@ -478,7 +507,7 @@ def _join_slot(paths, main, flap, boxes, splits, last_height, maximum_attempts=6
     return None
 
 
-def _joint_slot_sides(picks, rings, boxes, count, *, stats=None):
+def _joint_slot_sides(picks, rings, boxes, count, *, stats=None, seam_band=0., seam_quality=.05):
     """Grade the common seam and six remaining sides in the same fit."""
     from scipy.optimize import linprog
     from scipy.sparse import coo_matrix, eye, hstack, vstack
@@ -566,12 +595,35 @@ def _joint_slot_sides(picks, rings, boxes, count, *, stats=None):
             add_constraint((a, b, c, d), (-p, p, ratio * q, -ratio * q), 0.)
             add_constraint((a, b, c, d), (ratio * p, -ratio * p, -q, q), 0.)
 
-    grading = coo_matrix((values, (rows, columns)), shape=(len(rhs), 2 * n)).tocsr()
-    ident = eye(n, format='csr')
+    if seam_band:
+        # Add one transverse coordinate for each seam station. Pin the
+        # endpoints, cap corners and both extensions to the original line.
+        seam_y = np.zeros(seam_count)
+        seam_y[cut_main+1:cut_main+count] = seam_band/width
+        lower, upper = np.r_[lower, -seam_y], np.r_[upper, seam_y]
+        target, weight = np.r_[target, np.zeros(seam_count)], np.r_[weight, np.ones(seam_count)]
+        for body, (ring, layout) in enumerate(zip(rings, layouts)):
+            ids, index, _, _ = layout[0]
+            side = (0., -1.) if body == 0 else (0., 1.)
+            origin = (np.array((x0, boxes[0][0, 1])) - ring[ids]) / width
+            for cone in _ray_cone(_normals(ring), side, ring.shape, seam_quality):
+                normal = cone[ids]
+                limits = np.sum(normal*origin, axis=1)
+                for j, (nx, ny), limit in zip(index, normal, limits):
+                    add_constraint((j, n+j), (-nx, -ny), limit)
+        # Prevent a zigzag from trading a small change in x for a large
+        # transverse jump between adjacent common nodes.
+        for j in range(cut_main, cut_main+count):
+            add_constraint((j, j+1, n+j, n+j+1), (.3, -.3, -1., 1.), 0.)
+            add_constraint((j, j+1, n+j, n+j+1), (.3, -.3, 1., -1.), 0.)
+
+    n_coords = len(lower)
+    grading = coo_matrix((values, (rows, columns)), shape=(len(rhs), 2 * n_coords)).tocsr()
+    ident = eye(n_coords, format='csr')
     limits = vstack((grading, hstack((ident, -ident)), hstack((-ident, -ident))), format='csr')
-    bounds = np.column_stack((np.r_[lower, np.zeros(n)], np.r_[upper, np.full(n, np.inf)]))
+    bounds = np.column_stack((np.r_[lower, np.zeros(n_coords)], np.r_[upper, np.full(n_coords, np.inf)]))
     _count(stats, 'lp_attempts')
-    solution = linprog(np.r_[np.zeros(n), weight], A_ub=limits, b_ub=np.r_[rhs, target, -target],
+    solution = linprog(np.r_[np.zeros(n_coords), weight], A_ub=limits, b_ub=np.r_[rhs, target, -target],
                        bounds=bounds, method='highs')
     if not solution.success:
         _count(stats, 'step' if solution.status == 2 else 'lp_error')
@@ -583,6 +635,8 @@ def _joint_slot_sides(picks, rings, boxes, count, *, stats=None):
         if body == 1:
             sides = sides[2:] + sides[:2]
         chosen.append((sides, picks[body][2]))
+    if seam_band:
+        return chosen, width*solution.x[n+cut_main:n+cut_main+count+1]
     return chosen
 
 
@@ -652,7 +706,8 @@ def _compatible_slot_pairs(paths, splits, stats):
                 yield main_path[0]+flap_path[0], count, (main_path, flap_path)
 
 
-def _join_slot_alternatives(paths, main, flap, boxes, splits, maximum_attempts=32, *, stats=None):
+def _join_slot_alternatives(paths, main, flap, boxes, splits, maximum_attempts=32, *,
+                            stats=None, seam_band=0., seam_quality=.05):
     """Pair ring mappings with feasible shared bounds before solving the grading LP."""
     best_per_count = {}
 
@@ -672,9 +727,10 @@ def _join_slot_alternatives(paths, main, flap, boxes, splits, maximum_attempts=3
     candidates.extend(nlargest(min(8, maximum_attempts), best_per_count.values(),
                                 key=lambda candidate: candidate[0]))
     _count(stats, 'shortlisted', len(candidates))
+    geometry = dict(seam_band=seam_band, seam_quality=seam_quality) if seam_band else {}
     for _, count, picks in candidates:
         _count(stats, 'joint_attempts')
-        chosen = _joint_slot_sides(picks, (main, flap), boxes, count, stats=stats)
+        chosen = _joint_slot_sides(picks, (main, flap), boxes, count, stats=stats, **geometry)
         if chosen is not None:
             yield chosen
 
@@ -696,10 +752,14 @@ def _graded_parameters(h0, h1, nr):
     return np.vstack((np.zeros_like(h0), end/end[-1]))
 
 
-def _annulus(ring, nr, box, sides, first_height, last_height):
+def _annulus(ring, nr, box, sides, first_height, last_height, *, slot_offsets=None):
     source = np.concatenate([ids[:-1] for ids, _ in sides])
-    outer = np.concatenate([box[k]+s[:-1,None]*(box[(k+1)%4]-box[k])
-                            for k, (_, s) in enumerate(sides)])
+    boundary = [box[k]+s[:-1,None]*(box[(k+1)%4]-box[k])
+                for k, (_, s) in enumerate(sides)]
+    if slot_offsets is not None:
+        side, cut, offsets = slot_offsets
+        boundary[side][cut:, 1] += offsets[:-1]
+    outer = np.concatenate(boundary)
     inner = ring[source]
     d = outer-inner
     _, _, normals = _normals(inner)
@@ -724,8 +784,8 @@ def _cap(horizontal_side, vertical_side):
 def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                        far_rows, last_height, source_cells, cell_limit, radius,
                        curved=None, adaptive=False, alternatives=False, wake_stations=(None, None),
-                       slot_head_margin=.035, slot_tail_margin=.045, separator_axes=False,
-                       compact_search=False, stats=None):
+                       slot_head_margin=.035, slot_tail_margin=.045, slot_fraction=.5,
+                       separator_axes=False, compact_search=False, flexible_seam=False, stats=None):
     """Check integer dimensions before mapping the exterior nodes."""
     least_cells = None
     folded = False
@@ -733,14 +793,20 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
     diagnostics = {} if stats is None else dict(stats=stats)
     layout_options = (dict(diagnostics, alternatives=True, wake_stations=wake_stations,
                            slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin,
-                           separator_axes=separator_axes, compact_search=compact_search) if alternatives else diagnostics)
+                           slot_fraction=slot_fraction, separator_axes=separator_axes,
+                           compact_search=compact_search, flexible_seam=flexible_seam) if alternatives else diagnostics)
     for margin, q, boxes, splits, paths, rings, rotation, gap in _search_layout(main, flap, chord, **layout_options):
         projected = np.vstack(boxes)
         if .5*np.ptp(projected, axis=0).max() >= radius:
             _count(stats, 'radius')
             continue
+        seam_band = 0.
+        if flexible_seam:
+            seam_height = boxes[0][0, 1]
+            seam_band = .8 * min(rings[0][:, 1].min()-seam_height, seam_height-rings[1][:, 1].max())
         if alternatives:
-            layouts = _join_slot_alternatives(paths, *rings, boxes, splits, **diagnostics)
+            geometry = dict(seam_band=seam_band, seam_quality=q) if seam_band else {}
+            layouts = _join_slot_alternatives(paths, *rings, boxes, splits, **geometry, **diagnostics)
         elif adaptive:
             layouts = (_join_slot_adaptive(paths, *rings, boxes, **diagnostics),)
         else:
@@ -748,6 +814,9 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
         for chosen in layouts:
             if chosen is None:
                 continue
+            seam = None
+            if seam_band:
+                chosen, seam = chosen
             (ms, a), (fs, b) = chosen
             mi = tuple(len(ids)-1 for ids, _ in ms)
             fi = tuple(len(ids)-1 for ids, _ in fs)
@@ -759,8 +828,10 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                 _count(stats, 'budget')
                 least_cells = planned if least_cells is None else min(least_cells, planned)
                 continue
-            M, F = [_annulus(ring, radial_rows, box, sides, h0, last_height)
-                    for ring, box, (sides, _), h0 in zip(rings, boxes, chosen, first_heights)]
+            offsets = ([{}, {}] if seam is None else
+                       [dict(slot_offsets=(0, a, seam)), dict(slot_offsets=(2, b, seam[::-1]))])
+            M, F = [_annulus(ring, radial_rows, box, sides, h0, last_height, **offset)
+                    for ring, box, (sides, _), h0, offset in zip(rings, boxes, chosen, first_heights, offsets)]
             ur = _cap(F[2][-1, :b+1][::-1], M[1][-1])
             ll = _cap(M[0][-1, :a+1], F[3][-1, ::-1])
             quality = min(float(_sine(g).min()) for g in (*M,*F))
@@ -783,7 +854,10 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                     adaptive_slot_spacing=adaptive or alternatives)
                 if alternatives:
                     mapped[-1].update(paired_slot_paths=True, slot_head_margin=slot_head_margin*chord,
-                                      slot_tail_margin=slot_tail_margin*chord, slot_separator_axes=separator_axes)
+                                      slot_tail_margin=slot_tail_margin*chord, slot_separator_axes=separator_axes,
+                                      slot_fraction=slot_fraction)
+                if seam is not None:
+                    mapped[-1].update(slot_flexible_band=seam_band, slot_max_offset=float(np.max(np.abs(seam))))
                 if not (adaptive or alternatives):
                     return mapped
                 if best is None or quality > best[-1]['seed_quality']:
@@ -910,7 +984,12 @@ def _curved_pair_layout(pairs, radial, arguments, stats):
         shapes += (dict(slot_tail_margin=.02, compact_search=True),
                    dict(slot_head_margin=.02, slot_tail_margin=.012, compact_search=True),
                    dict(slot_head_margin=.02, slot_tail_margin=.012,
-                        separator_axes=True, compact_search=True))
+                        separator_axes=True, compact_search=True),
+                   dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.2),
+                   dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.8),
+                   dict(slot_head_margin=.02, slot_tail_margin=.012, separator_axes=True,
+                        compact_search=True, flexible_seam=True),
+                   dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.2, flexible_seam=True))
     diagnostics = {} if stats is None else dict(stats=stats)
     for shape in shapes:
         for separator, flattened in pairs:
@@ -938,17 +1017,25 @@ def _recover_straight_slot(pair, radial, arguments, stats):
                                    slot_tail_margin=.02, stats=stats), None)
     except CompactLayoutError:
         pass
-
     from .icem_cgrid_separator import separator_candidates
 
     pairs = _curve_pairs(separator_candidates(*pair, arguments['chord']), pair)
     curved = _curved_pair_layout(pairs, radial, arguments, stats)
     if curved is not None:
         return curved
+    try:
+        return (*_mapped_nearfield(*pair, **arguments, alternatives=True, slot_tail_margin=.02,
+                                   compact_search=True, flexible_seam=True, stats=stats), None)
+    except CompactLayoutError:
+        pass
     # Keep a geometrically valid preview when the wake strips cannot fit
     # through the reference layout. The downstream quality guard rejects it.
     preview_args = {key: value for key, value in arguments.items() if key != 'wake_stations'}
-    return (*_mapped_nearfield(*pair, **preview_args, alternatives=True, stats=stats), None)
+    try:
+        return (*_mapped_nearfield(*pair, **preview_args, alternatives=True, stats=stats), None)
+    except CompactLayoutError:
+        return (*_mapped_nearfield(*pair, **preview_args, alternatives=True, slot_tail_margin=.02,
+                                   compact_search=True, flexible_seam=True, stats=stats), None)
 
 
 def _curved_nearfield(pair, radial, arguments, *, diagnose=False):
@@ -986,6 +1073,10 @@ def _curved_nearfield(pair, radial, arguments, *, diagnose=False):
     if recovered is None and 'wake_stations' in arguments:
         preview_args = {key: value for key, value in arguments.items() if key != 'wake_stations'}
         recovered = _curved_pair_layout(fallback, radial, preview_args, alternatives)
+        if recovered is None:
+            preview_args.update(slot_head_margin=.02, slot_tail_margin=.012, separator_axes=True,
+                                compact_search=True, flexible_seam=True)
+            recovered = _curved_pair_layout(fallback, radial, preview_args, alternatives)
     if recovered is not None:
         return recovered
     if not failures:
