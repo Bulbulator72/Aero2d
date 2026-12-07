@@ -279,13 +279,17 @@ def _rescale(x, y):
     return xs * ca - ys * sa, xs * sa + ys * ca
 
 
-def _corners(x, y, angle=30.0):
-    """Номера внутренних точек контура, где направление обхода поворачивает больше
-    чем на angle градусов (углы ниши закрылка, излом носка дефлектора и т. п.)."""
+def contour_turn_angles(x, y):
+    """Углы поворота между соседними отрезками контура в градусах."""
     d = np.column_stack([np.diff(x), np.diff(y)])
     d /= np.maximum(np.linalg.norm(d, axis=1), 1e-300)[:, None]
     c = np.clip(np.sum(d[:-1] * d[1:], 1), -1.0, 1.0)
-    return np.where(np.degrees(np.arccos(c)) > angle)[0] + 1
+    return np.degrees(np.arccos(c))
+
+
+def _corners(x, y, angle=30.0):
+    """Номера внутренних точек контура с углом поворота больше angle."""
+    return np.where(contour_turn_angles(x, y) > angle)[0] + 1
 
 
 class _PiecewiseSpline:
@@ -421,9 +425,8 @@ def smooth_airfoil(af: Airfoil, strength: float = 1.0) -> Airfoil:
     return Airfoil(xx, yy, af.name)
 
 
-def load_airfoil(path: str, n_side: int = 100, smooth: bool = False, te_merge: float = 2e-3) -> Airfoil:
-    """Чтение файла координат (Selig или Lednicer, с заголовком или без),
-    нормировка и перепанелизация."""
+def read_airfoil_coordinates(path: str) -> Airfoil:
+    """Читает исходные точки из файла Selig или Lednicer."""
     rows, name = [], None
     with open(path, encoding="utf-8", errors="replace") as f:
         for ln in f:
@@ -443,6 +446,11 @@ def load_airfoil(path: str, n_side: int = 100, smooth: bool = False, te_merge: f
         pts = pts[1:]
     if len(pts) < 10:
         raise ValueError("В файле слишком мало точек контура")
-    af = Airfoil(pts[:, 0], pts[:, 1], name or "airfoil")
+    return Airfoil(pts[:, 0], pts[:, 1], name or "airfoil")
+
+
+def load_airfoil(path: str, n_side: int = 100, smooth: bool = False, te_merge: float = 2e-3) -> Airfoil:
+    """Чтение файла координат, нормировка и перепанелизация."""
+    af = read_airfoil_coordinates(path)
     af = smooth_airfoil(af) if smooth else normalize(af)
     return repanel(af, n_side, te_merge=te_merge)

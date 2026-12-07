@@ -358,6 +358,9 @@ class App(tk.Tk):
         rm.add_separator()
         rm.add_command(label="Отменить последнее изменение", command=self.undo_result_edit)
         mb.add_cascade(label="Расчёты", menu=rm)
+        dm = tk.Menu(mb, tearoff=0)
+        dm.add_command(label="Обратное проектирование…", command=self.open_inverse_design)
+        mb.add_cascade(label="Проектирование", menu=dm)
         for k in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
             self.bind_all(k, lambda _: self.set_font_scale(+1))
         for k in ("<Control-minus>", "<Control-KP_Subtract>"):
@@ -511,6 +514,31 @@ class App(tk.Tk):
         self.set_font_scale(None)                      # сохранённый размер шрифта — и для панелей, графиков
 
     # ------------------------------------------------------------- профиль
+    def open_inverse_design(self):
+        from .geometry import normalize, read_airfoil_coordinates
+        from .gui_inverse import InverseDesignWindow
+
+        window = getattr(self, "_inverse_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        source = self.src.get()
+        try:
+            if source == "mfile" or self.hl_cfg["flap"] or self.hl_cfg["slat"]:
+                raise ValueError("Выберите профиль с одним контуром и отключите механизацию.")
+            if source in ("file", "lib"):
+                path = self.file.get() if source == "file" else self._lib[self.lib_name.get()]
+                if not path:
+                    raise ValueError("Выберите файл координат профиля.")
+                foil = normalize(read_airfoil_coordinates(path))
+            else:
+                foil = self.get_airfoil()
+        except (OSError, ValueError, KeyError) as exc:
+            messagebox.showerror("Обратное проектирование", str(exc), parent=self)
+            return
+        self._inverse_window = InverseDesignWindow(self, foil, self.a0.get(), self.mach.get())
+        self.set_font_scale(None)
+
     def open_file(self):
         p = filedialog.askopenfilename(title="Файл координат профиля",
                                        filetypes=[("Координаты профиля", "*.dat *.txt *.csv"), ("Все файлы", "*.*")])
@@ -802,6 +830,9 @@ class App(tk.Tk):
         canvases = [tab.canvas for tab in vars(self).values() if isinstance(tab, PlotTab)]
         canvases.extend(self.__dict__[name] for name in ("mesh_canvas", "res_canvas", "mesh_hcanvas")
                         if name in self.__dict__)
+        inverse_window = getattr(self, "_inverse_window", None)
+        if inverse_window is not None and inverse_window.winfo_exists():
+            canvases.append(inverse_window.canvas)
         return canvases
 
     def _apply_theme(self, save=True):
