@@ -144,6 +144,21 @@ def _frame(main, flap):
     return np.column_stack((u, v)), float(gap[k])
 
 
+def _wake_frame(main, flap, preferred_angle):
+    """Turn toward the physical wake while keeping most of the projected gap."""
+    from scipy.spatial import ConvexHull
+
+    rotation, maximum_gap = _frame(main, flap)
+    best_angle = np.arctan2(rotation[1, 0], rotation[0, 0])
+    angles = np.linspace(preferred_angle, best_angle, 501)
+    normals = np.column_stack((-np.sin(angles), np.cos(angles)))
+    hull_main, hull_flap = (ring[ConvexHull(ring).vertices] for ring in (main, flap))
+    gaps = (hull_main @ normals.T).min(axis=0)-(hull_flap @ normals.T).max(axis=0)
+    selected = np.flatnonzero(gaps >= .65*maximum_gap)[0]
+    v = normals[selected]
+    return np.column_stack(((v[1], -v[0]), v)), float(gaps[selected])
+
+
 def _candidates(ring, normals, corner, side, limit=24):
     d = _unit(corner-ring)
     wall = np.minimum(np.sum(normals[0]*d, axis=1),
@@ -349,7 +364,8 @@ def _layout(main, flap, chord, min_quality, margin, *, alternatives=False,
 
 def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
                    wake_stations=(None, None), slot_head_margin=.035, slot_tail_margin=.045,
-                   separator_axes=False, compact_search=False, slot_fraction=.5, flexible_seam=False):
+                   separator_axes=False, compact_search=False, slot_fraction=.5, flexible_seam=False,
+                   preferred_angle=None):
     if separator_axes:
         # A certified curved separator already places the flattened rings
         # on opposite sides of its local x axis.
@@ -359,7 +375,8 @@ def _search_layout(main, flap, chord, stats=None, *, alternatives=False,
             raise StraightSeparatorError('Для координат разделителя нет зазора в проекции.')
         rings = main, flap
     else:
-        rotation, gap = _frame(main, flap)
+        rotation, gap = (_frame(main, flap) if preferred_angle is None
+                         else _wake_frame(main, flap, preferred_angle))
         rings = main @ rotation, flap @ rotation
     margins = (.18, .28) if compact_search else (.18, .28, .38)
     grades = (.2, .05) if compact_search else (.5, .35, .2, .05)
@@ -752,7 +769,7 @@ def _graded_parameters(h0, h1, nr):
     return np.vstack((np.zeros_like(h0), end/end[-1]))
 
 
-def _annulus(ring, nr, box, sides, first_height, last_height, *, slot_offsets=None):
+def _annulus(ring, nr, box, sides, first_height, last_height, *, slot_offsets=None, radial_blend=0.):
     source = np.concatenate([ids[:-1] for ids, _ in sides])
     boundary = [box[k]+s[:-1,None]*(box[(k+1)%4]-box[k])
                 for k, (_, s) in enumerate(sides)]
@@ -769,6 +786,10 @@ def _annulus(ring, nr, box, sides, first_height, last_height, *, slot_offsets=No
     outer_projection = np.maximum(np.sum(exterior_normals*d, axis=-1), 1e-12)
     h1 = np.clip(last_height/outer_projection, 1e-6, .25)
     z = _graded_parameters(h0, h1, nr)
+    if radial_blend:
+        # Reduce the tangential jump in radial stations. The physical wall
+        # and both boundaries of this transition retain their coordinates.
+        z = (1.-radial_blend)*z + radial_blend*np.median(z, axis=1)[:, None]
     grid = inner[None]+z[..., None]*d[None]
     grid[-1] = outer
     grid = np.concatenate((grid, grid[:, :1]), axis=1)
@@ -785,7 +806,8 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                        far_rows, last_height, source_cells, cell_limit, radius,
                        curved=None, adaptive=False, alternatives=False, wake_stations=(None, None),
                        slot_head_margin=.035, slot_tail_margin=.045, slot_fraction=.5,
-                       separator_axes=False, compact_search=False, flexible_seam=False, stats=None):
+                       separator_axes=False, compact_search=False, flexible_seam=False,
+                       preferred_angle=None, radial_blend=0., stats=None):
     """Check integer dimensions before mapping the exterior nodes."""
     least_cells = None
     folded = False
@@ -794,7 +816,8 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
     layout_options = (dict(diagnostics, alternatives=True, wake_stations=wake_stations,
                            slot_head_margin=slot_head_margin, slot_tail_margin=slot_tail_margin,
                            slot_fraction=slot_fraction, separator_axes=separator_axes,
-                           compact_search=compact_search, flexible_seam=flexible_seam) if alternatives else diagnostics)
+                           compact_search=compact_search, flexible_seam=flexible_seam,
+                           preferred_angle=preferred_angle) if alternatives else diagnostics)
     for margin, q, boxes, splits, paths, rings, rotation, gap in _search_layout(main, flap, chord, **layout_options):
         projected = np.vstack(boxes)
         if .5*np.ptp(projected, axis=0).max() >= radius:
@@ -830,6 +853,9 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                 continue
             offsets = ([{}, {}] if seam is None else
                        [dict(slot_offsets=(0, a, seam)), dict(slot_offsets=(2, b, seam[::-1]))])
+            if radial_blend:
+                for kwargs in offsets:
+                    kwargs['radial_blend'] = radial_blend
             M, F = [_annulus(ring, radial_rows, box, sides, h0, last_height, **offset)
                     for ring, box, (sides, _), h0, offset in zip(rings, boxes, chosen, first_heights, offsets)]
             ur = _cap(F[2][-1, :b+1][::-1], M[1][-1])
@@ -858,6 +884,9 @@ def _mapped_nearfield(main, flap, *, chord, first_heights, radial_rows,
                                       slot_fraction=slot_fraction)
                 if seam is not None:
                     mapped[-1].update(slot_flexible_band=seam_band, slot_max_offset=float(np.max(np.abs(seam))))
+                if radial_blend:
+                    mapped[-1].update(slot_radial_blend=radial_blend,
+                                      slot_frame_angle=float(np.degrees(np.arctan2(rotation[1, 0], rotation[0, 0]))))
                 if not (adaptive or alternatives):
                     return mapped
                 if best is None or quality > best[-1]['seed_quality']:
@@ -987,15 +1016,20 @@ def _curved_pair_layout(pairs, radial, arguments, stats):
                         separator_axes=True, compact_search=True),
                    dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.2),
                    dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.8),
+                   dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.15, radial_blend=.7),
                    dict(slot_head_margin=.02, slot_tail_margin=.012, separator_axes=True,
                         compact_search=True, flexible_seam=True),
                    dict(slot_tail_margin=.02, compact_search=True, slot_fraction=.2, flexible_seam=True))
     diagnostics = {} if stats is None else dict(stats=stats)
     for shape in shapes:
         for separator, flattened in pairs:
+            trial = shape
+            if shape.get('radial_blend'):
+                angle = -float(np.arctan2(separator.frame[1, 0], separator.frame[0, 0]))
+                trial = dict(shape, preferred_angle=angle)
             try:
                 M, F, upper, lower, rotation, plan = _mapped_nearfield(
-                    *flattened, **arguments, curved=(separator, radial), alternatives=True, **shape, **diagnostics)
+                    *flattened, **arguments, curved=(separator, radial), alternatives=True, **trial, **diagnostics)
             except CompactLayoutError:
                 continue
             plan.update(slot_separator='curved', separator_clearance=separator.clearance,
