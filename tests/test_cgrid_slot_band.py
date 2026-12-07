@@ -17,6 +17,18 @@ def _rings_with_a_slot():
     return main, flap
 
 
+def test_wake_rotation_keeps_a_positive_projected_passage():
+    main, flap = _rings_with_a_slot()
+    initial, maximum_gap = exterior._frame(main, flap)
+    preferred = -.25
+    rotation, gap = exterior._wake_frame(main, flap, preferred)
+    angle = lambda frame: np.arctan2(frame[1, 0], frame[0, 0])
+    assert abs(angle(rotation)-preferred) < abs(angle(initial)-preferred)
+    assert gap >= .65*maximum_gap
+    projected_gap = (main @ rotation)[:, 1].min()-(flap @ rotation)[:, 1].max()
+    np.testing.assert_allclose(gap, projected_gap, rtol=1e-12)
+
+
 def test_shifted_slot_position_recovers_a_conforming_wake_layout():
     main, flap = _rings_with_a_slot()
     wake_stations = tuple(int(ring[:, 0].argmax()) for ring in (main, flap))
@@ -37,6 +49,10 @@ def test_shifted_slot_position_recovers_a_conforming_wake_layout():
     for ring, sides, grids in ((main, main_sides, main_grids), (flap, flap_sides, flap_grids)):
         for (ids, _), grid in zip(sides, grids):
             np.testing.assert_array_equal(grid[0], ring[ids])
+    blended = exterior._annulus(main, 10, boxes[0], main_sides, np.full(len(main), .0004), .004,
+                                radial_blend=.7)
+    for original, improved in zip(main_grids, blended):
+        np.testing.assert_array_equal(original[[0, -1]], improved[[0, -1]])
 
 
 def test_bending_the_slot_keeps_common_nodes_and_fixed_cap_corners():
