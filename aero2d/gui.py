@@ -485,10 +485,10 @@ class App(tk.Tk):
         self.table.heading("#0", text="Расчёт")
         self.table.column("#0", width=260, stretch=True)
         for c, t, w in zip(cols, ["α, °", "Cl", "Cd", "Cd трения", "Cm", "Ch", "x/c перехода, верх",
-                                  "x/c перехода, низ", "Надёжно"], [55, 75, 80, 80, 75, 75, 145, 145, 70]):
+                                  "x/c перехода, низ", "Статус"], [55, 75, 80, 80, 75, 75, 145, 145, 145]):
             self.table.heading(c, text=t)
             self.table.column(c, width=w, anchor="e", stretch=False)
-        self._table_widths = dict(zip(("#0",) + cols, (260, 55, 75, 80, 80, 75, 75, 145, 145, 70)))
+        self._table_widths = dict(zip(("#0",) + cols, (260, 55, 75, 80, 80, 75, 75, 145, 145, 145)))
         self.table.tag_configure("bad", foreground="#b03a2e")
         self.table.tag_configure("group", font="BoldFont")
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.table.yview)
@@ -1443,7 +1443,8 @@ class App(tk.Tk):
         p.label = self._unique_result_name(p.label)
         self.polars.append(p)
         n_ok = int(p.ok.sum())
-        self.status.set(f"Готово: {p.label}. Надёжных точек {n_ok} из {len(p.alpha)}.")
+        counted = "Принято точек" if p.method == "rans" else "Надёжных точек"
+        self.status.set(f"Готово: {p.label}. {counted} {n_ok} из {len(p.alpha)}.")
         self.notes.insert("end", f"■ {p.label}\n" + "".join(f"   • {t}\n" for t in p.notes + [core.coef_note(p)])
                           + "\n")
         fmt = lambda arr, k, f: "—" if arr is None or not np.isfinite(arr[k]) else format(arr[k], f)
@@ -1456,7 +1457,7 @@ class App(tk.Tk):
             row = self.table.insert(grp, "end", text="", tags=() if p.ok[k] else ("bad",), values=(
                 f"{p.alpha[k]:g}", f"{p.cl[k]:.4f}", fmt(p.cd, k, ".5f"), fmt(p.cdf, k, ".5f"),
                 f"{p.cm[k]:.4f}", ch, fmt(p.xtr_u, k, ".3f"), fmt(p.xtr_l, k, ".3f"),
-                "да" if p.ok[k] else "нет"))
+                core.rans_point_status(p, k) or ("Принято" if p.ok[k] else "Не принято")))
             self.__dict__.setdefault("_point_rows", {})[row] = (p, k)
         if not getattr(self, "_rebuilding_results", False):
             self._refresh_result_selectors(field_choice=p.label if p.field_ctx is not None else None)
@@ -3659,6 +3660,8 @@ class App(tk.Tk):
             attempt = stage.get("linear_last")
             details = [self._timing_stage_name(stage), f"этап {stage['seconds']:.2f} с",
                        f"попыток {stage['completed']}"]
+            if stage.get("accepted_steps") is not None:
+                details.append(f"проверено принятых шагов {stage['accepted_steps']}")
             if stage.get("prep_seconds") is not None:
                 details.append(f"подготовка {stage['prep_seconds']:.2f} с")
             if stage.get("re") is not None:

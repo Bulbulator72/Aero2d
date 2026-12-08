@@ -648,7 +648,7 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
         except (ImportError, OSError) as e:
             raise ValueError("Для построения сетки RANS нужен gmsh. В офлайн-комплекте он устанавливается "
                              f"через 2_install_WINDOWS_cpu.bat. Ошибка загрузки gmsh — {e}") from None
-    from .rans import Convergence, mesh_for, rans_polar
+    from .rans import Convergence, _keep_state, mesh_for, rans_polar
     elements = af if isinstance(af, list) else [af]
     solver_opts = dict(solver_opts or {})
     criteria = conv if conv is not None else solver_opts.get("conv", Convergence())
@@ -700,7 +700,7 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     cd = np.array([r.cd if r else nan for r in res])
     cdf = np.array([r.cdf if r else nan for r in res])
     cm = np.array([r.cm if r else nan for r in res])
-    ok = np.array([bool(r and (r.converged or r.status == "принято вручную")) for r in res])
+    ok = np.array([r is not None and _keep_state(r) for r in res])
     # Cp вдоль контура каждого элемента (грани стенки — по порядку точек контура)
     from scipy.spatial import cKDTree
     xs_all, cps_all = [], []
@@ -891,19 +891,15 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
     idx = [k for k in range(len(alphas)) if not (only_bad and p.ok[k])]
     if not idx:
         raise ValueError("Все углы этой поляры уже сошлись")
-    have = [k for k in range(len(alphas)) if ctx["states"][k] is not None]
-    init = {}
-    if have:
-        for j, k in enumerate(idx):
-            src = k if ctx["states"][k] is not None else min(have, key=lambda h: abs(alphas[h] - alphas[k]))
-            init[j] = ctx["states"][src]
+    init = {j: ctx["states"][k] for j, k in enumerate(idx) if ctx["states"][k] is not None}
+    seeds = rans_seeds(p) if len(init) < len(idx) else None
     if conv is None and ctx.get("conv") is not None:
         from .rans import Convergence
         conv = Convergence(**ctx["conv"])
     rref = max([H.get("rref", 0.0) for H in ctx["history"] if H] or [0.0]) or None
     q = run_rans(ctx["elements"], alphas[idx], p.mach, p.re, callback, max_iter, chord=ctx["chord"],
                  mesh=ctx["mesh"], conv=conv, control=control, workers=workers, init=init, rref=rref,
-                 coarse_start=False,
+                 coarse_start=False, seeds=seeds,
                  solver_opts=sst_resume_options(ctx, solver_opts),
                  hinges=ctx.get('solver_opts', {}).get('hinges', ()))
     # При остановке часть запрошенных углов могла не начаться.
@@ -943,6 +939,9 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
             for key in ("it", "res", "rn", "cl", "cd", "cfl"):
                 if key in Ho and key in Hn:
                     H[key] = np.concatenate([Ho[key], Hn[key] + (off if key == "it" else 0)])
+            if "accepted_it" in Ho or "accepted_it" in Hn:
+                H["accepted_it"] = np.concatenate((np.asarray(Ho.get("accepted_it", ()), dtype=int),
+                                                     np.asarray(Hn.get("accepted_it", ()), dtype=int) + off))
             H["rref"] = max(Ho.get("rref", 0.0), Hn.get("rref", 0.0))
             H["events"] = list(Ho.get("events", [])) + [(e[0] + off,) + tuple(e[1:]) for e in Hn.get("events", [])]
             hist[k] = H
@@ -1023,11 +1022,34 @@ class _Stop(Exception):
     pass
 
 
+_RANS_POINT_STATUS = {
+    "converged": "Сошлось",
+    "forces_stable": "Принято по силам",
+    "manual": "Принято вручную",
+    "stopped": "Остановлено",
+    "failed": "Сбой решателя",
+    "stalled": "Застой шага",
+    "oscillating": "Колебания сил",
+    "iteration_limit": "Лимит итераций",
+}
+
+
+def rans_point_status(p, index):
+    """Статус угла RANS из сохранённой истории, если доступен."""
+    if p.method != "rans":
+        return ""
+    history = (p.field_ctx or {}).get("history") or ()
+    if index < len(history) and history[index]:
+        return _RANS_POINT_STATUS.get(history[index].get("outcome"), "")
+    return "Не рассчитано" if not np.isfinite(p.cl[index]) else ""
+
+
 def save_csv(polars, path):
     polars = list(polars)
     axes = {}
     components = {}
     legacy = None
+    with_status = any(rans_point_status(p, k) for p in polars for k in range(len(p.alpha)))
     for p in polars:
         for series in p.hinge_moments or ():
             key = _hinge_key(series)
@@ -1044,7 +1066,8 @@ def save_csv(polars, path):
         w = csv.writer(f, delimiter=";")
         w.writerow(["расчёт", "метод", "M", "Re", "alpha", "Cl", "Cd", "Cdf", "Cm",
                     "xtr_верх", "xtr_низ", "надёжно", *axes.values(),
-                    *([legacy] if legacy else []), *components.values()])
+                    *([legacy] if legacy else []), *components.values(),
+                    *(["статус RANS"] if with_status else [])])
         f6 = lambda v: "" if v is None or not np.isfinite(v) else f"{v:.6f}"
         for p in polars:
             hinge_values = {(_hinge_key(s), field): s[field] for s in p.hinge_moments or ()
@@ -1059,7 +1082,8 @@ def save_csv(polars, path):
                             "да" if p.ok[k] else "нет",
                             *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in axes),
                             *legacy_values,
-                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in components)])
+                            *(f6(hinge_values[axis][k]) if axis in hinge_values else '' for axis in components),
+                            *([rans_point_status(p, k)] if with_status else [])])
 
 
 # ----------------------------------------------------------------------------

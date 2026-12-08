@@ -23,6 +23,7 @@ Turbulence Modeling Resource). Метод конечных объёмов, зн�
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from statistics import median
 from time import perf_counter
 
@@ -46,6 +47,19 @@ SST_SK2, SST_SW2, SST_B2, SST_G2 = 1.0, 0.856, 0.0828, 0.44
 SST_BS, SST_A1 = 0.09, 0.31
 
 
+class RansOutcome(str, Enum):
+    """Машиночитаемый результат угла, независимый от текста сообщения."""
+
+    CONVERGED = "converged"
+    FORCES_STABLE = "forces_stable"
+    MANUAL = "manual"
+    STOPPED = "stopped"
+    FAILED = "failed"
+    STALLED = "stalled"
+    OSCILLATING = "oscillating"
+    ITERATION_LIMIT = "iteration_limit"
+
+
 @dataclass
 class RansResult:
     alpha: float
@@ -64,19 +78,38 @@ class RansResult:
     hinge_moments: list = field(default_factory=list)  # Ch в порядке заданных осей
     hinge_pressure: list = field(default_factory=list)
     hinge_friction: list = field(default_factory=list)
+    outcome: RansOutcome | None = None
+
+
+def _result_outcome(result):
+    outcome = getattr(result, "outcome", None)
+    if outcome is not None:
+        return outcome
+    # Совместимость с результатами, созданными без машиночитаемого исхода.
+    if result.converged:
+        return RansOutcome.CONVERGED
+    if result.status.startswith("принято вручную"):
+        return RansOutcome.MANUAL
+    if result.status.startswith(("расходится", "неустойчиво")):
+        return RansOutcome.FAILED
+    if result.status.startswith("застрял"):
+        return RansOutcome.STALLED
+    if result.status.startswith("остановлено"):
+        return RansOutcome.STOPPED
+    return RansOutcome.ITERATION_LIMIT
 
 
 @dataclass
 class Convergence:
     """Критерий перехода к следующему углу атаки.
 
-    Угол считается сошедшимся, когда последние `hold` итераций подряд
+    Угол считается сошедшимся, когда на последних `hold` принятых шагах
     невязка не выше 10^(−orders) от опорной — невязки однородного набегающего
     потока при этом угле (одна и та же для поляры и отдельной точки) — и за
-    эти итерации Cl меняется меньше чем на cl_tol (доля от |Cl|), а Cd — меньше
-    чем на cd_tol (абсолютно); или невязка ещё в 30 раз ниже и силы стоят 3 итерации.
+    эти шаги Cl меняется меньше чем на cl_tol (доля от |Cl|), а Cd — меньше
+    чем на cd_tol (абсолютно); или невязка ещё в 30 раз ниже и силы стоят 3 шага.
     stall_ok: если невязка упала до 10^(1−orders) и перестала падать
-    («застряла» в нескольких ячейках), а силы стоят max(hold, 30) итераций, —
+    («застряла» в нескольких ячейках), а силы стоят max(hold, 30) шагов, —
     тоже считать сошедшимся."""
     orders: float = 4.5
     hold: int = 20
@@ -344,6 +377,82 @@ class _AdaptiveCFL:
         return min(cap, cfl * growth), None
 
 
+def _step_pressure(Q):
+    rho = Q[:, 0]
+    u, v = Q[:, 1] / rho, Q[:, 2] / rho
+    return (GAM - 1) * (Q[:, 3] - 0.5 * rho * (u**2 + v**2))
+
+
+def _within_step_bounds(trial, pressure, rho_min, p_min):
+    return ((trial[:, 0] > 0.0) & (trial[:, 0] >= rho_min)
+            & (pressure > 0.0) & (pressure >= p_min) & np.isfinite(pressure))
+
+
+def _limited_rans_step(Q, dq, pressure, max_local_cells):
+    """Вернуть допустимое поле, минимальный масштаб, номера ограниченных ячеек
+    и признак локального ограничения. Неопределённая поправка отменяется.
+
+    Плотность и давление могут уменьшаться максимум на 20 % за шаг. Давление
+    нелинейно по Q, поэтому оценка по полному шагу даёт лишь начальный масштаб.
+    """
+    # Небольшой допуск предотвращает лишнее деление шага из-за округления
+    # точно на границе ограничения.
+    floor = 0.8 - 8 * np.finfo(Q.dtype).eps
+    rho_min, p_min = floor * Q[:, 0], floor * pressure
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        trial = Q + dq
+        if not np.all(np.isfinite(trial)):
+            return None
+        trial_p = _step_pressure(trial)
+        limited = np.flatnonzero(~_within_step_bounds(trial, trial_p, rho_min, p_min))
+        if not len(limited):
+            return trial, 1.0, limited, False
+
+        base, delta = Q[limited], dq[limited]
+        base_p, rho_min_l, p_min_l = pressure[limited], rho_min[limited], p_min[limited]
+        if not np.all(_within_step_bounds(base, base_p, rho_min_l, p_min_l)):
+            return None
+
+        # Сначала исключаем отрицательную плотность. Оценку давления при
+        # отрицательной плотности использовать для ограничения нельзя.
+        scales = np.ones(len(limited))
+        bound_rho = trial[limited, 0] < rho_min_l
+        scales[bound_rho] = 0.2 * base[bound_rho, 0] / -delta[bound_rho, 0]
+        p_end = trial_p[limited]
+        bound_p = ~bound_rho & (trial[limited, 0] > 0) & np.isfinite(p_end) & (p_end < p_min_l)
+        scales[bound_p] = np.minimum(scales[bound_p],
+                                     0.2 * base_p[bound_p] / (base_p[bound_p] - p_end[bound_p]))
+
+        adjusted = base + scales[:, None] * delta
+        unsafe = ~_within_step_bounds(adjusted, _step_pressure(adjusted), rho_min_l, p_min_l)
+        if np.any(unsafe):
+            # Вдоль отрезка с положительной плотностью давление вогнуто.
+            # Нулевой шаг допустим, а проверяемый верхний предел — нет.
+            b, d = base[unsafe], delta[unsafe]
+            rmin, pmin = rho_min_l[unsafe], p_min_l[unsafe]
+            lo, hi = np.zeros(len(b)), scales[unsafe]
+            for _ in range(24):
+                middle = 0.5 * (lo + hi)
+                probe = b + middle[:, None] * d
+                valid = _within_step_bounds(probe, _step_pressure(probe), rmin, pmin)
+                lo, hi = np.where(valid, middle, lo), np.where(valid, hi, middle)
+            scales[unsafe] = lo
+            adjusted[unsafe] = b + lo[:, None] * d
+
+        scale = float(scales.min())
+        if scale <= 0.0:
+            return None
+        local = len(limited) <= max_local_cells
+        if local:
+            trial[limited] = adjusted
+        else:
+            # Единый меньший масштаб сохраняет допустимость по вогнутости p.
+            trial = Q + scale * dq
+            if not np.all(_within_step_bounds(trial, _step_pressure(trial), rho_min, p_min)):
+                return None
+    return trial, scale, limited, local
+
+
 class RansSolver:
     _block_faces = None
 
@@ -395,7 +504,7 @@ class RansSolver:
         # откаты) — поэтому только при установившихся силах
         self.turb_boost = 300.0
         self.turb_boost_cfl = 10.0
-        # ограничение шага Ньютона (ρ, p не меньше 20 % от текущих): если шаг велик не более чем
+        # ограничение шага Ньютона (ρ, p не уменьшаются более чем на 20 %): если шаг велик не более чем
         # в step_limit_cells ячейках — урезается только в них (0 — всегда во всей области)
         self.step_limit_cells = 100
         # вязкий спектральный радиус в локальном шаге (Blazek, «Computational Fluid Dynamics»,
@@ -1736,7 +1845,7 @@ class RansSolver:
         prev = None                                   # (Q, невязка, порядок) до последнего шага
         last_step_cfl = cfl0
         n_rej = 0
-        ok_streak = 0                                 # итераций подряд без отмены шага
+        ok_streak = 0                                 # принятых шагов подряд
         n_tiny = 0                                    # итераций подряд с шагом, урезанным почти до нуля
         hist = []
         r0 = None
@@ -1745,7 +1854,15 @@ class RansSolver:
         if self.cfl_mode == "formula":            # проверка формулы до расчёта и CFL первой итерации
             cfl = min(cfl_max, cfl_formula(self.cfl_formula, n=0, orders=0.0, res=1.0, dres=1.0, cfl=cfl0))
         self._last_ok, self._last_lin = True, 0.0
-        fh = []
+        # Журнал попыток остаётся полным для диагностики и правил CFL.
+        # Сходимость проверяется на начальном поле и последовательности
+        # изменившихся полей, прошедших проверку невязки на следующей попытке.
+        o2, fh = [], []
+        pending_step = False
+        accepted_it = []
+        accepted_order = None
+        accepted_baseline = True
+        accepted_peak = 0.0
         lu, lu_it = None, 0
         H = dict(it=[], res=[], rn=[], cl=[], cd=[], cfl=[])
         events = []                                   # (итерация, событие, невязка, худшие ячейки)
@@ -1758,6 +1875,7 @@ class RansSolver:
         R = None
         conv = False
         status = ""
+        outcome = RansOutcome.ITERATION_LIMIT
         it = 0
 
         def worst_cells(Rm, k=8):
@@ -1824,7 +1942,8 @@ class RansSolver:
                                              + (", держать" if control.cfl_hold else ", дальше — по правилу")))
                 sk, st = bool(control.skip), bool(control.stop)
                 if sk or st:
-                    status = "принято вручную" if sk else "остановлено"
+                    status = "остановлено" if st else "принято вручную"
+                    outcome = RansOutcome.STOPPED if st else RansOutcome.MANUAL
                     control.skip = False
                     break
                 f_ = float(control.cfl_factor)
@@ -1840,6 +1959,13 @@ class RansSolver:
                 attempt_started = perf_counter()
             auto_cfl = adaptive if getattr(self, "cfl_hold_value", None) is None else None
             order = 1 if (it <= first_order_iters and Q0 is None) or it <= first_until else self.order
+            if order != accepted_order:
+                accepted_order = order
+                accepted_baseline = True
+                accepted_peak = 0.0
+                o2.clear()
+                fh.clear()
+                ok_streak = 0
             if (order == 2 and getattr(self, "_prev_order", order) == 1 and self.cfl_reset_on_order
                     and getattr(self, "cfl_hold_value", None) is None):
                 # переход с 1-го на 2-й порядок — заново с начального CFL: поле первого порядка
@@ -1874,6 +2000,12 @@ class RansSolver:
             blowup = (not np.isfinite(rn)) or (self.rollback_auto and rn > rb_factor * best["rn"]
                                                and it - best["it"] >= 3 and not (warm and it <= 8))
             if (blowup or manual) and best["Q"] is not None:
+                pending_step = False
+                accepted_baseline = True
+                accepted_peak = 0.0
+                o2.clear()
+                fh.clear()
+                ok_streak = 0
                 n_back += int(not manual)
                 self._tb = 1.0
                 why = "вручную" if manual else ("NaN" if not np.isfinite(rn) else
@@ -1890,14 +2022,14 @@ class RansSolver:
                 if n_back > self.max_rollbacks:
                     Q = best["Q"].copy()
                     status = f"неустойчиво: {n_back - 1} откатов не помогли (сохранено лучшее состояние)"
+                    outcome = RansOutcome.FAILED
                     break
                 Q = best["Q"].copy()
                 ilu_state = None
                 cfl = restart_cfl
-                if auto_cfl is not None:
-                    prev = None
-                    if manual:
-                        auto_cfl.clear()
+                prev = None
+                if auto_cfl is not None and manual:
+                    auto_cfl.clear()
                 first_until = it + (self.rollback_first_order if not np.isfinite(rn) else 0)
                 phi = None
                 best.update(rn=np.inf, it=it)
@@ -1907,6 +2039,8 @@ class RansSolver:
             if (self.rollback_auto and prev is not None and prev[2] == order and n_rej < self.max_rejects
                     and (not np.isfinite(rn) or rn > st_reject * prev[1])
                     and not (warm and it <= 8) and not manual):
+                pending_step = False
+                ok_streak = 0
                 n_rej += 1
                 ilu_state = None
                 Q = prev[0].copy()
@@ -1918,7 +2052,6 @@ class RansSolver:
                     if self.sst and adaptive is None:
                         # SST: потолок CFL этого угла — половина CFL неудачного шага (иначе «пила»).
                         cfl_max = max(4.0 * cfl0, 0.5 * cfl)
-                        ok_streak = 0
                     cfl = max(cfl0, cfl * 0.3)
                 events.append((it, f"шаг отменён (невязка ×{jump:.3g}), CFL → {cfl:.3g}", rn, []))
                 if verbose:
@@ -1926,17 +2059,23 @@ class RansSolver:
                 if control is not None and control.monitor is not None:
                     control.monitor(dict(alpha=alpha, it=it, event=f"шаг отменён, CFL → {cfl:.3g}"))
                 continue
+            if not np.isfinite(rn):
+                status = "расходится"
+                outcome = RansOutcome.FAILED
+                break
             n_rej = 0
-            ok_streak += 1
+            new_state = pending_step or accepted_baseline
+            if pending_step:
+                accepted_it.append(it)
+            ok_streak = ok_streak + 1 if pending_step else 0
+            pending_step = False
+            accepted_baseline = False
             # долго без отмен у потолка — потолок выше: ×2 за 10 удачных шагов (с ×1,5 за 25 — ступеньки:
             # механизация, α 0°, после отмен в начале потолок ~30 возвращался к 3000 ~250 итераций,
             # невязка всё это время падала медленно, 400 итераций на угол)
             if adaptive is None and self.sst and ok_streak >= 10 and cfl >= 0.9 * cfl_max and cfl_max < cfl_max_full:
                 cfl_max = min(cfl_max_full, 2.0 * cfl_max)
                 ok_streak = 0
-            if not np.isfinite(rn):
-                status = "расходится"
-                break
             if peak[2] is None:
                 peak[2] = rn
             if rn > peak[0]:
@@ -1961,14 +2100,14 @@ class RansSolver:
                     # Невязка приходит до линейного решения. Показываем время уже завершённой попытки.
                     info["timing"] = timing_snapshot()
                 control.monitor(info)
-            if order == 2 and rn < tol * r0:
-                conv = True
-                break
-            # критерий сходимости (Convergence). Опорная невязка — наибольшая за все
-            # расчёты на этом решателе (у тёплого старта своя невязка мала).
-            if order == 2:
+            accept_outcome = None
+            accept_limit = None
+            if order == 2 and (rn == 0.0 or rn < tol * r0):
+                accept_outcome, accept_limit = RansOutcome.CONVERGED, tol * r0
+            elif order == 2 and new_state:
                 fh.append((fr_["cl"], fr_["cd"]))
-                o2 = [h[0] for h in hist if h[1] == 2]
+                o2.append(rn)
+                accepted_peak = max(accepted_peak, rn)
                 rref = r_fs
                 stalled = len(o2) > 60 and min(o2[-30:]) > 0.5 * min(o2[:-30])
 
@@ -1984,36 +2123,61 @@ class RansSolver:
                 # у тёплого старта (от соседнего угла) невязка с самого начала мала —
                 # возмущение только во внешнем поле, а масштаб r_fs задают пристеночные
                 # ячейки; поэтому ещё нужно падение от наибольшей невязки этого расчёта
-                own = max(o2)
+                own = accepted_peak
                 dropped = (not warm) or rn <= 1e-2 * own
                 if (len(o2) >= hold and max(o2[-hold:]) <= lvl and dropped
                         and steady(hold, crit.cl_tol, crit.cd_tol)):
-                    conv, status = True, "сошлось"
-                    break
+                    accept_outcome, accept_limit = RansOutcome.CONVERGED, lvl
                 # глубокое падение невязки (Ньютон сошёлся) — ждать hold итераций незачем
-                if (len(o2) >= 8 and max(o2[-3:]) <= 10.0 ** (-1.5) * lvl and rn <= 1e-3 * own
-                        and steady(3, crit.cl_tol, crit.cd_tol)):
-                    conv, status = True, "сошлось"
-                    break
-                if (crit.stall_ok and len(o2) > 40 and stalled and rn < 10.0 ** (1.0 - crit.orders) * rref
-                        and steady(max(hold, 30), crit.cl_tol, crit.cd_tol)):
-                    conv, status = True, "сошлось (невязка застряла, силы установились)"
-                    break
+                elif (len(o2) >= 8 and max(o2[-3:]) <= 10.0 ** (-1.5) * lvl and rn <= 1e-3 * own
+                      and steady(3, crit.cl_tol, crit.cd_tol)):
+                    accept_outcome, accept_limit = RansOutcome.CONVERGED, min(10.0 ** (-1.5) * lvl, 1e-3 * own)
+                elif (crit.stall_ok and len(o2) > 40 and stalled and rn < 10.0 ** (1.0 - crit.orders) * rref
+                      and steady(max(hold, 30), crit.cl_tol, crit.cd_tol)):
+                    accept_outcome, accept_limit = RansOutcome.FORCES_STABLE, 10.0 ** (1.0 - crit.orders) * rref
                 # невязка упала на 2,5 порядка от наибольшей за расчёт и дальше не падает (остаток —
                 # в нескольких ячейках у кромки), а Cl и Cd 40 итераций стоят в пределах допуска —
                 # точка сошлась (как остановка по мониторам сил во Fluent). NACA 0012, SST, α 0:
                 # Cd 0,00829 с ~100-й итерации, невязка застряла на 10⁻³ от начальной
-                if (crit.stall_ok and len(o2) > 60 and stalled and rn < 10.0 ** -2.5 * own
-                        and steady(max(hold, 40), crit.cl_tol, crit.cd_tol)):
-                    conv, status = True, "сошлось (силы установились)"
-                    break
+                elif (crit.stall_ok and len(o2) > 60 and stalled and rn < 10.0 ** -2.5 * own
+                      and steady(max(hold, 40), crit.cl_tol, crit.cd_tol)):
+                    accept_outcome, accept_limit = RansOutcome.FORCES_STABLE, 10.0 ** -2.5 * own
                 # застой невязки при почти установившихся силах — заморозить ограничитель
                 # («дребезг» ограничителя в нескольких ячейках не даёт невязке падать)
-                if (self.freeze_limiter and phi is None and self.limiter_k > 0 and self.limiter_zone != "off" and stalled
-                        and steady(30, 0.005, 1e-3)):
+                elif (self.freeze_limiter and phi is None and self.limiter_k > 0 and self.limiter_zone != "off" and stalled
+                      and steady(30, 0.005, 1e-3)):
                     phi = phi_fn(Qj)
                     if verbose:
                         print(f"  it {it:4d}: невязка застряла на {rn:.2e} — ограничитель заморожен", flush=True)
+            if accept_outcome is not None:
+                # Приёмка использует полную схему и циркуляцию от того же поля,
+                # что и карта невязки сохранённого результата.
+                gamma = 0.5 * fr_["cl"] * self.mach * self.chord if self.vortex_bc else 0.0
+                if phi is not None or gamma != float(gm):
+                    checked = np.asarray(F_["res2f"](Qj, winf_j, jnp.asarray(gamma)))
+                    eq = np.sqrt(np.mean((checked / self.vol[:, None]) ** 2, axis=0))
+                    check_rn = float((self._eq_w * eq).sum())
+                    if not np.isfinite(check_rn) or check_rn > accept_limit:
+                        reason = "приёмка отложена: невязка на полной схеме выше допуска"
+                        events.append((it, reason, check_rn, []))
+                        if control is not None and control.monitor is not None:
+                            control.monitor(dict(alpha=alpha, it=it, event=reason))
+                        phi = None
+                        self.gamma_vortex = gamma
+                        accepted_baseline = True
+                        accepted_peak = 0.0
+                        o2.clear()
+                        fh.clear()
+                        best.update(rn=np.inf, it=it)
+                        prev, ilu_state, lu = None, None, None
+                        ok_streak = 0
+                        if auto_cfl is not None:
+                            auto_cfl.clear()
+                        continue
+                conv = True
+                outcome = accept_outcome
+                status = "сошлось" if outcome == RansOutcome.CONVERGED else "принято по силам (невязка застряла)"
+                break
             # CFL: по формуле пользователя или рост по уменьшению невязки (SER)
             if self.cfl_mode == "formula":
                 dres = rn / max(hist[-2][0], 1e-300) if len(hist) >= 2 else 1.0
@@ -2218,38 +2382,40 @@ class RansSolver:
                         # на фронте перехода (пластина, x ≈ 0,95) и откаты
                         new = np.minimum(new, 0.0)
                     dq[:, k_] = new * rq - Q[:, k_]
-            # ограничение шага: ρ и p не меньше 20 % от текущих
-            Qn = Q + dq
-            wn = np.asarray(self.prim(jnp.asarray(Qn)))
-            reli = np.maximum(-(wn[:, 0] - w[:, 0]) / w[:, 0], -(wn[:, 3] - w[:, 3]) / w[:, 3])
-            rel = float(np.max(reli))
-            lam = 1.0 if rel < 0.2 else 0.2 / rel
-            if verbose and verbose > 2 and rel >= 0.2:
-                _ib = np.argsort(-reli)[:5]
-                print("     big step cells", np.count_nonzero(reli >= 0.2), [(int(i), round(float(reli[i]), 2), tuple(np.round(self.m.centroid[i], 4))) for i in _ib], flush=True)
-            lam_c = None
-            if lam < 1.0 and self.step_limit_cells > 0 and np.count_nonzero(reli >= 0.2) <= self.step_limit_cells:
-                # шаг велик лишь в нескольких ячейках (обычно огромные ячейки у внешней границы,
-                # где неточное решение линейной задачи просит изменить ρ на десятки процентов) —
-                # урезается шаг только в них, а не во всей области (иначе CFL не растёт)
-                lam_c = np.where(reli < 0.2, 1.0, 0.2 / np.maximum(reli, 1e-300))[:, None]
-            elif lam < 1.0:
+            step = _limited_rans_step(Q, dq, w[:, 3], self.step_limit_cells)
+            if step is None:
+                cfl = auto_cfl.retry(used_cfl, 0.25) if auto_cfl is not None else max(cfl0, cfl / 4)
+                self._last_ok = False
+                reason = f"недопустимая поправка Ньютона отклонена, CFL → {cfl:.3g}"
+                events.append((it, reason, rn, []))
+                if verbose:
+                    print(f"  it {it:4d}: {reason}", flush=True)
+                if control is not None and control.monitor is not None:
+                    control.monitor(dict(alpha=alpha, it=it, event=reason))
+                continue
+            Qn, lam, limited_cells, local_step = step
+            if verbose and verbose > 2 and len(limited_cells):
+                locations = [(int(i), tuple(np.round(self.m.centroid[i], 4))) for i in limited_cells[:5]]
+                print("     big step cells", len(limited_cells), locations, flush=True)
+            if not local_step and lam < 1.0:
                 # шаг урезан почти до нуля много итераций подряд — CFL ниже начального (иначе поле
                 # «замерзает»: CFL стоит на начальном, невязка и Cl не меняются — механизация, SST
                 # от решения SA на грубой сетке, α 10°: 80 итераций без изменений)
                 cfl = max(cfl0 if n_tiny < 10 else 0.02 * cfl0, cfl * 0.5)
-            n_tiny = n_tiny + 1 if lam < 0.05 and lam_c is None else 0
+            n_tiny = n_tiny + 1 if lam < 0.05 and not local_step else 0
             if n_tiny >= 60:
+                outcome = RansOutcome.STALLED
                 status = "застрял: шаг Ньютона урезан почти до нуля 60 итераций подряд"
                 if verbose:
                     print(f"  it {it:4d}: {status}", flush=True)
                 break
             prev = (Q.copy(), rn, order)
-            Q = Q + (lam_c if lam_c is not None else lam) * dq
+            Q = Qn
             last_step_cfl = used_cfl
-            if auto_cfl is not None:
+            pending_step = not np.array_equal(Q, prev[0])
+            if auto_cfl is not None and pending_step:
                 auto_cfl.applied(order, used_cfl, rn, steps=linear_steps, retried=retried,
-                                 linear_residual=lin, scale=lam if lam_c is None else 1.0)
+                                 linear_residual=lin, scale=1.0 if local_step else lam)
             # циркуляция для вихревой поправки
             if self.vortex_bc and it % 5 == 0:
                 fr = self.forces(Q, alpha)
@@ -2263,6 +2429,8 @@ class RansSolver:
                 print(f"  it {it:4d} ord {order} res {rn:.3e} cfl {cfl:.2e} lam {lam:.2f} gmres {len(gh)}:{gh[-1] if gh else 0:.1e} "
                       f"Cl {fr['cl']:.4f} Cd {fr['cd']:.5f}", flush=True)
             if callback and callback(it, rn):
+                status = "остановлено"
+                outcome = RansOutcome.STOPPED
                 break
         if timing_meta is not None:
             finish_timing_attempt()
@@ -2273,29 +2441,42 @@ class RansSolver:
         H = {k_: np.array(v_) for k_, v_ in H.items()}
         if not status:
             status = "сошлось" if conv else "не сошлось за отведённые итерации"
-            # колебания сил без тренда — вероятно, нестационарное течение (за Cl_max)
-            cl_h = H["cl"][-60:]
-            if not conv and len(cl_h) >= 60:
+            # Статистика по принятым состояниям описывает установление в псевдовремени.
+            if outcome == RansOutcome.ITERATION_LIMIT and len(fh) >= 60:
+                cl_h, cd_h = np.asarray(fh[-60:]).T
                 amp = 0.5 * (cl_h.max() - cl_h.min())
                 trend = abs(cl_h[30:].mean() - cl_h[:30].mean())
                 if amp > 5 * crit.cl_tol * max(0.2, abs(cl_h.mean())) and trend < 0.5 * amp:
-                    H["cl_mean"], H["cd_mean"] = float(cl_h.mean()), float(H["cd"][-60:].mean())
-                    status = (f"не установилось: Cl колеблется {cl_h.mean():.3f} ± {amp:.3f} "
-                              "(вероятно, нестационарное течение)")
+                    H["cl_mean"], H["cd_mean"] = float(cl_h.mean()), float(cd_h.mean())
+                    outcome = RansOutcome.OSCILLATING
+                    status = (f"не установилось: Cl колеблется в псевдовремени "
+                              f"{cl_h.mean():.3f} ± {amp:.3f}")
         H["rref"] = float(getattr(self, "_rref", 0.0) or (max(H["rn"]) if len(H["rn"]) else 1.0))
         H["r_fs"] = r_fs                                # опорная невязка критерия (однородный поток)
         H["events"] = events
         H["structured_kernel"] = self.structured_kernel
         H["ilu_backend"] = ilu_backend
+        # Номера наблюдений принятых обновлений, в том числе до возможного отката.
+        H["accepted_it"] = np.asarray(accepted_it, dtype=np.int64)
+        H["outcome"] = outcome.value
         if n_back:
             status += f"; откатов: {n_back}"
         if R is not None:
-            rc = np.sqrt(np.sum((R / self.vol[:, None]) ** 2, 1))
+            # Карта и нормы относятся к возвращаемому Q. Используется заданный
+            # пространственный порядок с ограничителем и циркуляцией от этого поля.
+            final_residual = res1 if self.order == 1 else F_["res2f"]
+            gamma = 0.5 * fr["cl"] * self.mach * self.chord if self.vortex_bc else 0.0
+            final_R = np.asarray(final_residual(jnp.asarray(Q), winf_j, jnp.asarray(gamma)))
+            squared = (final_R / self.vol[:, None]) ** 2
+            rc = np.sqrt(np.sum(squared, axis=1))
+            H["final_order"] = self.order
+            H["final_res"] = np.sqrt(np.mean(squared, axis=0))
+            H["final_rn"] = float((self._eq_w * H["final_res"]).sum())
             H["res_cell"] = np.where(np.isfinite(rc), rc, np.nan).astype(np.float32)
-            H["worst"] = worst_cells(R)
+            H["worst"] = worst_cells(final_R)
         if timing_meta is not None and control.monitor is not None:
             summary = timing_snapshot()
-            summary.update(status=status,
+            summary.update(status=status, outcome=outcome.value, accepted_steps=len(accepted_it),
                            cl=float(fr["cl"]), cd=float(fr["cd"]),
                            median_seconds=float(np.median(attempt_seconds[1:])) if len(attempt_seconds) > 1 else None)
             control.monitor(dict(alpha=float(alpha), it=it, timing_summary=summary))
@@ -2303,7 +2484,7 @@ class RansSolver:
                           [h[0] for h in hist], fr["elements"], Q, status, H,
                           hinge_moments=fr.get("hinge_moments", []),
                           hinge_pressure=fr.get("hinge_pressure", []),
-                          hinge_friction=fr.get("hinge_friction", []))
+                          hinge_friction=fr.get("hinge_friction", []), outcome=outcome)
 
 
     def _turb_from(self, Q, out, winf):
@@ -2828,17 +3009,17 @@ def _solve_angle(solver, a, Q, a_src, max_iter, verbose, cb, conv, control, dept
             _stage(control, a, f"этап: промежуточный угол {m:g}° (шаг по углу для SST ≤ {maxd:g}°)")
             rm = solver.solve(m, Q0=Q, max_iter=max_iter, verbose=verbose, callback=cb, control=control,
                               conv=Convergence(3.0, 10, 2e-3, 2e-4), alpha0=a_src)
-            if rm.status.startswith(("расходится", "неустойчиво")):
+            if _result_outcome(rm) == RansOutcome.FAILED:
                 break
             Q, a_src = rm.state, m
     r = solver.solve(float(a), Q0=Q, max_iter=max_iter, verbose=verbose, callback=cb, conv=conv, control=control,
                      alpha0=a_src)
-    bad = r.status.startswith(("расходится", "неустойчиво"))
+    bad = _result_outcome(r) == RansOutcome.FAILED
     if (bad and Q is not None and a_src is not None and abs(a - a_src) > 1.0 and depth < 2
             and not (control is not None and control.stop)):
         mid = round(0.5 * (a + a_src), 3)
         rm = _solve_angle(solver, mid, Q, a_src, max_iter, verbose, cb, conv, control, depth + 1)
-        if rm.converged or rm.status == "принято вручную":
+        if _keep_state(rm):
             r2 = _solve_angle(solver, a, rm.state, mid, max_iter, verbose, cb, conv, control, depth + 1)
             r2.status += f" (через промежуточный α = {mid:g}°)"
             return r2
@@ -2847,7 +3028,7 @@ def _solve_angle(solver, a, Q, a_src, max_iter, verbose, cb, conv, control, dept
 
 
 def _keep_state(r):
-    return r.converged or r.status == "принято вручную"
+    return _result_outcome(r) in (RansOutcome.CONVERGED, RansOutcome.FORCES_STABLE, RansOutcome.MANUAL)
 
 
 def _solve_sequence(solver, alphas, idx, states, out, max_iter, verbose, conv, control, on_iter, on_done,
@@ -2867,7 +3048,7 @@ def _solve_sequence(solver, alphas, idx, states, out, max_iter, verbose, conv, c
         r = _solve_angle(solver, float(alphas[i]), Q, a_src, max_iter, verbose,
                          (lambda it, rn: on_iter(i, it, rn)), conv, control)
         out[i] = r
-        if _keep_state(r) or (not states and Q is None):
+        if _keep_state(r):
             states[i] = r.state
         if on_done(i, r) or (control is not None and control.stop):
             return True
@@ -3138,7 +3319,7 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
                               callback=lambda it, rn: on_iter(i0, it, rn), control=control)
                 if control is not None and control.stop:
                     return out, mesh
-                if rm.status.startswith(("расходится", "неустойчиво", "застрял")):
+                if _result_outcome(rm) in (RansOutcome.FAILED, RansOutcome.STALLED):
                     break
                 Qc, ac = rm.state, m
             _stage(control, a_first, f"этап: грубая сетка, α = {a_first:g}°")
@@ -3166,7 +3347,8 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
                                on_done, init)
         if stop:
             return out, mesh
-        Q0, a0 = states.get(i0, out[i0].state), float(alphas[i0])
+        Q0 = states.get(i0)
+        a0 = float(alphas[i0]) if Q0 is not None else None
         rest = seq[1:]
     else:
         rest = seq                                         # все углы — сразу параллельно

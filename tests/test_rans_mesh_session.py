@@ -152,6 +152,28 @@ def test_saved_mesh_without_working_field_can_start_from_rest(monkeypatch, tmp_p
     np.testing.assert_array_equal(q.field_ctx["history"][0]["it"], [1, 2])
 
 
+def test_missing_angle_resumes_only_from_an_accepted_neighbour(monkeypatch):
+    mesh = rectangle_mesh()
+    foil = naca4("0012")
+    accepted = result(0., mesh, converged=True, offset=0.1)
+    failed = result(2., mesh, offset=0.2)
+    monkeypatch.setattr(rans, "rans_polar",
+                        lambda *_, **__: ([accepted, failed, None], mesh))
+    initial = core.run_rans(foil, [0., 2., 4.], 0.15, 1e6, mesh=mesh)
+
+    def resume(elements, alphas, re, **settings):
+        np.testing.assert_array_equal(alphas, [2., 4.])
+        assert set(settings["init"]) == {0}
+        assert settings["init"][0] is failed.state
+        assert len(settings["seeds"]) == 1
+        assert settings["seeds"][0][0] == 0.
+        assert settings["seeds"][0][1] is accepted.state
+        return [None, None], mesh
+
+    monkeypatch.setattr(rans, "rans_polar", resume)
+    core.continue_rans(initial)
+
+
 def test_read_existing_session_without_mesh_parameters(monkeypatch, tmp_path):
     mesh = rectangle_mesh()
 
