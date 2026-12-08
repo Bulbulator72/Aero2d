@@ -634,12 +634,13 @@ def sst_inlet_description(options, reynolds):
 def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 250,
              name: str | None = None, chord=None, mesh=None, mesh_opts=None, conv=None,
              control=None, workers: int = 1, init=None, rref=None, solver_opts=None,
-             coarse_start="auto", seeds=None, *, hinges=None) -> Polar:
+             coarse_start="auto", seeds=None, *, hinges=None, checkpoint=None) -> Polar:
     """RANS (Навье–Стокс + Спаларт–Аллмарас, полностью турбулентный) для профиля
     или механизации (список элементов). Медленно, но описывает отрыв и слияние
     следов в щелях — для Cl_max механизации. callback(text, fraction) -> True для остановки.
     mesh — готовая сетка (иначе строится по mesh_opts: rans_mesh.MeshOptions);
-    conv — rans.Convergence; control — rans.RansControl (монитор итераций, «следующий угол»)."""
+    conv — rans.Convergence; control — rans.RansControl (монитор итераций, «следующий угол»).
+    checkpoint(Polar) получает сохранённое поле и данные одного угла на рабочей сетке."""
     needs_coarse = ((coarse_start is True or (coarse_start == "auto" and mesh is not None
                                              and mesh.n_cells > 20000)) and not init and not seeds)
     if mesh is None or needs_coarse:
@@ -669,8 +670,15 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
     if not chord:
         chord = float(max(np.max(e.x) for e in elements) - min(np.min(e.x) for e in elements))
     from .rans import transition_mesh_options, viscous_transition_opts
-    if (solver_opts or {}).get("xtr_source") == "viscous" and callback:
-        callback("Точки перехода — вязким методом…", 0.0)
+    transition_recipe = {}
+    if solver_opts.get("xtr_source") == "viscous":
+        recipe = dict(xtr_source="viscous", ncrit=solver_opts.get("ncrit", 9.0),
+                      xtr_forced=tuple(solver_opts.get("xtr_forced", (1.0, 1.0))))
+        if solver_opts.get("tu") is not None:
+            recipe["tu"] = solver_opts["tu"]
+        transition_recipe["transition_recipe"] = recipe
+        if callback:
+            callback("Точки перехода — вязким методом…", 0.0)
     solver_opts = viscous_transition_opts(elements, alphas, re, mach, solver_opts)
     inlet = (sst_inlet_description(solver_opts, re)
              if (solver_opts or {}).get("turb_model") == "sst" else None)
@@ -690,123 +698,156 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
             txt = (f"Готово углов {k} из {n}; идёт итерация {it}/{max_iter}, невязка {rn:.2e} "
                    f"(первая итерация каждого процесса включает компиляцию)")
         return callback(txt, min(1.0, (k + (it / max_iter if r is None else 0)) / n))
+
+    from scipy.spatial import cKDTree
+    wall_trees = [cKDTree(np.column_stack([e.x, e.y])) for e in elements]
+    saved_wall_data = {}
+
+    def angle_history(result):
+        if result is None:
+            return None
+        applied = result.history.get("run_options", {})
+        cfl = {key: applied.get(key, solver_opts.get(key)) for key in RANS_CFL_OPTIONS
+               if key in applied or key in solver_opts}
+        stage = dict(attempt_offset=0, max_iter=applied.get("max_iter", max_iter), cfl_options=cfl)
+        return dict(result.history, run_stages=[stage])
+
+    def wall_data(index, r):
+        """Эпюры и переход в порядке точек контура."""
+        missing = float("nan")
+        if r is None:
+            return np.array([missing]), np.array([missing]), missing, missing
+        if index in saved_wall_data:
+            return saved_wall_data[index]
+        xx, cc = [], []
+        xtr_u = xtr_l = missing
+        for e_i, (e, el, tree) in enumerate(zip(elements, r.elements, wall_trees)):
+            _, j = tree.query(np.column_stack([el["x"], el["y"]]))
+            o = np.argsort(j, kind="stable")
+            xx.append(np.append(el["x"][o], missing))
+            cc.append(np.append(el["cp"][o], missing))
+            if e_i == 0 and el.get("gam") is not None:
+                xtr_u, xtr_l = _rans_xtr(np.asarray(e.x), j[o], el["x"][o], el["gam"][o], chord)
+        data = np.concatenate(xx), np.concatenate(cc), xtr_u, xtr_l
+        if checkpoint is not None:
+            saved_wall_data[index] = data
+        return data
+
+    def polar_from_results(indices, res):
+        angles = alphas[indices]
+        done = np.array([r is not None for r in res])
+        nan = float("nan")
+        cl = np.array([r.cl if r else nan for r in res])
+        cd = np.array([r.cd if r else nan for r in res])
+        cdf = np.array([r.cdf if r else nan for r in res])
+        cm = np.array([r.cm if r else nan for r in res])
+        ok = np.array([r is not None and _keep_state(r) for r in res])
+        surface = [wall_data(i, r) for i, r in zip(indices, res)]
+        xs_all = [data[0] for data in surface]
+        cps_all = [data[1] for data in surface]
+        xtr_u = np.asarray([data[2] for data in surface])
+        xtr_l = np.asarray([data[3] for data in surface])
+        tbl = (solver_opts or {}).get("lam_xtr_table")
+        if tbl:                                  # переход по вязкому методу — точки заданы
+            from .rans import lam_xtr_at
+            for i_, a_ in enumerate(angles):
+                if res[i_] is not None:
+                    xtr_u[i_], xtr_l[i_] = lam_xtr_at(tbl, float(a_))
+        tm = (solver_opts or {}).get("turb_model", "sa")
+        if (solver_opts or {}).get("lam_xtr_table"):
+            tr_txt = ("; ламинарно-турбулентный переход — по вязкому методу (eᴺ, как XFOIL) при каждом угле: "
+                      "до точки перехода у стенки порождение турбулентной вязкости выключено (ламинарный слой, "
+                      "как «laminar regions» в CFL3D и FUN3D). ")
+        elif tm.endswith("aft"):
+            tr_txt = (f"; ламинарно-турбулентный переход — модель AFT2017b (Coder, NASA: усиление волн "
+                      f"Толмина–Шлихтинга ñ по огибающей eᴺ и перемежаемость γ), Ñкрит = "
+                      f"{(solver_opts or {}).get('ncrit', 9):g}. ")
+        else:
+            tr_txt = "; пограничный слой турбулентный от носка (переход не моделируется). "
+        if tm == "sst":
+            if inlet["production"] == "V" and inlet["sustaining"]:
+                tr_txt = ("; модель турбулентности k-ω SST (Menter, вариант NASA SST-V с поддерживающими членами)" + tr_txt)
+            else:
+                production = {"S": "по деформации", "V": "по завихренности", "KL": "Като–Лаундер"}.get(inlet["production"], inlet["production"])
+                support = "с поддерживающими членами SST-sust" if inlet["sustaining"] else "без поддерживающих членов"
+                tr_txt = f"; модель k-ω SST: порождение {production}, {support}" + tr_txt
+        notes = [f"RANS: уравнения Навье–Стокса, осреднённые по Рейнольдсу, модель турбулентности "
+                 f"Спаларта–Аллмараса" + (" с поправкой Спаларта–Шура на вращение и кривизну линий тока (SA-RC)"
+                                          if tm == "sa-rc" else "") + tr_txt +
+                 f"Сетка gmsh: {mesh.n_cells} ячеек. Re = {re:.3g}, M = {mach:g}.",
+                 "Проверка: NACA 0012 (NASA TMR) и GA(W)-1 + закрылок Фаулера (CR-2443) — в README."]
+        if m_note:
+            notes.append(m_note)
+        if inlet is not None and (inlet["explicit"] or not inlet["sustaining"]):
+            notes.append(f"Набегающая турбулентность SST: Tu={inlet['tu_percent']:g} %, μt/μ={inlet['viscosity_ratio']:g} "
+                         f"(отношение, не проценты); k∞/U∞²={inlet['k_relative']:.12g}, "
+                         f"ω∞c/U∞={inlet['omega_relative']:.12g}. "
+                         + ("Поддерживающие члены SST-sust включены." if inlet["sustaining"] else
+                            "Поддерживающие члены выключены: параметры могут затухать между границей и профилем."))
+        if not done.all():
+            notes.append("Расчёт остановлен: часть углов не посчитана.")
+        big = (coarse_start is True or (coarse_start == "auto" and mesh.n_cells > 20000)) and not init and not seeds
+        if big:
+            notes.append("Быстрый старт: первый угол сначала посчитан на грубой сетке, решение перенесено на рабочую.")
+        if workers > 1 and n > 1 and not seeds:
+            notes.append(f"Углы считались параллельно: до {min(workers, n)} процессов "
+                         + ("(все углы сразу, от решения грубой сетки)." if big or init else
+                            "(первый угол — отдельно, остальные куски стартуют от его решения)."))
+        notes.append("Итог по углам: " + "; ".join(f"{r.alpha:g}° — {r.status}, {r.iterations} итер." for r in res if r))
+        bad = done & ~ok
+        if bad.any():
+            notes.append(f"Не сошлись: α = {', '.join(f'{a:g}' for a in angles[bad])}° "
+                         "(за Cl_max течение может быть нестационарным; ход невязок — вкладка «Невязки»).")
+        if len(elements) > 1:
+            notes.append("Cl по элементам: " + "; ".join(
+                f"{r.alpha:g}°: " + ", ".join(f"{e['cl']:.3f}" for e in r.elements) for r in res if r))
+        def hinge_rows(key):
+            rows = [getattr(r, key, ()) for r in res]
+            return [row if len(row) else [nan] * len(hinges) for row in rows]
+
+        series = (_hinge_series(hinges, hinge_rows('hinge_moments'), pressure=hinge_rows('hinge_pressure'),
+                                friction=hinge_rows('hinge_friction')) if hinges else None)
+        notes += _hinge_notes(hinges, 'давление и трение')
+        if any(spec['direction'] is not None for spec in hinges):
+            notes.append('У руля в общем контуре учитывается поверхность за осью. '
+                         'Щель и носок с компенсацией можно учесть раздельными физическими контурами.')
+        nm = name or (elements[0].name if len(elements) == 1 else "многоэлементный")
+        tname = {"sa": "SA", "sa-rc": "SA-RC", "sa-aft": "SA-AFT"}.get(tm, tm.upper())
+        if tm == "sst":
+            tname = {"V": "SST-V", "S": "SST(S)", "KL": "SST-KL"}.get(str((solver_opts or {}).get("sst_prod", "V")).upper(),
+                                                                  "SST")
+        if np.isfinite(xtr_u).any():
+            notes.append("Переход (начало турбулентного слоя), x/c верх / низ: " + "; ".join(
+                f"{a:g}° — {u:.3f} / {l_:.3f}" for a, u, l_ in zip(angles, xtr_u, xtr_l) if np.isfinite(u)))
+        xs_ = np.concatenate([e.x for e in elements])
+        xr_ = (float(xs_.min()) + 0.25 * chord, 0.0)
+        elem = [None if r is None else [(float(e["cl"]), float(e["cd"])) for e in r.elements] for r in res]
+        inlet_label = (f", Tu={inlet['tu_percent']:g}%, μt/μ={inlet['viscosity_ratio']:g}, "
+                       + ("sust" if inlet['sustaining'] else "decay")) if inlet is not None and (inlet['explicit'] or not inlet['sustaining']) else ""
+        return Polar(f"{nm}, RANS-{tname}, Re={re:.3g}, M={mach:g}" + inlet_label, "rans", mach, angles, cl, cd, cm, ok,
+                     xs_all, cps_all, notes, re=re, cdf=cdf, chord_ref=float(chord), xref=xr_,
+                     elem=(elem if len(elements) > 1 else None),
+                     hinge_moments=series,
+                     xtr_u=xtr_u if np.isfinite(xtr_u).any() else None,
+                     xtr_l=xtr_l if np.isfinite(xtr_l).any() else None,
+                     field_ctx=dict(method="rans", mesh=mesh, elements=elements, mach=mach, re=re, chord=chord,
+                                    mesh_opts=copy.deepcopy(getattr(mesh, "mesh_opts", None)), conv=conv_snapshot,
+                                    turb_model=tm, transition=bool((solver_opts or {}).get("lam_xtr_table")),
+                                    sst_prod=str((solver_opts or {}).get("sst_prod", "V")).upper() if tm == "sst" else None,
+                                    solver_opts=copy.deepcopy(solver_opts or {}), sst_inlet=inlet,
+                                    alpha=angles, states=[r.state if r else None for r in res],
+                                    history=[angle_history(r) for r in res],
+                                    **transition_recipe))
+
+    def save_point(i, result):
+        checkpoint(polar_from_results([i], [result]))
+
+    delivery = {"checkpoint": save_point} if checkpoint is not None else {}
     res, mesh = rans_polar(elements, alphas, re, mach=mach, chord=chord, callback=cb, max_iter=max_iter,
                            mesh=mesh, conv=conv, control=control, workers=workers, init=init, rref=rref,
                            solver_opts=solver_opts, mesh_opts=mesh_opts, coarse_start=coarse_start,
-                           seeds=seeds)
-    done = np.array([r is not None for r in res])
-    nan = float("nan")
-    cl = np.array([r.cl if r else nan for r in res])
-    cd = np.array([r.cd if r else nan for r in res])
-    cdf = np.array([r.cdf if r else nan for r in res])
-    cm = np.array([r.cm if r else nan for r in res])
-    ok = np.array([r is not None and _keep_state(r) for r in res])
-    # Cp вдоль контура каждого элемента (грани стенки — по порядку точек контура)
-    from scipy.spatial import cKDTree
-    xs_all, cps_all = [], []
-    xtr_u, xtr_l = np.full(n, nan), np.full(n, nan)
-    for i_, r in enumerate(res):
-        if r is None:
-            xs_all.append(np.array([nan])); cps_all.append(np.array([nan]))
-            continue
-        xx, cc = [], []
-        for e_i, (e, el) in enumerate(zip(elements, r.elements)):
-            _, j = cKDTree(np.column_stack([e.x, e.y])).query(np.column_stack([el["x"], el["y"]]))
-            o = np.argsort(j, kind="stable")
-            xx.append(np.append(el["x"][o], nan)); cc.append(np.append(el["cp"][o], nan))
-            if e_i == 0 and el.get("gam") is not None:
-                xtr_u[i_], xtr_l[i_] = _rans_xtr(np.asarray(e.x), j[o], el["x"][o], el["gam"][o], chord)
-        xs_all.append(np.concatenate(xx)); cps_all.append(np.concatenate(cc))
-    tbl = (solver_opts or {}).get("lam_xtr_table")
-    if tbl:                                  # переход по вязкому методу — точки заданы
-        from .rans import lam_xtr_at
-        for i_, a_ in enumerate(alphas):
-            if res[i_] is not None:
-                xtr_u[i_], xtr_l[i_] = lam_xtr_at(tbl, float(a_))
-    tm = (solver_opts or {}).get("turb_model", "sa")
-    if (solver_opts or {}).get("lam_xtr_table"):
-        tr_txt = ("; ламинарно-турбулентный переход — по вязкому методу (eᴺ, как XFOIL) при каждом угле: "
-                  "до точки перехода у стенки порождение турбулентной вязкости выключено (ламинарный слой, "
-                  "как «laminar regions» в CFL3D и FUN3D). ")
-    elif tm.endswith("aft"):
-        tr_txt = (f"; ламинарно-турбулентный переход — модель AFT2017b (Coder, NASA: усиление волн "
-                  f"Толмина–Шлихтинга ñ по огибающей eᴺ и перемежаемость γ), Ñкрит = "
-                  f"{(solver_opts or {}).get('ncrit', 9):g}. ")
-    else:
-        tr_txt = "; пограничный слой турбулентный от носка (переход не моделируется). "
-    if tm == "sst":
-        if inlet["production"] == "V" and inlet["sustaining"]:
-            tr_txt = ("; модель турбулентности k-ω SST (Menter, вариант NASA SST-V с поддерживающими членами)" + tr_txt)
-        else:
-            production = {"S": "по деформации", "V": "по завихренности", "KL": "Като–Лаундер"}.get(inlet["production"], inlet["production"])
-            support = "с поддерживающими членами SST-sust" if inlet["sustaining"] else "без поддерживающих членов"
-            tr_txt = f"; модель k-ω SST: порождение {production}, {support}" + tr_txt
-    notes = [f"RANS: уравнения Навье–Стокса, осреднённые по Рейнольдсу, модель турбулентности "
-             f"Спаларта–Аллмараса" + (" с поправкой Спаларта–Шура на вращение и кривизну линий тока (SA-RC)"
-                                      if tm == "sa-rc" else "") + tr_txt +
-             f"Сетка gmsh: {mesh.n_cells} ячеек. Re = {re:.3g}, M = {mach:g}.",
-             "Проверка: NACA 0012 (NASA TMR) и GA(W)-1 + закрылок Фаулера (CR-2443) — в README."]
-    if m_note:
-        notes.append(m_note)
-    if inlet is not None and (inlet["explicit"] or not inlet["sustaining"]):
-        notes.append(f"Набегающая турбулентность SST: Tu={inlet['tu_percent']:g} %, μt/μ={inlet['viscosity_ratio']:g} "
-                     f"(отношение, не проценты); k∞/U∞²={inlet['k_relative']:.12g}, "
-                     f"ω∞c/U∞={inlet['omega_relative']:.12g}. "
-                     + ("Поддерживающие члены SST-sust включены." if inlet["sustaining"] else
-                        "Поддерживающие члены выключены: параметры могут затухать между границей и профилем."))
-    if not done.all():
-        notes.append("Расчёт остановлен: часть углов не посчитана.")
-    big = (coarse_start is True or (coarse_start == "auto" and mesh.n_cells > 20000)) and not init
-    if big:
-        notes.append("Быстрый старт: первый угол сначала посчитан на грубой сетке, решение перенесено на рабочую.")
-    if workers > 1 and n > 1:
-        notes.append(f"Углы считались параллельно: до {min(workers, n)} процессов "
-                     + ("(все углы сразу, от решения грубой сетки)." if big or init else
-                        "(первый угол — отдельно, остальные куски стартуют от его решения)."))
-    notes.append("Итог по углам: " + "; ".join(f"{r.alpha:g}° — {r.status}, {r.iterations} итер." for r in res if r))
-    bad = done & ~ok
-    if bad.any():
-        notes.append(f"Не сошлись: α = {', '.join(f'{a:g}' for a in alphas[bad])}° "
-                     "(за Cl_max течение может быть нестационарным; ход невязок — вкладка «Невязки»).")
-    if len(elements) > 1:
-        notes.append("Cl по элементам: " + "; ".join(
-            f"{r.alpha:g}°: " + ", ".join(f"{e['cl']:.3f}" for e in r.elements) for r in res if r))
-    def hinge_rows(key):
-        rows = [getattr(r, key, ()) for r in res]
-        return [row if len(row) else [nan] * len(hinges) for row in rows]
-
-    series = (_hinge_series(hinges, hinge_rows('hinge_moments'), pressure=hinge_rows('hinge_pressure'),
-                            friction=hinge_rows('hinge_friction')) if hinges else None)
-    notes += _hinge_notes(hinges, 'давление и трение')
-    if any(spec['direction'] is not None for spec in hinges):
-        notes.append('У руля в общем контуре учитывается поверхность за осью. '
-                     'Щель и носок с компенсацией можно учесть раздельными физическими контурами.')
-    nm = name or (elements[0].name if len(elements) == 1 else "многоэлементный")
-    tname = {"sa": "SA", "sa-rc": "SA-RC", "sa-aft": "SA-AFT"}.get(tm, tm.upper())
-    if tm == "sst":
-        tname = {"V": "SST-V", "S": "SST(S)", "KL": "SST-KL"}.get(str((solver_opts or {}).get("sst_prod", "V")).upper(),
-                                                              "SST")
-    if np.isfinite(xtr_u).any():
-        notes.append("Переход (начало турбулентного слоя), x/c верх / низ: " + "; ".join(
-            f"{a:g}° — {u:.3f} / {l_:.3f}" for a, u, l_ in zip(alphas, xtr_u, xtr_l) if np.isfinite(u)))
-    xs_ = np.concatenate([e.x for e in elements])
-    xr_ = (float(xs_.min()) + 0.25 * chord, 0.0)
-    elem = [None if r is None else [(float(e["cl"]), float(e["cd"])) for e in r.elements] for r in res]
-    inlet_label = (f", Tu={inlet['tu_percent']:g}%, μt/μ={inlet['viscosity_ratio']:g}, "
-                   + ("sust" if inlet['sustaining'] else "decay")) if inlet is not None and (inlet['explicit'] or not inlet['sustaining']) else ""
-    return Polar(f"{nm}, RANS-{tname}, Re={re:.3g}, M={mach:g}" + inlet_label, "rans", mach, alphas, cl, cd, cm, ok,
-                 xs_all, cps_all, notes, re=re, cdf=cdf, chord_ref=float(chord), xref=xr_,
-                 elem=(elem if len(elements) > 1 else None),
-                 hinge_moments=series,
-                 xtr_u=xtr_u if np.isfinite(xtr_u).any() else None,
-                 xtr_l=xtr_l if np.isfinite(xtr_l).any() else None,
-                 field_ctx=dict(method="rans", mesh=mesh, elements=elements, mach=mach, re=re, chord=chord,
-                                mesh_opts=copy.deepcopy(getattr(mesh, "mesh_opts", None)), conv=conv_snapshot,
-                                turb_model=tm, transition=bool((solver_opts or {}).get("lam_xtr_table")),
-                                sst_prod=str((solver_opts or {}).get("sst_prod", "V")).upper() if tm == "sst" else None,
-                                solver_opts=copy.deepcopy(solver_opts or {}), sst_inlet=inlet,
-                                alpha=alphas, states=[r.state if r else None for r in res],
-                                history=[r.history if r else None for r in res]))
+                           seeds=seeds, **delivery)
+    return polar_from_results(np.arange(n), res)
 
 
 def recompute_rans_hinges(p: Polar, hinges) -> Polar:
@@ -879,11 +920,11 @@ def _rans_xtr(xc, jnode, x, gam, chord=1.0):
 
 
 def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, control=None, workers: int = 1,
-                  only_bad: bool = True, solver_opts=None) -> Polar:
+                  only_bad: bool = True, solver_opts=None, *, checkpoint=None) -> Polar:
     """Досчитать поляру RANS: несошедшиеся (или все при only_bad=False) углы
     продолжаются каждый со своего решения на той же сетке; не посчитанные —
-    от ближайшего посчитанного. Возвращает новую поляру (прежняя не меняется)."""
-    import copy
+    от ближайшего посчитанного. checkpoint получает обновлённую поляру после
+    каждой обработанной точки. Исходная поляра сохраняется."""
     ctx = p.field_ctx
     if not ctx or ctx.get("method") != "rans" or ctx.get("mesh") is None:
         raise ValueError("Для продолжения нужна поляра RANS с сохранённой рабочей сеткой")
@@ -897,68 +938,164 @@ def continue_rans(p: Polar, callback=None, max_iter: int = 300, conv=None, contr
         from .rans import Convergence
         conv = Convergence(**ctx["conv"])
     rref = max([H.get("rref", 0.0) for H in ctx["history"] if H] or [0.0]) or None
+    partial = p
+
+    def report_point(point):
+        nonlocal partial
+        partial = _continued_polar(partial, point)
+        checkpoint(partial)
+
     q = run_rans(ctx["elements"], alphas[idx], p.mach, p.re, callback, max_iter, chord=ctx["chord"],
                  mesh=ctx["mesh"], conv=conv, control=control, workers=workers, init=init, rref=rref,
                  coarse_start=False, seeds=seeds,
                  solver_opts=sst_resume_options(ctx, solver_opts),
-                 hinges=ctx.get('solver_opts', {}).get('hinges', ()))
-    # При остановке часть запрошенных углов могла не начаться.
-    finished = [j for j, state in enumerate(q.field_ctx["states"]) if state is not None]
-    updated = [idx[j] for j in finished]
-    out = copy.copy(p)
+                 hinges=ctx.get('solver_opts', {}).get('hinges', ()),
+                 **({"checkpoint": report_point} if checkpoint is not None else {}))
+    return _continued_polar(p, q)
+
+
+def _continued_polar(p, q):
+    """Сохранить прежние точки и добавить поля и историю обработанных углов."""
+    completed = np.flatnonzero(_complete_angle_mask(q))
+    if len(completed):
+        update = take_angles(q, completed)
+        previous = dict(zip(p.alpha, p.field_ctx["history"]))
+        update.field_ctx["history"] = [
+            _append_rans_history(previous.get(a), H)
+            for a, H in zip(update.alpha, update.field_ctx["history"])
+        ]
+        merged = _join_angle_rows(p, update)
+        rows = {a: i for i, a in enumerate(merged.alpha)}
+        out = take_angles(merged, [rows[a] for a in p.alpha])
+        for key in ("conv", "solver_opts", "sst_inlet"):
+            if key in q.field_ctx:
+                out.field_ctx[key] = q.field_ctx[key]
+    else:
+        out = take_angles(p, range(len(p.alpha)))
     out.label = p.label if p.label.endswith("(досчитано)") else p.label + " (досчитано)"
-    for name in ("cl", "cd", "cm", "cdf", "ok", "xtr_u", "xtr_l"):
-        new_values = getattr(q, name)
-        if new_values is None:
-            continue
-        old_values = getattr(p, name)
-        arr = np.array(old_values, copy=True) if old_values is not None else np.full(len(alphas), np.nan)
-        arr[updated] = np.asarray(new_values)[finished]
-        setattr(out, name, arr)
-    series_by_axis = {_hinge_key(s): s for s in p.hinge_moments or ()}
-    for series in q.hinge_moments or ():
-        key = _hinge_key(series)
-        old_series = series_by_axis.get(key, {})
-        combined = dict(series)
-        for field in _HINGE_ARRAYS:
-            if field in series or field in old_series:
-                values = np.asarray(old_series[field]).copy() if field in old_series else np.full(len(alphas), np.nan)
-                values[updated] = np.asarray(series[field])[finished] if field in series else np.nan
-                combined[field] = values
-        series_by_axis[key] = combined
-    out.hinge_moments = tuple(series_by_axis.values()) or None
-    out.cp_x, out.cp = list(p.cp_x), list(p.cp)
-    states, hist = list(ctx["states"]), list(ctx["history"])
-    for j, k in zip(finished, updated):
-        out.cp_x[k], out.cp[k] = q.cp_x[j], q.cp[j]
-        states[k] = q.field_ctx["states"][j]
-        Hn, Ho = q.field_ctx["history"][j], hist[k]
-        if Hn is not None and Ho is not None and len(Ho["it"]):
-            off = int(Ho["it"][-1])
-            H = dict(Hn)
-            for key in ("it", "res", "rn", "cl", "cd", "cfl"):
-                if key in Ho and key in Hn:
-                    H[key] = np.concatenate([Ho[key], Hn[key] + (off if key == "it" else 0)])
-            if "accepted_it" in Ho or "accepted_it" in Hn:
-                H["accepted_it"] = np.concatenate((np.asarray(Ho.get("accepted_it", ()), dtype=int),
-                                                     np.asarray(Hn.get("accepted_it", ()), dtype=int) + off))
-            H["rref"] = max(Ho.get("rref", 0.0), Hn.get("rref", 0.0))
-            H["events"] = list(Ho.get("events", [])) + [(e[0] + off,) + tuple(e[1:]) for e in Hn.get("events", [])]
-            hist[k] = H
-        elif Hn is not None:
-            hist[k] = Hn
-    out.field_ctx = dict(ctx, states=states, history=hist,
-                         conv=q.field_ctx.get("conv", ctx.get("conv")),
-                         solver_opts=q.field_ctx.get("solver_opts", {}),
-                         sst_inlet=q.field_ctx.get("sst_inlet", ctx.get("sst_inlet")))
-    out.field_ctx.pop("_tri", None)
-    out.field_ctx.pop("_interp", None)
-    out.field_ctx.pop("_walls", None)
-    resumed = (f"Расчёт на сохранённой сетке продолжен для α = {', '.join(f'{a:g}' for a in alphas[updated])}°."
-               if updated else "Расчёт остановлен до получения нового поля.")
+    angles = ", ".join(f"{a:g}" for a in q.alpha[completed])
+    resumed = (f"Расчёт на сохранённой сетке продолжен для α = {angles}°."
+               if angles else "Расчёт остановлен до получения нового поля.")
     out.notes = list(p.notes) + [resumed] + \
         [n for n in q.notes if n.startswith("Итог") or n.startswith("Не сошлись")]
     return out
+
+
+def _append_rans_history(previous, current):
+    if current is None or previous is None or not len(previous.get("it", ())):
+        return current if current is not None else previous
+    previous_events = list(previous.get("events", ()))
+    offset = max(int(previous["it"][-1]), max((int(e[0]) for e in previous_events), default=0))
+    history = dict(current)
+    for key in ("it", "res", "rn", "cl", "cd", "cfl", "accepted_it"):
+        if key in previous and key in current:
+            numbers = np.asarray(current[key])
+            if key in ("it", "accepted_it"):
+                numbers = numbers + offset
+            history[key] = np.concatenate((previous[key], numbers))
+        elif key == "accepted_it" and (key in previous or key in current):
+            history[key] = np.concatenate((np.asarray(previous.get(key, ()), dtype=int),
+                                           np.asarray(current.get(key, ()), dtype=int) + offset))
+    history["rref"] = max(previous.get("rref", 0.0), current.get("rref", 0.0))
+    history["events"] = previous_events + [(e[0] + offset,) + tuple(e[1:]) for e in current.get("events", ())]
+    if "run_stages" in previous or "run_stages" in current:
+        history["run_stages"] = list(previous.get("run_stages", ())) + [
+            dict(stage, attempt_offset=int(stage.get("attempt_offset", 0)) + offset)
+            for stage in current.get("run_stages", ())
+        ]
+    return history
+
+
+RANS_CFL_OPTIONS = ("cfl_mode", "cfl_start", "cfl_limit", "cfl_growth", "cfl_formula", "cfl_turb")
+
+
+def rans_extension_angles(p, alphas, *, include_incomplete=False):
+    """Запрошенные углы, которых ещё нет среди готовых для этой операции."""
+    angles = np.asarray(alphas, float)
+    if angles.ndim != 1 or len(angles) > 200 or not np.all(np.isfinite(angles)) or np.any(abs(angles) > 90):
+        raise ValueError("Задайте до 200 конечных углов в диапазоне от −90° до 90°.")
+    if not len(angles):
+        return angles
+    angles = np.sort(angles)
+    angles = angles[np.r_[True, np.diff(angles) > 1e-9]]
+    previous = np.asarray(p.alpha, float)
+    if include_incomplete:
+        previous = previous[np.asarray(p.ok, bool)]
+    return angles[~np.any(np.abs(angles[:, None] - previous[None, :]) <= 1e-9, axis=1)]
+
+
+def extend_rans(p: Polar, alphas, callback=None, max_iter: int = 300, control=None, *,
+                cfl_options=None, checkpoint=None, include_incomplete=False) -> Polar:
+    """Добавить углы на сохранённой сетке, сохранив физические условия поляры."""
+    ctx = p.field_ctx or {}
+    mesh, elements = ctx.get("mesh"), ctx.get("elements")
+    if p.method != "rans" or ctx.get("method") != "rans" or mesh is None or not elements:
+        raise ValueError("Выберите расчёт RANS с сохранённой геометрией и рабочей сеткой.")
+    if max_iter < 1:
+        raise ValueError("Число итераций на угол должно быть положительным.")
+    angles = rans_extension_angles(p, alphas, include_incomplete=include_incomplete)
+    if not len(angles):
+        raise ValueError("Все заданные углы уже есть в расчёте.")
+    cfl_options = dict(cfl_options or {})
+    if cfl_options.keys() - set(RANS_CFL_OPTIONS):
+        raise ValueError("При добавлении углов можно изменить только настройки CFL.")
+
+    chord = float(ctx.get("chord", p.chord_ref))
+    mach, re = float(ctx.get("mach", p.mach)), float(ctx.get("re", p.re))
+    saved = sst_resume_options(ctx, cfl_options)
+    recipe = ctx.get("transition_recipe")
+    if recipe:
+        from .rans import viscous_transition_opts
+        if callback and callback("Точки перехода для новых углов…", 0.0):
+            return p
+        saved.update(recipe)
+        previous = saved.pop("lam_xtr_table", None) or {}
+        additional = viscous_transition_opts(elements, angles, re, mach, saved).get("lam_xtr_table") or {}
+        saved["lam_xtr_table"] = dict(previous | additional) or None
+
+    criterion = ctx.get("conv")
+    if criterion is not None:
+        from .rans import Convergence
+        criterion = Convergence(**criterion)
+    init = {}
+    states = ctx.get("states")
+    if include_incomplete and states is not None:
+        for i, angle in enumerate(angles):
+            match = np.flatnonzero(np.abs(p.alpha - angle) <= 1e-9)
+            if len(match):
+                state = states[int(match[0])]
+                if state is not None:
+                    init[i] = state
+
+    def combined(old, more):
+        if include_incomplete and more.field_ctx is not None:
+            histories = list(more.field_ctx.get("history") or [None] * len(more.alpha))
+            previous = p.field_ctx.get("history") or [None] * len(p.alpha)
+            for i, angle in enumerate(more.alpha):
+                match = np.flatnonzero(np.abs(p.alpha - angle) <= 1e-9)
+                if len(match):
+                    histories[i] = _append_rans_history(previous[int(match[0])], histories[i])
+            more = copy.copy(more)
+            more.field_ctx = dict(more.field_ctx, history=histories)
+        merged = merge_polars(old, more)
+        if recipe and merged.field_ctx is not None:
+            options = dict(merged.field_ctx.get("solver_opts") or {})
+            options["lam_xtr_table"] = saved["lam_xtr_table"]
+            merged.field_ctx = dict(merged.field_ctx, solver_opts=options)
+        return merged
+
+    current = p
+
+    def save_point(point):
+        nonlocal current
+        current = combined(current, point)
+        checkpoint(current)
+
+    result = run_rans(elements, angles, mach, re, callback, max_iter, chord=chord, mesh=mesh,
+                      conv=criterion, control=control, init=init, solver_opts=saved,
+                      seeds=rans_seeds(p), coarse_start=False,
+                      **({"checkpoint": save_point} if checkpoint is not None else {}))
+    return combined(p, result)
 
 
 def run_rans_unsteady(ctx: dict, k: int, t_end: float = 4.0, steps_per_chord: int = 40, sub_iter: int = 12,
@@ -1049,7 +1186,11 @@ def save_csv(polars, path):
     axes = {}
     components = {}
     legacy = None
-    with_status = any(rans_point_status(p, k) for p in polars for k in range(len(p.alpha)))
+    with_status = any(
+        "outcome" in (history or {})
+        for p in polars if p.method == "rans"
+        for history in (p.field_ctx or {}).get("history") or ()
+    )
     for p in polars:
         for series in p.hinge_moments or ():
             key = _hinge_key(series)
@@ -1152,13 +1293,52 @@ def drop_unconverged(p: Polar) -> Polar:
 
 
 def merge_polars(old: Polar, new: Polar) -> Polar:
-    """Объединение двух поляр одного расчёта (новые углы RANS на той же сетке): углы обеих,
-    по возрастанию α; при совпадении угла берётся новый результат. Подпись — как у old."""
-    import copy
+    """Дополнить поляру, сохраняя прежние поля вплоть до готовности новых."""
     co, cn = old.field_ctx or {}, new.field_ctx or {}
     if (co.get("turb_model") == "sst" and cn.get("turb_model") == "sst"
             and sst_inlet_signature(co) != sst_inlet_signature(cn)):
         raise ValueError("Нельзя объединить поляры с разными условиями турбулентности SST")
+    if old.method == new.method == "rans":
+        for label, first, second in (
+            ("число Маха", old.mach, new.mach),
+            ("число Re", old.re, new.re),
+            ("опорная хорда", co.get("chord", old.chord_ref), cn.get("chord", new.chord_ref)),
+        ):
+            if np.isfinite(first) and np.isfinite(second) and not np.isclose(first, second, rtol=1e-12, atol=1e-12):
+                raise ValueError(f"Параметры поляр различаются ({label})")
+    computed = _complete_angle_mask(new)
+    existing = (np.abs(np.asarray(new.alpha)[:, None] - np.asarray(old.alpha)) < 1e-9).any(axis=1)
+    distinct = computed | ~existing
+    q = _join_angle_rows(old, take_angles(new, np.flatnonzero(distinct)))
+    q.notes = list(old.notes)
+    if np.any(computed):
+        changed = ", ".join(f"{a:g}" for a in np.asarray(new.alpha)[computed])
+        q.notes.append(f"Получены поля на сохранённой сетке при α = {changed}°.")
+    if np.any(~computed):
+        q.notes.append("Расчёт остановлен до получения поля для части запрошенных углов.")
+    q.notes.extend(t for t in new.notes if t.startswith("Итог") or t.startswith("Не сошлись"))
+    return take_angles(q, np.argsort(q.alpha, kind="stable"))
+
+
+def _complete_angle_mask(p):
+    """Готовые поля, которыми можно обновить существующую точку."""
+    ctx = (p.field_ctx or {}) if p.method == "rans" else {}
+    states = ctx.get("states")
+    if states is None:
+        return np.ones(len(p.alpha), dtype=bool)
+    if len(states) != len(p.alpha):
+        raise ValueError("Число сохранённых полей не совпадает с числом углов поляры")
+    histories = ctx.get("history")
+    if histories is None:
+        histories = [None] * len(states)
+    if len(histories) != len(states):
+        raise ValueError("Число историй невязок не совпадает с числом углов поляры")
+    return np.array([state is not None and (history or {}).get("outcome") != "stopped"
+                     for state, history in zip(states, histories)], dtype=bool)
+
+
+def _join_angle_rows(old, new):
+    """Объединить согласованные данные каждой точки, включая поля и нагрузки."""
     a_old, a_new = np.asarray(old.alpha, float), np.asarray(new.alpha, float)
     keep_old = [k for k in range(len(a_old)) if not np.any(np.abs(a_new - a_old[k]) < 1e-9)]
     o, w = take_angles(old, keep_old), new
@@ -1193,25 +1373,20 @@ def merge_polars(old: Polar, new: Polar) -> Polar:
         setattr(q, name, u + v)
     if o.field_ctx is not None and w.field_ctx is not None:
         ctx = _ctx_clean(o.field_ctx)
-        ctx["alpha"] = np.concatenate([np.asarray(o.field_ctx["alpha"], float), np.asarray(w.field_ctx["alpha"], float)])
+        ctx["alpha"] = q.alpha
         for name in _CTX_LISTS:
             ctx[name] = list(o.field_ctx.get(name) or [None] * no) + list(w.field_ctx.get(name) or [None] * nw)
         q.field_ctx = ctx
-    q.notes = list(old.notes) + [f"Добавлены углы: α = {', '.join(f'{a:g}' for a in a_new)}° — на той же сетке, "
-                                 "каждый от ближайшего посчитанного решения."] + \
-        [t for t in new.notes if t.startswith("Итог") or t.startswith("Не сошлись")]
-    order = np.argsort(np.asarray(q.alpha, float), kind="stable")
-    q2 = take_angles(q, order)
-    q2.notes = q.notes
-    return q2
+    return q
 
 
 def rans_seeds(p: Polar):
     """Решения сошедшихся углов поляры RANS: [(угол, состояние)] — для добавления углов."""
     ctx = p.field_ctx or {}
-    if ctx.get("method") != "rans":
+    states = ctx.get("states")
+    if ctx.get("method") != "rans" or states is None:
         return []
-    return [(float(a), Q) for a, Q, ok in zip(ctx["alpha"], ctx["states"], p.ok) if Q is not None and ok]
+    return [(float(a), Q) for a, Q, ok in zip(ctx.get("alpha", p.alpha), states, p.ok) if Q is not None and ok]
 
 
 # ----------------------------------------------------------------------------
@@ -1220,7 +1395,7 @@ def rans_seeds(p: Polar):
 SESSION_EXT = ".a2d"
 
 
-def _session_snapshot(polars):
+def _session_snapshot(polars, *, pack_states=True):
     """Копии поляр без кэшей поля течения. Активные точки RANS сохраняются в FP64."""
     import copy
     out = []
@@ -1229,8 +1404,11 @@ def _session_snapshot(polars):
         if p.field_ctx is not None:
             ctx = {k: v for k, v in p.field_ctx.items() if not str(k).startswith("_")}
             if ctx.get("method") == "rans" and ctx.get("states") is not None:
-                ctx["states"] = [None if s is None else np.asarray(s, np.float32 if ok else np.float64)
-                                 for s, ok in zip(ctx["states"], p.ok, strict=True)]
+                if pack_states:
+                    ctx["states"] = [None if s is None else np.asarray(s, np.float32 if ok else np.float64)
+                                     for s, ok in zip(ctx["states"], p.ok, strict=True)]
+                else:
+                    ctx["states"] = list(ctx["states"])
             q.field_ctx = ctx
         out.append(q)
     return out

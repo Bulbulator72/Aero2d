@@ -3038,6 +3038,10 @@ def _solve_sequence(solver, alphas, idx, states, out, max_iter, verbose, conv, c
     угла → состояние, «досчитать») или, если посчитанных ещё нет, — от Q0 (решение при угле a0)."""
     init = init or {}
     seeds = list(seeds or [])
+    run_options = {"max_iter": int(max_iter)}
+    for key in ("cfl_start", "cfl_limit", "cfl_growth", "cfl_mode"):
+        if hasattr(solver, key):
+            run_options[key] = getattr(solver, key)
     for i in idx:
         Q, a_src = Q0, a0
         cand = [(float(alphas[jj]), states[jj]) for jj in states] + seeds
@@ -3047,6 +3051,7 @@ def _solve_sequence(solver, alphas, idx, states, out, max_iter, verbose, conv, c
             a_src, Q = min(cand, key=lambda c: abs(c[0] - alphas[i]))
         r = _solve_angle(solver, float(alphas[i]), Q, a_src, max_iter, verbose,
                          (lambda it, rn: on_iter(i, it, rn)), conv, control)
+        r.history["run_options"] = run_options.copy()
         out[i] = r
         if _keep_state(r):
             states[i] = r.state
@@ -3192,6 +3197,7 @@ def _rans_chunk(args):
     (mesh, mach, re, chord, xref, alphas, idx, Q0, a0, rref, max_iter, conv, queue, flags, init, sopts) = args[:16]
     cmesh = args[16] if len(args) > 16 else None
     timing = args[17] if len(args) > 17 else False
+    deliver_point = args[18] if len(args) > 18 else False
     skip_gen, stop_ev, cfl_gen, back_gen = flags[:4]
     ext = flags[4] if len(flags) > 4 else None
     solver = RansSolver(mesh, mach, re, chord=chord, xref=xref)
@@ -3218,7 +3224,11 @@ def _rans_chunk(args):
     st = {}
 
     def on_done(i, r):
-        queue.put(("done", i, r.alpha, r.cl, r.status))
+        if deliver_point:
+            queue.put(("point", i, r))
+            out[i] = None  # поле уже передано родительскому процессу
+        else:
+            queue.put(("done", i, r.alpha, r.cl, r.status))
         return False
     _solve_sequence(solver, alphas, idx, st, out, max_iter, False, conv, ctl, lambda i, it, rn: False, on_done,
                     init, Q0, a0)
@@ -3241,7 +3251,7 @@ def _split_chunks(alphas, seq, i0, w):
 
 def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None, callback=None,
                max_iter=250, verbose=False, conv=None, control=None, workers=1, init=None, rref=None,
-               solver_opts=None, mesh_opts=None, coarse_start="auto", seeds=None):
+               solver_opts=None, mesh_opts=None, coarse_start="auto", seeds=None, *, checkpoint=None):
     """Поляра RANS для одно- или многоэлементного профиля: сетка строится один
     раз (сгущение по линиям следа невязкого решения при среднем угле), углы
     атаки считаются от ближайшего к нулю в обе стороны, каждый — от решения
@@ -3253,6 +3263,7 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
     иначе первый угол считается здесь, остальные — параллельно.
     Если угол развалился при старте от соседнего, считается промежуточный угол.
     callback(k, n, it, res, result_or_None) -> True для остановки.
+    checkpoint(i, result) получает полное поле после каждого угла на рабочей сетке.
     conv — критерий сходимости (Convergence), control — RansControl (монитор
     итераций, «следующий угол», остановка, CFL ×0,5, откат).
     init — {номер угла: прежнее состояние}: эти углы продолжаются со своего решения
@@ -3286,6 +3297,8 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
 
     def on_done(i, r):
         count[0] += 1
+        if checkpoint is not None and r.state is not None and _result_outcome(r) != RansOutcome.STOPPED:
+            checkpoint(i, r)
         return bool(callback and callback(count[0], n, 0, 0.0, r))
     i0 = seq[0]
     Q0, a0 = None, None
@@ -3372,14 +3385,12 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
         with ProcessPoolExecutor(len(chunks), mp_context=ctx) as ex:
             futs = [ex.submit(_rans_chunk, (mesh, mach, re, chord, xr, alphas, c, Q0, a0, rref, max_iter, conv,
                                             queue, (skip_gen, stop_ev, cfl_gen, back_gen, ext),
-                                            {i: init[i] for i in c if i in init}, solver_opts, cmesh, timing))
+                                            {i: init[i] for i in c if i in init}, solver_opts, cmesh, timing,
+                                            checkpoint is not None))
                     for c in chunks]
             pending = set(futs)
             while pending:
                 done, pending = wait(pending, timeout=0.3, return_when=FIRST_COMPLETED)
-                for f in done:
-                    for i, r in f.result():
-                        out[i] = r
                 while True:
                     try:
                         msg = queue.get_nowait()
@@ -3391,6 +3402,11 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
                             control.monitor(d)
                         if "rn" in d and callback and callback(count[0], n, d["it"], d["rn"], None):
                             stop_ev.set()
+                    elif msg[0] == "point":
+                        _, i, r = msg
+                        out[i] = r
+                        if on_done(i, r):
+                            stop_ev.set()
                     elif msg[0] == "done":
                         count[0] += 1
                         if callback:
@@ -3400,6 +3416,9 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
                             rr.alpha, rr.cl, rr.status = msg[2], msg[3], msg[4]
                             if callback(count[0], n, 0, 0.0, rr):
                                 stop_ev.set()
+                for f in done:
+                    for i, r in f.result():
+                        out[i] = r
                 if control is not None:
                     if control.stop:
                         stop_ev.set()

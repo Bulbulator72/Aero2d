@@ -99,6 +99,7 @@ class App(tk.Tk):
         self.worker = None
         self.stop_flag = threading.Event()
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
         self._apply_theme(save=False)
         self.preview_airfoil()
         self.after(100, self._poll)
@@ -339,7 +340,7 @@ class App(tk.Tk):
         fm.add_separator()
         fm.add_command(label="Очистить графики и таблицу", command=self.clear)
         fm.add_separator()
-        fm.add_command(label="Выход", command=self.destroy)
+        fm.add_command(label="Выход", command=self._request_close)
         mb.add_cascade(label="Файл", menu=fm)
         vm = tk.Menu(mb, tearoff=0)
         vm.add_command(label="Крупнее шрифт", accelerator="Ctrl++", command=lambda: self.set_font_scale(+1))
@@ -349,6 +350,7 @@ class App(tk.Tk):
         vm.add_checkbutton(label="Тёмная тема", variable=self.dark_theme, command=self._apply_theme)
         mb.add_cascade(label="Вид", menu=vm)
         rm = tk.Menu(mb, tearoff=0)
+        rm.add_command(label="Добавить углы к выбранному расчёту…", command=self.add_rans_angles)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
         rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
@@ -478,6 +480,7 @@ class App(tk.Tk):
         self.table.bind("<Delete>", lambda _: self.delete_selected_points())
         self.table.bind("<F2>", lambda _: self.rename_result())
         self.result_menu = tk.Menu(self.table, tearoff=0)
+        self.result_menu.add_command(label="Добавить углы…", command=self.add_rans_angles)
         self.result_menu.add_command(label="Переименовать расчёт…", command=self.rename_result)
         self.result_menu.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
         self.result_menu.add_command(label="Удалить расчёт…", command=self.delete_selected_results)
@@ -1179,13 +1182,21 @@ class App(tk.Tk):
         messagebox.showerror("Проверьте данные", str(e), parent=self)
 
     def run(self):
-        if self.worker and self.worker.is_alive():
+        if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
+                or (self.worker and self.worker.is_alive())):
             return
         try:
             af = self.get_config()
             mach, alphas, niter, re_, ncrit, xtr = self._params()
         except Exception as e:  # noqa: BLE001
             self._input_error(e)
+            return
+        is_mfile = self.src.get() == "mfile"
+        try:
+            ch_multi = self._cref(None if is_mfile else 1.0)
+            ch_rans = self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
+        except ValueError as e:
+            self._input_error(self.InputError(self.cref, "Опорная хорда c", str(e)))
             return
         self.airfoil = af
         method, grid = self.method.get(), self.grid_name.get()
@@ -1195,6 +1206,8 @@ class App(tk.Tk):
         if method == "rans":
             try:
                 rit = int(self.rans_iter.get())
+                if rit < 1:
+                    raise ValueError("Число итераций на угол должно быть положительным.")
                 conv = self.conv_settings()
                 sopts = self.solver_settings()
                 els_, re0, a_mid, mopts, _, sig = self._mesh_inputs()
@@ -1212,18 +1225,37 @@ class App(tk.Tk):
             ext = None
             if len(re_) == 1:
                 tm_, trn_ = sopts.get("turb_model", "sa"), sopts.get("xtr_source") == "viscous"
+                bodies = af if isinstance(af, list) else [af]
+                chord = ch_rans if ch_rans is not None else max(e.x.max() for e in bodies) - min(e.x.min() for e in bodies)
                 for q_ in reversed(self.polars):
                     c_ = q_.field_ctx or {}
+                    if q_.method != "rans" or c_.get("mesh") is None:
+                        continue
                     same_prod = (tm_ != "sst" or str(c_.get("sst_prod") or "V") == str(sopts.get("sst_prod", "V")))
                     same_inlet = tm_ != "sst" or core.sst_inlet_signature(c_) == core.sst_inlet_signature(sopts)
                     # тот же профиль и Re (сетка — сохранённая с этой поляры; настройки сетки в окне при
                     # продолжении не нужны: после открытия файла .a2d их не надо вспоминать)
                     same_geo = (c_.get("geo_sig") == geo_sig) if c_.get("geo_sig") is not None else c_.get("sig") == sig
+                    saved_bodies = c_.get("elements") or ()
+                    same_geo = (same_geo and len(saved_bodies) == len(bodies)
+                                and all(a.n == b.n and np.allclose(a.coords(), b.coords(), rtol=0,
+                                                                  atol=1e-10 * chord)
+                                        for a, b in zip(saved_bodies, bodies)))
                     same_mesh_mode = self._same_mesh_mode(c_.get("mesh"), mopts)
-                    if (q_.method == "rans" and same_geo and same_mesh_mode
+                    same_chord = np.isclose(c_.get("chord", q_.chord_ref), chord, rtol=1e-10, atol=1e-12)
+                    old_opts = c_.get("solver_opts") or {}
+                    recipe = c_.get("transition_recipe")
+                    same_transition = bool(c_.get("transition") or recipe) == trn_
+                    if trn_:
+                        same_transition = same_transition and recipe is not None and all(
+                            recipe.get(k) == sopts.get(k) for k in ("ncrit", "tu", "xtr_forced"))
+                    if tm_.endswith("aft"):
+                        same_transition = same_transition and all(
+                            old_opts.get(k) == sopts.get(k) for k in ("ncrit", "tu", "xtr_u", "xtr_l"))
+                    if (same_geo and same_mesh_mode and same_chord and same_transition
                             and core.hinge_signature(c_) == core.hinge_signature(hinges)
                             and c_.get("turb_model", "sa") == tm_ and same_prod and same_inlet
-                            and bool(c_.get("transition")) == trn_ and abs(q_.mach - max(mach, 0.1)) < 1e-9
+                            and abs(q_.mach - max(mach, 0.1)) < 1e-9
                             and core.rans_seeds(q_)):
                         ext = q_
                         break
@@ -1236,25 +1268,23 @@ class App(tk.Tk):
                     f"α = {', '.join(f'{a:g}' for a in done_)}°.\n\n"
                     f"Да — добавить к ней углы {', '.join(f'{a:g}' for a in new_) or '(новых нет)'}° на её сетке "
                     f"({ext.field_ctx['mesh'].n_cells} ячеек; {getattr(ext.field_ctx['mesh'], 'generator', 'прежняя сетка')}; "
-                    "настройки сетки в окне не используются): каждый "
-                    "угол стартует от ближайшего уже посчитанного решения, без грубой сетки; посчитанные углы "
-                    "не пересчитываются.\nНет — отдельный расчёт с нуля на сетке по настройкам окна.")
+                    "с сохранёнными физическими условиями и текущим CFL). Готовые углы сохраняются.\n"
+                    "Нет — отдельный расчёт с настройками окна.")
                 if ans is None:
                     return
                 if ans:
                     if not new_:
                         messagebox.showinfo("Продолжить поляру", "Все заданные углы в этой поляре уже сошлись.")
                         return
-                    alphas = np.array(new_)
+                    cfl = {k: sopts[k] for k in core.RANS_CFL_OPTIONS if k in sopts}
+                    self._extend_saved_rans(ext, np.array(new_), rit, cfl, include_incomplete=True)
+                    return
                 else:
                     ext = None
             if ext is None and rejected_preview:
                 self._input_error(ValueError(rejected_preview))
                 return
-            from .rans import RansControl
-            self._begin_live_res()
-            self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
-            self._reset_pause()
+            self._init_rans_controls()
         if isinstance(af, list) and method != "rans":
             if method == "euler":
                 messagebox.showinfo("Механизация", "Для многоэлементного профиля доступны вязкий, RANS и "
@@ -1270,15 +1300,7 @@ class App(tk.Tk):
 
         # всё, что нужно из окна, читается здесь: из потока расчёта переменные Tk
         # трогать нельзя (ошибка «main thread is not in main loop» или зависание)
-        is_mfile = self.src.get() == "mfile"
         nm_multi = os.path.basename(self.mfile.get()) if is_mfile else self.hl_desc.get()
-        try:
-            ch_multi = self._cref(None if is_mfile else 1.0)
-            ch_rans = self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
-        except ValueError as e:
-            self._finish()
-            self._input_error(self.InputError(self.cref, "Опорная хорда c", str(e)))
-            return
         coarse = "auto" if method == "rans" and self.coarse_start.get() else False
         rans_par = bool(self.rans_parallel.get())
 
@@ -1305,20 +1327,19 @@ class App(tk.Tk):
                             break
                         ctl = self._rans_ctl
                         ctl.stop = False
-                        if ext is not None:              # добавить углы к прежней поляре
-                            p_ = core.run_rans(af, alphas, mach, r_, cb, rit, nm, chord=ch_rans,
-                                               mesh=ext.field_ctx["mesh"], mesh_opts=mopts, conv=conv,
-                                               control=ctl, workers=nw, solver_opts=sopts, coarse_start=False,
-                                               seeds=core.rans_seeds(ext), hinges=hinges)
-                            p_.field_ctx["sig"] = sig
-                            p_.field_ctx["geo_sig"] = geo_sig
-                            self.q.put(("replace", ext, core.merge_polars(ext, p_)))
-                            break
+                        accumulated = None
+
+                        def checkpoint(point):
+                            nonlocal accumulated
+                            point.field_ctx.update(sig=sig, geo_sig=geo_sig)
+                            accumulated = point if accumulated is None else core.merge_polars(accumulated, point)
+                            self.q.put(("checkpoint", None, (*ps, accumulated)))
+
                         p_ = core.run_rans(af, alphas, mach, r_, cb, rit, nm,
                                            chord=ch_rans,
                                            mesh=(mesh0 if r_ == re0 else None), mesh_opts=mopts, conv=conv,
                                            control=ctl, workers=nw, solver_opts=sopts,
-                                           coarse_start=coarse, hinges=hinges)
+                                           coarse_start=coarse, hinges=hinges, checkpoint=checkpoint)
                         if p_.field_ctx is not None:
                             p_.field_ctx["sig"] = sig
                             p_.field_ctx["geo_sig"] = geo_sig
@@ -1337,6 +1358,8 @@ class App(tk.Tk):
                     ps = [p]
                 for k, p in enumerate(ps):
                     self.q.put(("done" if k == len(ps) - 1 else "partial", p))
+                if not ps:
+                    self.q.put(("run_cancelled",))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
 
@@ -1350,7 +1373,33 @@ class App(tk.Tk):
             ctl.stop = True
         self.status.set("Остановка после текущей итерации…")
 
-    def _poll(self):
+    def _request_close(self):
+        if self.__dict__.get("_closing"):
+            return
+        if self.__dict__.get("_rans_job_active"):
+            self._closing = True
+            self.stop()
+            return
+        if self.__dict__.get("_save_writer") is not None:
+            self._closing = True
+            self.status.set("Сохраняю расчёты перед выходом…")
+            return
+        self.destroy()
+
+    def _session_polars(self):
+        polars = list(self.polars)
+        pending = self.__dict__.get("_last_rans_checkpoint")
+        if pending is None:
+            return polars
+        source, additions = pending
+        if source is not None:
+            for index, polar in enumerate(polars):
+                if polar is source:
+                    polars[index:index + 1] = additions
+                    return polars
+        return polars + list(additions)
+
+    def _poll(self, reschedule=True):
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -1359,7 +1408,11 @@ class App(tk.Tk):
                     self.progress["value"] = msg[2]
                 elif msg[0] == "partial":
                     self.add_polar(msg[1])
+                elif msg[0] == "checkpoint":
+                    self._last_rans_checkpoint = (msg[1], msg[2])
+                    self._autosave_snapshot(self._session_polars())
                 elif msg[0] in ("done", "resumed"):
+                    self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[1])
                     self.add_polar(msg[1])
@@ -1377,13 +1430,26 @@ class App(tk.Tk):
                     self.status.set(f"Открыто расчётов: {len(msg[1])} из {msg[2]}"
                                     + (f" · RANS с сохранённой сеткой — {n_r}. Продолжение на вкладке «Невязки»."
                                        if n_r else ""))
+                elif msg[0] == "load_error":
+                    self.status.set("Ошибка открытия расчёта")
+                    if not self.__dict__.get("_closing"):
+                        self.show_error("Открытие расчётов", msg[1], msg[2])
                 elif msg[0] == "saved":
                     self.status.set(msg[1])
+                elif msg[0] == "save_error":
+                    self.status.set(msg[1])
+                    if self.__dict__.pop("_closing", False):
+                        messagebox.showerror("Сохранение расчётов", msg[1], parent=self)
                 elif msg[0] == "replace":                  # поляра дополнена новыми углами
+                    self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[2])
                     self.replace_polar(msg[1], msg[2])
                     self._autosave()
+                elif msg[0] == "run_cancelled":
+                    self._last_rans_checkpoint = None
+                    self._finish()
+                    self.status.set("Расчёт остановлен.")
                 elif msg[0] == "hinge_done":
                     self._finish_hinge_postprocess(*msg[1:])
                 elif msg[0] == "field":
@@ -1409,14 +1475,32 @@ class App(tk.Tk):
                 elif msg[0] == "mesh_preview":
                     self._finish_mesh_preview(*msg[1:])
                 elif msg[0] == "error":
+                    pending = self.__dict__.pop("_last_rans_checkpoint", None)
+                    if pending is not None:
+                        source, polars = pending
+                        for p in polars:
+                            if source is None:
+                                self.add_polar(p)
+                            else:
+                                self.replace_polar(source, p)
+                        self._autosave()
                     self._finish()
                     self.status.set("Ошибка расчёта")
-                    self.show_error("Ошибка расчёта", msg[1], msg[2] if len(msg) > 2 else "")
+                    if not self.__dict__.get("_closing"):
+                        self.show_error("Ошибка расчёта", msg[1], msg[2] if len(msg) > 2 else "")
         except queue.Empty:
             pass
-        self.after(150, self._poll)
+        if reschedule:
+            if (self.__dict__.get("_closing") and (self.worker is None or not self.worker.is_alive())
+                    and self.__dict__.get("_save_writer") is None):
+                self._poll(reschedule=False)
+                if self.__dict__.get("_closing") and self.__dict__.get("_save_writer") is None:
+                    self.destroy()
+                    return
+            self.after(150, self._poll)
 
     def _finish(self):
+        self._rans_job_active = False
         self.btn_run.configure(state="normal")
         self._reset_pause()
         self.btn_stop.configure(state="disabled")
@@ -3144,6 +3228,7 @@ class App(tk.Tk):
         self.cb_res_angle.pack(side="left", padx=4)
         self.cb_res_angle.bind("<<ComboboxSelected>>", lambda _: self.plot_res())
         ttk.Button(bar, text="Досчитать несошедшиеся", command=self.continue_rans).pack(side="right")
+        ttk.Button(bar, text="Добавить углы…", command=self.add_rans_angles).pack(side="right", padx=4)
         act = ttk.Frame(fr, padding=(4, 3, 4, 0))
         act.pack(side="top", fill="x")
         ttk.Label(act, text="Во время расчёта:", foreground="#555").pack(side="left")
@@ -3850,9 +3935,139 @@ class App(tk.Tk):
         sel = [p for p in cand if p.label == src]
         return sel[-1] if sel else (cand[-1] if cand else None)
 
+    def _init_rans_controls(self):
+        from .rans import RansControl
+
+        self._begin_live_res()
+        self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
+        self._reset_pause()
+        self._last_rans_checkpoint = None
+        self._rans_job_active = True
+
+    def _run_saved_rans_job(self, source, operation):
+        self._init_rans_controls()
+        self.stop_flag.clear()
+        self.btn_run.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_skip.configure(state="normal")
+        self.progress["value"] = 0
+        self.status.set("Добавляю углы к сохранённой поляре…" if source is not None
+                        else "Досчитываю несошедшиеся углы…")
+        control = self._rans_ctl
+
+        def job():
+            try:
+                def cb(text, frac):
+                    self.q.put(("progress", text, frac))
+                    return self.stop_flag.is_set()
+
+                def checkpoint(polar):
+                    self.q.put(("checkpoint", source, (polar,)))
+
+                result = operation(cb, control, checkpoint)
+                if source is not None:
+                    self.q.put(("run_cancelled",) if result is source else ("replace", source, result))
+                else:
+                    self.q.put(("resumed", result))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
+
+        self.worker = threading.Thread(target=job, daemon=True)
+        self.worker.start()
+
+    def _current_cfl_options(self):
+        options = App._cfl_step_options(self.cfl_vars)
+        mode = self.cfl_mode_v
+        options["cfl_mode"] = mode
+        if mode == "formula":
+            from .rans import cfl_formula
+
+            expr = self.cfl_formula.get()
+            cfl_formula(expr, n=0, orders=0.0, res=1.0, dres=1.0, cfl=options["cfl_start"])
+            options["cfl_formula"] = expr
+        return options
+
+    def _extend_saved_rans(self, polar, angles, limit, options=None, *, include_incomplete=False):
+        def operation(callback, control, checkpoint):
+            return core.extend_rans(polar, angles, callback, limit, control,
+                                    cfl_options=options, checkpoint=checkpoint,
+                                    include_incomplete=include_incomplete)
+
+        self._run_saved_rans_job(polar, operation)
+
+    def add_rans_angles(self):
+        """Добавить новые углы к явно выбранной поляре без повторного ввода профиля."""
+        if not self._edit_results_allowed():
+            return
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        title = "Добавить углы к расчёту RANS"
+        if p is None or p.method != "rans":
+            messagebox.showinfo(title, "Выберите расчёт RANS в таблице или в списке на вкладке «Невязки».",
+                                parent=self)
+            return
+        ctx = p.field_ctx or {}
+        mesh = ctx.get("mesh")
+        if mesh is None or not ctx.get("elements"):
+            messagebox.showinfo(title, "Для добавления углов нужна сохранённая геометрия и рабочая сетка.",
+                                parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        model = ctx.get("turb_model", "sa").upper()
+        chord = ctx.get("chord", p.chord_ref)
+        count = f"{mesh.n_cells:,}".replace(",", " ")
+        conditions = f"{p.label}\n{count} ячеек · Re {p.re:g} · M {p.mach:g} · c {chord:g} · {model}"
+        ttk.Label(frame, text=conditions, wraplength=500).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
+        notes = ("Старт от ближайшей принятой точки." if core.rans_seeds(p)
+                 else "Старт с поля набегающего потока.")
+        opts = ctx.get("solver_opts") or {}
+        if opts.get("lam_xtr_table") and not ctx.get("transition_recipe"):
+            notes += " Переход берётся из сохранённой таблицы."
+        ttk.Label(frame, text=notes, wraplength=500).grid(row=1, column=0, columnspan=2, sticky="w")
+        start = min(90., max(map(float, p.alpha)) + .5)
+        values = [tk.StringVar(win, value=v) for v in (f"{start:g}", f"{start:g}", "0,5", self.rans_iter.get())]
+        labels = ("Угол от, °", "Угол до, °", "Шаг, °", "Итераций на угол")
+        for row, (label, var) in enumerate(zip(labels, values), start=2):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(frame, textvariable=var, width=9).grid(row=row, column=1, sticky="e", pady=2)
+        use_current_cfl = tk.BooleanVar(win, value=False)
+        ttk.Checkbutton(frame, text="Взять текущий CFL со вкладки «Невязки»",
+                        variable=use_current_cfl).grid(row=6, column=0, columnspan=2, sticky="w", pady=5)
+
+        def apply():
+            try:
+                a0 = self._num(values[0], labels[0], -90, 90)
+                a1 = self._num(values[1], labels[1], -90, 90)
+                step = self._num(values[2], labels[2], 1e-3, 90)
+                limit = self._num(values[3], labels[3], 1, integer=True)
+                angles = core.rans_extension_angles(p, core.alpha_range(a0, a1, step))
+                if not len(angles):
+                    raise ValueError("Все заданные углы уже есть в поляре.")
+                cfl = self._current_cfl_options() if use_current_cfl.get() else None
+            except ValueError as exc:
+                messagebox.showerror(title, str(exc), parent=win)
+                return
+            win.destroy()
+            self._extend_saved_rans(p, angles, limit, cfl)
+
+        ttk.Button(frame, text="Добавить и рассчитать", command=apply).grid(row=7, column=0, sticky="w", pady=(5, 0))
+        ttk.Button(frame, text="Отмена", command=win.destroy).grid(row=7, column=1, sticky="e", pady=(5, 0))
+        win.bind("<Return>", lambda _: apply())
+        win.bind("<Escape>", lambda _: win.destroy())
+        win.grab_set()
+
     def continue_rans(self):
         """Досчитать несошедшиеся углы выбранной (или последней) поляры RANS."""
-        if self.worker and self.worker.is_alive():
+        if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
+                or (self.worker and self.worker.is_alive())):
             return
         p = self._rans_polar_for_continue()
         if p is None:
@@ -3895,28 +4110,11 @@ class App(tk.Tk):
                                    f"Углы α = {', '.join(bad)}°. До {rit} дополнительных итераций на угол.\n"
                                    f"{starting_point}"):
             return
-        from .rans import RansControl
-        self._begin_live_res()
-        self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
-        self._reset_pause()
-        self.stop_flag.clear()
-        self.btn_run.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.btn_skip.configure(state="normal")
-        self.progress["value"] = 0
-        self.status.set("Досчитываю несошедшиеся углы…")
+        def operation(callback, control, checkpoint):
+            return core.continue_rans(p, callback, rit, conv=conv, control=control, workers=nw,
+                                      checkpoint=checkpoint, **overrides)
 
-        def job():
-            try:
-                def cb(text, frac):
-                    self.q.put(("progress", text, frac))
-                    return self.stop_flag.is_set()
-                q = core.continue_rans(p, cb, rit, conv=conv, control=self._rans_ctl, workers=nw, **overrides)
-                self.q.put(("resumed", q))
-            except Exception as e:  # noqa: BLE001
-                self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
-        self.worker = threading.Thread(target=job, daemon=True)
-        self.worker.start()
+        self._run_saved_rans_job(None, operation)
 
     def save_res_csv(self):
         D = self._res_data()
@@ -4057,7 +4255,7 @@ class App(tk.Tk):
 
     def _edit_results_allowed(self):
         if ((self.worker and self.worker.is_alive()) or self.btn_run.instate(["disabled"])
-                or getattr(self, "_anim_running", False)):
+                or self.__dict__.get("_closing") or getattr(self, "_anim_running", False)):
             messagebox.showinfo("Расчёты", "Редактирование доступно после завершения или остановки текущего расчёта.",
                                 parent=self)
             return False
@@ -4275,45 +4473,55 @@ class App(tk.Tk):
     # ------------------------------------------------- сохранение расчётов (.a2d)
     AUTOSAVE = os.path.join(os.path.expanduser("~"), "aero2d_autosave.a2d")
 
-    def _write_session(self, path, polars, done_msg, quiet=False):
-        """Запись в фоне (файл с решениями RANS — десятки МБ, несколько секунд)."""
-        snap = core._session_snapshot(polars)          # копия — здесь, в потоке окна
-        lock = self.__dict__.setdefault("_save_lock", threading.Lock())
-        revisions = self.__dict__.setdefault("_save_revisions", {})
+    def _write_session(self, path, polars, done_msg):
+        """Передать снимок в очередь одного фонового писателя."""
+        snapshot = core._session_snapshot(polars, pack_states=False)
+        lock = self.__dict__.setdefault("_save_queue_lock", threading.Lock())
+        pending = self.__dict__.setdefault("_save_pending", {})
         key = os.path.abspath(path)
-        revision = revisions[key] = revisions.get(key, 0) + 1
-        autosave = key == os.path.abspath(self.AUTOSAVE)
 
         def job():
-            if not lock.acquire(blocking=(not quiet or autosave)):
-                return                                  # автосохранение уже пишется
-            try:
-                if revisions.get(key) != revision:
-                    return
-                core.save_session(None, path, snapshot=snap)
-                self.q.put(("saved", done_msg))
-            except Exception as e:  # noqa: BLE001
-                self.q.put(("saved", f"Не удалось сохранить расчёты в {path}: {e}"))
-            finally:
-                lock.release()
-        threading.Thread(target=job, daemon=True).start()
+            while True:
+                with lock:
+                    if not pending:
+                        self.__dict__.pop("_save_writer")
+                        return
+                    target, data, message = pending.pop(next(iter(pending)))
+                try:
+                    core.save_session(None, target, snapshot=core._session_snapshot(data))
+                    if message is not None:
+                        self.q.put(("saved", message))
+                except Exception as e:  # noqa: BLE001
+                    self.q.put(("save_error", f"Не удалось сохранить расчёты в {target}: {e}"))
+
+        with lock:
+            # По каждому пути нужен только самый свежий ожидающий снимок.
+            pending[key] = (key, snapshot, done_msg)
+            if "_save_writer" not in self.__dict__:
+                # Обычный выход дожидается уже заказанных записей.
+                self._save_writer = threading.Thread(target=job, daemon=False)
+                self._save_writer.start()
+
+    def _autosave_snapshot(self, polars):
+        """Сохранить текущий снимок без правки таблицы и строки прогресса."""
+        self._write_session(self.AUTOSAVE, polars, None)
 
     def _autosave(self, allow_empty=False):
         """После каждого законченного расчёта — все расчёты сеанса в aero2d_autosave.a2d
         (в папке пользователя): если окно закрыть или программа упадёт, их можно открыть снова."""
         if self.polars or allow_empty:
             self._write_session(self.AUTOSAVE, list(self.polars),
-                                f"Расчёты автоматически сохранены: {self.AUTOSAVE}", quiet=True)
+                                f"Расчёты автоматически сохранены: {self.AUTOSAVE}")
 
     def save_session(self):
-        if not self.polars:
+        if not self._session_polars():
             messagebox.showinfo("Нет данных", "Сначала выполните расчёт.")
             return
         path = filedialog.asksaveasfilename(defaultextension=core.SESSION_EXT, initialfile="расчёты.a2d",
                                             filetypes=[("Расчёты aero2d", "*.a2d")])
         if path:
             self.status.set("Сохраняю расчёты…")
-            self._write_session(path, list(self.polars), f"Расчёты сохранены: {path}")
+            self._write_session(path, self._session_polars(), f"Расчёты сохранены: {path}")
 
     def open_session(self, path=None):
         if path is None:
@@ -4326,17 +4534,19 @@ class App(tk.Tk):
             try:
                 self.q.put(("loaded", core.load_session(path), path))
             except Exception as e:  # noqa: BLE001
-                self.q.put(("error", f"Не удалось открыть {path}: {e}", traceback.format_exc()))
+                self.q.put(("load_error", f"Не удалось открыть {path}: {e}", traceback.format_exc()))
         threading.Thread(target=job, daemon=True).start()
 
     def open_autosave(self):
         if not os.path.exists(self.AUTOSAVE):
-            messagebox.showinfo("Автосохранение", f"Автосохранения пока нет ({self.AUTOSAVE}): оно появляется "
-                                "после первого законченного расчёта.")
+            messagebox.showinfo("Автосохранение", f"Автосохранения пока нет ({self.AUTOSAVE}). Оно появляется "
+                                "после готового угла RANS или завершённого расчёта.")
             return
         self.open_session(self.AUTOSAVE)
 
     def clear(self):
+        if self.__dict__.get("_rans_job_active") and not self._edit_results_allowed():
+            return
         self.__dict__["_grp_polar"] = {}
         self._point_rows = {}
         self._result_undo = None

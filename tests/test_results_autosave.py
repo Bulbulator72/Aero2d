@@ -15,7 +15,7 @@ from aero2d import core, gui
 
 @pytest.fixture
 def save_threads(monkeypatch):
-    """Keep handles for App._write_session's otherwise anonymous daemon jobs."""
+    """Keep handles for App._write_session's background writers."""
     original_thread = gui.threading.Thread
     threads = []
 
@@ -56,6 +56,38 @@ def assert_no_write_errors(app):
     return messages
 
 
+def test_load_error_does_not_finish_the_rans_job_or_discard_checkpoint():
+    pending = (None, (polar("Готовый угол"),))
+    errors = []
+    app = SimpleNamespace(
+        q=queue.Queue(), status=SimpleNamespace(set=lambda _: None),
+        _rans_job_active=True, _last_rans_checkpoint=pending,
+        show_error=lambda *args: errors.append(args),
+    )
+    app.q.put(("load_error", "Повреждённый файл", "traceback"))
+    gui.App._poll(app, reschedule=False)
+    assert app._rans_job_active
+    assert app._last_rans_checkpoint is pending
+    assert errors == [("Открытие расчётов", "Повреждённый файл", "traceback")]
+
+
+def test_manual_save_takes_snapshot_after_file_dialog(monkeypatch, tmp_path):
+    earlier, latest = polar("Прежний"), polar("С новым углом")
+    pending = [earlier]
+    writes = []
+    app = SimpleNamespace(status=SimpleNamespace(set=lambda _: None),
+                          _session_polars=lambda: list(pending),
+                          _write_session=lambda path, polars, _: writes.append(polars))
+
+    def choose_path(**_):
+        pending[:] = [latest]
+        return str(tmp_path / "autosave.a2d")
+
+    monkeypatch.setattr(gui.filedialog, "asksaveasfilename", choose_path)
+    gui.App.save_session(app)
+    assert len(writes) == 1 and writes[0][0] is latest
+
+
 @pytest.mark.parametrize("delete_all", [False, True], ids=["rename", "rename_then_delete_all"])
 def test_busy_autosave_keeps_latest_result_edit(tmp_path, monkeypatch, save_threads, delete_all):
     """A running old save must not drop the rename or resurrect deleted results."""
@@ -77,13 +109,13 @@ def test_busy_autosave_keeps_latest_result_edit(tmp_path, monkeypatch, save_thre
     monkeypatch.setattr(core, "save_session", controlled_save)
     p = polar("Исходное имя")
     try:
-        gui.App._write_session(app, path, [p], "old", quiet=True)
+        gui.App._write_session(app, path, [p], "old")
         assert first_entered.wait(timeout=3.0), "the old autosave never started"
         # The first snapshot already exists; changing p must not change its name.
         p.label = "Переименованный расчёт"
-        gui.App._write_session(app, path, [p], "renamed", quiet=True)
+        gui.App._write_session(app, path, [p], "renamed")
         if delete_all:
-            gui.App._write_session(app, path, [], "empty", quiet=True)
+            gui.App._write_session(app, path, [], "empty")
     finally:
         release_first.set()
     join_writers(save_threads)
@@ -100,21 +132,28 @@ def test_busy_autosave_keeps_latest_result_edit(tmp_path, monkeypatch, save_thre
     assert not Path(path + ".tmp").exists()
 
 
-def test_queued_manual_saves_to_distinct_paths_both_persist(tmp_path, save_threads):
-    """Per-path revisions must not cancel another explicitly requested save."""
+def test_queued_manual_saves_to_distinct_paths_both_persist(tmp_path, monkeypatch, save_threads):
+    """A pending save to another path stays in the queue."""
     path_a, path_b = str(tmp_path / "before.a2d"), str(tmp_path / "renamed.a2d")
-    lock = threading.Lock()
-    app = SimpleNamespace(AUTOSAVE=str(tmp_path / "autosave.a2d"), q=queue.Queue(), _save_lock=lock)
+    app = SimpleNamespace(AUTOSAVE=str(tmp_path / "autosave.a2d"), q=queue.Queue())
+    first_entered, release_first = threading.Event(), threading.Event()
+    original_save = core.save_session
+
+    def controlled_save(polars, path, **kwargs):
+        if path == path_a:
+            first_entered.set()
+            assert release_first.wait(timeout=3.0)
+        return original_save(polars, path, **kwargs)
+
+    monkeypatch.setattr(core, "save_session", controlled_save)
     p = polar("До переименования")
-    # Hold the lock until both jobs are queued, so neither can pass its revision
-    # gate early. A single global revision counter would lose one of these jobs.
-    lock.acquire()
     try:
         gui.App._write_session(app, path_a, [p], "manual A")
+        assert first_entered.wait(timeout=3.0)
         p.label = "После переименования"
         gui.App._write_session(app, path_b, [p], "manual B")
     finally:
-        lock.release()
+        release_first.set()
     join_writers(save_threads)
 
     before, after = core.load_session(path_a), core.load_session(path_b)
@@ -124,3 +163,37 @@ def test_queued_manual_saves_to_distinct_paths_both_persist(tmp_path, save_threa
     messages = assert_no_write_errors(app)
     assert {text for _, text in messages} == {"manual A", "manual B"}
     assert not Path(path_a + ".tmp").exists() and not Path(path_b + ".tmp").exists()
+
+
+def test_angle_checkpoints_coalesce_and_latest_drains_on_exit(tmp_path, monkeypatch, save_threads):
+    path = str(tmp_path / "autosave.a2d")
+    visible = polar("Таблица")
+    app = SimpleNamespace(AUTOSAVE=path, q=queue.Queue(), polars=[visible])
+    app._write_session = gui.App._write_session.__get__(app)
+    first_entered, release_first = threading.Event(), threading.Event()
+    original_save = core.save_session
+    written = []
+
+    def controlled_save(polars, path, *, snapshot):
+        written.append(snapshot[0].label)
+        if len(written) == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=3.0)
+        return original_save(polars, path, snapshot=snapshot)
+
+    monkeypatch.setattr(core, "save_session", controlled_save)
+    try:
+        gui.App._autosave_snapshot(app, [polar("Угол 0")])
+        assert first_entered.wait(timeout=3.0)
+        for angle in range(1, 21):
+            gui.App._autosave_snapshot(app, [polar(f"Угол {angle}")])
+        assert len(save_threads) == 1
+        assert not save_threads[0].daemon
+        assert len(app._save_pending) == 1
+    finally:
+        release_first.set()
+    join_writers(save_threads)
+
+    assert written == ["Угол 0", "Угол 20"]
+    assert [p.label for p in core.load_session(path)] == ["Угол 20"]
+    assert app.polars == [visible] and app.q.empty()
