@@ -32,6 +32,7 @@ class Grid:
 
 def controls(mode="icem", divisions="2"):
     app = gui.App.__new__(gui.App)
+    app.src, app.cref = Value("naca"), Value("авто")
     app.mesh_vars = {key: Value(default) for key, _, default, _ in app.MESH_FIELDS}
     app.mesh_gen = Value(next(k for k, v in app.MESH_GENERATORS.items() if v == mode))
     app.mesh_wake = Value(True)
@@ -186,6 +187,7 @@ def test_ogrid_multi_file_keeps_original_vertices_other_modes_repanel(monkeypatc
     app = controls("ogrid")
     app.src, app.mfile, app.method = Value("mfile"), Value("profile.dat"), Value("rans")
     original = [naca4("0012", 20), naca4("2412", 20)]
+    original[1].x += 1.2
     resampled = naca4("0012", 81)
     monkeypatch.setattr(multi, "load_multi", lambda path: original)
     monkeypatch.setattr(geometry, "repanel", lambda *args, **kwargs: resampled)
@@ -425,8 +427,8 @@ def test_run_skips_the_saved_polar_resume_prompt_when_icem_mode_or_generation_di
     app._mesh_inputs = lambda: ([af], 1e6, 0., opts, 1., signature)
     app._mesh = None
     geo_signature = app._mesh_signature(af, 1e6, 0., None)
-    app.polars = [SimpleNamespace(method="rans", mach=.15, alpha=[0.], ok=[True],
-                                 field_ctx=dict(geo_sig=geo_signature, mesh=mesh))]
+    app.polars = [SimpleNamespace(method="rans", mach=.15, alpha=[0.], ok=[True], chord_ref=1.,
+                                 field_ctx=dict(geo_sig=geo_signature, mesh=mesh, elements=[af]))]
     monkeypatch.setattr(gui.core, "rans_seeds", lambda polar: {0.: object()})
 
     def unexpected_prompt(*args, **kwargs):

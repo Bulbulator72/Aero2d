@@ -34,6 +34,17 @@ def test_hinge_moment_thin_airfoil_limit():
             assert abs(hinge_moment(r.x, r.y, r.cp, h, xh, de) / ch - 1) < 0.06
 
 
+def test_compressed_skin_is_trimmed_even_when_first_two_panels_intersect():
+    from aero2d.contour_checks import check_contours
+
+    foil = naca4("0003", 301)
+    for sign in (-1, 1):
+        for hinge in (.7, .8):
+            control = deflect(foil, hinge, sign * 5.)
+            check_contours([control])
+            check_contours([repanel(control, 200, keep_frame=True)])
+
+
 def test_control_contour_with_neutral_deflection_or_hinge_at_existing_node():
     af = naca4("0009", 61)
     for xh, delta in ((.7, 0.), (af.x[21], 10.)):

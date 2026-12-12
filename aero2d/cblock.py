@@ -484,6 +484,12 @@ def _check(nodes, quads, what):
         raise BlockError(f"блок вывернулся ({what}): {bad.sum()} ячеек, например у ({c[0, 0]:.4f}; {c[0, 1]:.4f})")
 
 
+def _limited_growth(first, ratio, columns, ceiling):
+    """Рост высоты до заданного предела без переполнения в длинном следе."""
+    limit = max(0, int(np.ceil(np.log(ceiling / first) / np.log(ratio))))
+    return np.minimum(first * ratio ** np.minimum(columns, limit), ceiling)
+
+
 def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
              smooth=10, wake_growth=1.12, te_w=None, wake_h1_growth=None, *, layer_count=0):
     """С-блок четырёхугольников вокруг одного элемента и вдоль его следа (как С-сетка с
@@ -607,14 +613,15 @@ def _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, 
     xi = d / L_try
     # первая ячейка растёт от h0 к s_e не быстрее 1,8 на столбец (на коротком разрезе в щели
     # прежний рост «по доле длины» давал скачки высоты соседних столбцов в разы)
-    h1w = np.minimum(h0 * (s_e / h0) ** xi, h0 * 1.8 ** (np.arange(len(d)) + 1))
+    columns = np.arange(1, len(d) + 1)
+    h1w = np.minimum(h0 * (s_e / h0) ** xi, _limited_growth(h0, 1.8, columns, max(h0, s_e)))
     top = np.maximum(sk, h_top0 * (1 - xi) + s_e * xi)
     g_w = WAKE_H1_GROWTH if wake_h1_growth is None else wake_h1_growth
     if g_w > 1.0:
         # за кромкой стенки нет: первая ячейка у разреза растёт не медленнее WAKE_H1_GROWTH на
         # столбец, не выше половины верхнего ряда (иначе высота ~h0 тянется на треть хорды)
-        h1w = np.minimum(np.maximum(h1w, h0 * g_w ** (np.arange(len(d)) + 1)),
-                         np.maximum(0.5 * top, h1w))
+        floor = _limited_growth(h0, g_w, columns, float(np.max(.5 * top)))
+        h1w = np.maximum(h1w, np.minimum(floor, .5 * top))
     if WAKE_AR_MAX > 0.0:
         h1w = np.minimum(np.maximum(h1w, sk / WAKE_AR_MAX), np.maximum(0.5 * top, h1w))
     Tw = np.maximum(_thick_for_top(h1w, top, n), T0 * (1 - xi))

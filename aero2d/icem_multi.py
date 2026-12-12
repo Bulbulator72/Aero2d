@@ -821,6 +821,8 @@ def build_multi_icem(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     excluded_diagonals = unused.pop('_excluded_diagonals', frozenset())
     pairing_retries = int(unused.pop('_pairing_retries', 0))
     if layer_cache is None:
+        from .contour_checks import check_contours
+        check_contours(elements)
         make_layers = _layers if layer_builder is None else layer_builder
         options = dict(layer_count=layer_count) if layer_count else {}
         layer_cache = make_layers(elements, chord, re, yplus, ratio, thickness, surface_size,

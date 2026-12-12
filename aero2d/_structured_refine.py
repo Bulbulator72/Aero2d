@@ -20,36 +20,16 @@ def _key(a, b):
 def _stable_mesh(nodes, cells, wall, far, elements):
     """Build connectivity, with local polygon moments for thin wall cells."""
     from .rans_mesh import _connectivity
-    from scipy.spatial import cKDTree
 
     nodes = np.asarray(nodes, dtype=float)
     cells = np.asarray(cells, dtype=np.int64)
     if cells.ndim != 2 or cells.shape[1] != 4 or not len(cells):
         raise ValueError("Structured: нужны четырёхугольные ячейки")
     points = nodes[cells]
-    area = _validate_polygons(points, "структурированные блоки")
+    _validate_polygons(points, "структурированные блоки")
     if not wall or not far:
         raise ValueError("Structured: потеряны стенки или внешняя граница")
-    wall_nodes = np.unique(np.asarray(list(wall), dtype=np.int64))
-    origin = nodes[wall_nodes].mean(axis=0)
-    mesh = _connectivity(nodes - origin, cells.tolist(), wall, far, elements)
-    local = points - points[:, :1]
-    following = np.roll(local, -1, axis=1)
-    cr = local[..., 0] * following[..., 1] - local[..., 1] * following[..., 0]
-    mesh.centroid = points[:, 0] + ((local + following) * cr[..., None]).sum(axis=1) / (6 * area[:, None])
-    mesh.volume = area
-    mesh.nodes = nodes.copy()
-    pa, pb = nodes[mesh.face_nodes[:, 0]], nodes[mesh.face_nodes[:, 1]]
-    tangent = pb - pa
-    mesh.face_area = np.linalg.norm(tangent, axis=1)
-    if np.any(mesh.face_area <= 0):
-        raise ValueError("Structured: вырожденная грань")
-    mesh.face_normal = np.column_stack((tangent[:, 1], -tangent[:, 0])) / mesh.face_area[:, None]
-    mesh.face_center = pa + .5 * tangent
-    wf = np.flatnonzero(mesh.face_tag == 1)
-    sub = np.linspace(0., 1., 9)
-    samples = (pa[wf, None] - origin + sub[None, :, None] * tangent[wf, None]).reshape(-1, 2)
-    mesh.wall_dist = cKDTree(samples).query(mesh.centroid - origin)[0]
+    mesh = _connectivity(nodes.copy(), cells.tolist(), wall, far, elements)
     if not all(np.isfinite(v).all() for v in (mesh.centroid, mesh.volume, mesh.face_normal, mesh.wall_dist)):
         raise ValueError("Structured: некорректная геометрия блоков")
     return mesh

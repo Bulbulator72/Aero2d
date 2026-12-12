@@ -304,6 +304,8 @@ def build_single_icem(airfoil, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     from aero2d.cblock import c_block, _closed_wall_needed
     from aero2d._structured_layers import _grid_from_cells
     from aero2d._structured_refine import _stable_mesh, finalize_blocks
+    from .contour_checks import check_contours
+    check_contours([airfoil])
     Pwall = np.column_stack((airfoil.x, airfoil.y))
     if np.linalg.norm(Pwall[0] - Pwall[-1]) < 1e-12:
         Pwall = Pwall[:-1]

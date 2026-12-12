@@ -352,6 +352,7 @@ class App(tk.Tk):
         rm = tk.Menu(mb, tearoff=0)
         rm.add_command(label="Добавить углы к выбранному расчёту…", command=self.add_rans_angles)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
+        rm.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
         rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
         rm.add_command(label="Переименовать расчёт…", command=self.rename_result)
@@ -481,6 +482,7 @@ class App(tk.Tk):
         self.table.bind("<F2>", lambda _: self.rename_result())
         self.result_menu = tk.Menu(self.table, tearoff=0)
         self.result_menu.add_command(label="Добавить углы…", command=self.add_rans_angles)
+        self.result_menu.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
         self.result_menu.add_command(label="Переименовать расчёт…", command=self.rename_result)
         self.result_menu.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
         self.result_menu.add_command(label="Удалить расчёт…", command=self.delete_selected_results)
@@ -986,8 +988,8 @@ class App(tk.Tk):
             c = float(v)
         except ValueError:
             raise ValueError("Опорная хорда — число или «авто»") from None
-        if c <= 0:
-            raise ValueError("Опорная хорда должна быть > 0")
+        if not np.isfinite(c) or c <= 0:
+            raise ValueError("Опорная хорда должна быть конечной и больше нуля")
         return c
 
     def get_config(self):
@@ -1008,6 +1010,9 @@ class App(tk.Tk):
                 # O-блоки строятся по отрезкам файла с сохранением углов и торцов.
                 return els
             from .geometry import repanel
+            from .contour_checks import check_contours
+            # При перераспределении точек касание в исходных данных может исчезнуть.
+            check_contours(els)
             # не меньше точек, чем в файле (мелкие детали — ниша, кромки — не теряются)
             te = 1e-5 if rans else 2e-3        # RANS: торцы кромок сохраняются
             return [repanel(e, max(80, len(e.x) // 2 + 1), keep_frame=True, te_merge=te) for e in els]
@@ -1048,8 +1053,17 @@ class App(tk.Tk):
                            os.path.basename(self.mfile.get()) if src == "mfile" else "")
         try:
             af = self.get_config()
+            if isinstance(af, list):
+                from .contour_checks import check_contours
+                gap, pair = check_contours(af)
         except Exception as e:  # noqa: BLE001
             self.status.set(f"Профиль: {e}")
+            if src in ("mfile", "file"):
+                self.airfoil = None
+                ax = self.t_geo.ax
+                ax.clear()
+                ax.text(.5, .5, str(e), ha="center", va="center", transform=ax.transAxes, wrap=True)
+                self.t_geo.draw()
             return
         self.airfoil = af
         ax = self.t_geo.ax
@@ -1065,9 +1079,14 @@ class App(tk.Tk):
             ax.set_aspect("equal")
             ax.grid(alpha=0.3)
             ax.legend(fontsize=8)
-            ax.set_title(f"Многоэлементный профиль, элементов: {len(af)}")
-            ax.set_xlabel("x/c")
-            ax.set_ylabel("y/c")
+            caption = f"Элементов {len(af)}"
+            if pair is not None:
+                caption += f"  ·  минимальная щель {gap:.6g} между элементами {pair[0]+1} и {pair[1]+1}"
+            ax.set_title(caption)
+            ax.set_xlabel("x, ед. файла" if src == "mfile" else "x/c")
+            ax.set_ylabel("y, ед. файла" if src == "mfile" else "y/c")
+            if src == "mfile" and not self.__dict__.get("_rans_job_active"):
+                self.status.set(f"Профиль загружен. {caption}. Размеры в единицах файла.")
             self.t_geo.draw()
             return
         ax.plot(af.x, af.y, "-", color="#1f77b4", lw=1.5)
@@ -1187,6 +1206,9 @@ class App(tk.Tk):
             return
         try:
             af = self.get_config()
+            if isinstance(af, list):
+                from .contour_checks import check_contours
+                check_contours(af)
             mach, alphas, niter, re_, ncrit, xtr = self._params()
         except Exception as e:  # noqa: BLE001
             self._input_error(e)
@@ -1216,7 +1238,8 @@ class App(tk.Tk):
                 return
             mesh0 = self._mesh[1] if self._mesh and self._mesh[0] == sig else None
             rejected_preview = None
-            if mesh0 is not None and getattr(mopts, "ogrid", False) and not self._same_mesh_mode(mesh0, mopts):
+            if mesh0 is not None and (self.__dict__.get("_mesh_rejection") or
+                                      (getattr(mopts, "ogrid", False) and not self._same_mesh_mode(mesh0, mopts))):
                 rejected_preview = self.__dict__.get("_mesh_rejection")
                 mesh0 = None
             geo_sig = self._mesh_signature(af, re_[0], 0.0, None)     # профиль и Re — без настроек сетки
@@ -1701,7 +1724,7 @@ class App(tk.Tk):
         ax.grid(alpha=0.3)
         ax.set_xlabel(xl)
         ax.set_ylabel(yl)
-        if self.polars:
+        if self.polars and ax.get_legend_handles_labels()[0]:
             ax.legend(fontsize=8)
 
     def _series(self, ax, x, y, ok, color, label, linestyle="-"):
@@ -1779,9 +1802,12 @@ class App(tk.Tk):
             if len(k) == 0:
                 continue
             k = k[0]
+            if k >= len(p.cp_x) or k >= len(p.cp) or p.cp_x[k] is None or p.cp[k] is None:
+                # Сохранённое поле можно просматривать и без кривой Cp.
+                continue
             ax.plot(p.cp_x[k], p.cp[k], "-", color=COLORS[i % len(COLORS)], lw=1.3,
                     label=p.label + ("" if p.ok[k] else " (НЕ сошёлся)"))
-            if p.cp_inv:
+            if p.cp_inv is not None and k < len(p.cp_inv) and p.cp_inv[k] is not None:
                 ax.plot(p.cp_x[k], p.cp_inv[k], ":", color=COLORS[i % len(COLORS)], lw=1.0,
                         label="  то же без вязкости")
         if self.polars and self.polars[-1].mach > 0:
@@ -2833,7 +2859,11 @@ class App(tk.Tk):
             from .icem_quality import ICEMQualityError
             try:
                 from .rans import mesh_for
+                from .mesh_check import validate_rans_mesh
+                from .rans_mesh import Mesh
                 m = mesh_for(els, a_mid, re, chord, opts=opts)
+                if isinstance(m, Mesh):
+                    validate_rans_mesh(m)
                 self.q.put(("mesh_preview", request, m, re, chord))
             except ICEMQualityError as e:
                 m = getattr(e, "mesh", None)
@@ -2869,14 +2899,33 @@ class App(tk.Tk):
         else:
             self._set_mesh(request[1], mesh, re, chord, rejection)
 
+    @staticmethod
+    def _section_info(mesh, chord):
+        from .mesh_sections import mesh_sections
+
+        measured = mesh_sections(mesh, chord)
+        lines = []
+        gap = measured["gap"]
+        if gap:
+            i, j = gap["pair"]
+            lines.append(f"Щель {i+1}–{j+1} ({gap['length']/chord:.5g}c). "
+                         f"Интервалов {gap['count']}, макс. шаг {gap['largest']/chord:.3g}c.")
+        wake = measured["wake"]
+        if wake:
+            lines.append(f"За кромкой на 0,25c по x. На высоте ±0,05c интервалов {wake['count']}, "
+                         f"макс. шаг {wake['largest']/chord:.3g}c.")
+        return "".join("\n" + line for line in lines)
+
     def _set_mesh(self, sig, m, re, chord, rejection=None):
         from .rans_mesh import quality, cell_quality, quality_summary
         self._mesh = (sig, m)
         self._mesh_rejection = rejection
         q = quality(m)
         self._mesh_cq = cell_quality(m)
-        wc = m.face_cells[m.face_tag == 1, 0]
-        h1_over_c = float(np.median(2 * m.wall_dist[wc])) / chord
+        wall = m.face_tag == 1
+        wc = m.face_cells[wall, 0]
+        dn = np.einsum("ij,ij->i", m.face_center[wall] - m.centroid[wc], m.face_normal[wall])
+        h1_over_c = float(np.median(2 * dn)) / chord
         cf = 0.026 * re ** (-1 / 7)
         yp = h1_over_c * re * np.sqrt(cf / 2)
         # задние кромки — самые дальние по x узлы стенки каждого тела (вершины вееров)
@@ -2906,11 +2955,12 @@ class App(tk.Tk):
             st = 2
             verdict = "сетка не прошла проверку. Расчёт отключён"
         self.mesh_qsum.set(f"Итог: {verdict}")
-        self.mesh_qsum2.set(f"Ячеек {q['cells']:,} (четырёхугольников {q['quads']:,}), y⁺ ≈ {yp:.2f}"
+        self.mesh_qsum2.set(f"Ячеек {q['cells']:,} (четырёхугольников {q['quads']:,}), оценка y⁺ по высоте ≈ {yp:.2f}"
                             .replace(",", " ") + ("; вершины острых кромок (ЗК) в итог не входят"
                                                   if only_singular else ""))
         self._set_foreground(self.mesh_qsum_lbl, ["#1e7b34", "#9a5b00", "#b03a2e"][st])
         readiness = rejection if rejection else "Эта сетка будет использована в расчёте RANS."
+        sections = "" if rejection else self._section_info(m, chord)
         layers = self._wall_layer_info(m, chord)
         detail = ""
         if getattr(m, "ogrid", False):
@@ -2940,7 +2990,8 @@ class App(tk.Tk):
             f"Построение: {getattr(m, 'generator', 'gmsh')}.\n"
             f"Опорная хорда c = {chord:.8g} (в координатах профиля).\n"
             f"Граней на стенках: {q['wall_faces']}. Высота первой ячейки ≈ {h1_over_c:.2e} c, оценка y⁺ ≈ {yp:.2f} "
-            f"(по Cf пластины). {readiness}" + (f"\n{layers}" if layers else "") + self._structured_block_info(m) + detail +
+            f"(по полной высоте и Cf пластины). {readiness}" + sections +
+            (f"\n{layers}" if layers else "") + self._structured_block_info(m) + detail +
             ("\n⚠ y⁺ > 2: для модели SA без пристеночных функций слой у стенки грубоват." if yp > 2 else "") +
             ("\n⚠ Резкий скачок размеров соседних ячеек (> 300): возможен развал счёта — уменьшите "
              "«рост ячеек внешней области» или «ячейки у стенок и в щелях»." if q["vol_ratio_max"] > 300 else ""))
@@ -4275,6 +4326,69 @@ class App(tk.Tk):
             return next((p for p in self.polars if p.label == self.fl_polar.get()), None)
         selected = self._selected_results()
         return selected[0] if len(selected) == 1 else None
+
+    def show_wall_yplus(self):
+        """Статистика по сохранённым полям на всех углах одной поляры."""
+        from .wall_yplus import yplus_summary
+
+        title = "y⁺ по полю RANS"
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        if p is None or p.method != "rans":
+            messagebox.showinfo(title, "Выберите расчёт RANS в таблице, на вкладке «Невязки» "
+                                "или «Поле течения».", parent=self)
+            return
+        headers = ("α, °", "Элемент", "Граней", "Медиана", "P95", "Макс. y⁺", "x макс.", "y макс.", "Статус")
+        rows = []
+        errors = []
+        for i, angle in enumerate(p.alpha):
+            status = core.rans_point_status(p, i) or ("Принято" if p.ok[i] else "Не принято")
+            try:
+                values = yplus_summary(p, i)
+            except ValueError as exc:
+                values = []
+                errors.append(f"α = {angle:g}°. {exc}")
+            for v in values:
+                rows.append((f"{angle:g}", str(v["body"] + 1), str(v["count"]), f"{v['median']:.4g}",
+                             f"{v['p95']:.4g}", f"{v['max']:.4g}", f"{v['x']:.7g}", f"{v['y']:.7g}", status))
+            if not values:
+                rows.append((f"{angle:g}", "—", "—", "—", "—", "—", "—", "—", "Нет данных"))
+        if not any(row[1] != "—" for row in rows):
+            messagebox.showinfo(title, errors[0] if errors else "В поляре нет сохранённых полей.", parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        ttk.Label(frame, text=p.label, wraplength=800).grid(row=0, column=0, sticky="w")
+        info = ("y⁺ рассчитан по трению на стенке и расстоянию до центра первой ячейки. "
+                "У 95 % граней y⁺ не превышает P95. Координаты максимума даны в единицах геометрии.")
+        if errors:
+            info += f"\nНе обработано углов — {len(errors)}. {errors[0]}"
+        ttk.Label(frame, text=info, wraplength=800).grid(row=1, column=0, sticky="w", pady=6)
+        table = ttk.Treeview(frame, columns=headers, show="headings", height=min(18, len(rows)))
+        for key, width in zip(headers, (62, 76, 72, 90, 75, 86, 100, 100, 160)):
+            table.heading(key, text=key)
+            table.column(key, width=width, anchor="center")
+        for row in rows:
+            table.insert("", "end", values=row)
+        table.grid(row=2, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+        scroll.grid(row=2, column=1, sticky="ns")
+        table.configure(yscrollcommand=scroll.set)
+
+        def copy_table():
+            self.clipboard_clear()
+            self.clipboard_append("\n".join("\t".join(row) for row in (headers, *rows)))
+
+        ttk.Button(frame, text="Копировать таблицу", command=copy_table).grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(frame, text="Закрыть", command=win.destroy).grid(row=3, column=0, sticky="e", pady=(8, 0))
+        win.bind("<Escape>", lambda _: win.destroy())
 
     def show_result_mesh_options(self):
         if self.nb.select() == str(self.t_res_frame):

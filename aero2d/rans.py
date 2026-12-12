@@ -644,8 +644,11 @@ class RansSolver:
 
     # ------------------------------------------------------------------
     def _setup(self):
+        from .mesh_check import validate_rans_mesh
+
         jnp = self.jnp
         m = self.m
+        validate_rans_mesh(m)
         nc = m.n_cells
         self.nc = nc
         fi = np.where(m.face_tag == 0)[0]
@@ -700,6 +703,9 @@ class RansSolver:
         self.Minv = np.stack([np.stack([Myy / det, -Mxy / det], -1), np.stack([-Mxy / det, Mxx / det], -1)], -2)
         self.w_i, self.w_w = w_i, ww
         self.vol = m.volume
+        # На старых .a2d в mesh.wall_dist сохранялась оценка по девяти точкам.
+        # Расстояние, направление и номер тела получаем из одной проекции.
+        m.wall_dist, gd, self._wall_q, self._wall_b = wall_direction(m, nearest=True)
         self.wall_d = np.maximum(m.wall_dist, 1e-12)
         # в JAX
         J = lambda a: jnp.asarray(a)
@@ -727,7 +733,6 @@ class RansSolver:
         self._res_jit = None
         # направление от стенки ∇d (для H_L модели перехода): точная ближайшая точка на
         # отрезках стенки. Нормальная скорость в слое ~U/√Re_x — направление нужно точно.
-        dex, gd, self._wall_q, self._wall_b = wall_direction(self.m, nearest=True)
         self.J["gd"] = jnp.asarray(gd)
         # зона ограничителя у задних кромок: ячейки ближе limiter_te_radius·хорды к
         # самой задней (по x) точке стенки каждого тела
@@ -753,7 +758,7 @@ class RansSolver:
             cells_te, faces_l, faces_r, walls_te,
             local_te[L[faces_l]], local_te[R[faces_r]], local_te[cw[walls_te]],
         ))
-        self.J["wd_ex"] = jnp.asarray(dex)
+        self.J["wd_ex"] = jnp.asarray(m.wall_dist)
         self.J["trip"] = jnp.zeros(nc, bool)
         self.J["prod"] = jnp.ones(nc)
 
@@ -1787,7 +1792,7 @@ class RansSolver:
         self.alpha_rad = np.radians(alpha)
         if Q0 is None:
             # у стенки — затухание скорости (мягкий старт)
-            f = np.clip(self.wall_d / 0.02, 0, 1)[:, None]
+            f = np.clip(self.wall_d / (0.02 * self.chord), 0, 1)[:, None]
             w0 = np.tile(winf, (self.nc, 1)); w0[:, 1:3] *= f
             Q = np.asarray(self.cons(jnp.asarray(w0)))
         else:
@@ -1823,7 +1828,7 @@ class RansSolver:
         # при этом угле (не зависит от того, откуда начат расчёт: поляра и отдельная
         # точка сходятся до одного и того же уровня)
         w_fs = np.tile(winf, (self.nc, 1))
-        w_fs[:, 1:3] *= np.clip(self.wall_d / 0.02, 0, 1)[:, None]
+        w_fs[:, 1:3] *= np.clip(self.wall_d / (0.02 * self.chord), 0, 1)[:, None]
         R_fs = np.asarray(F_["res2f"](self.cons(jnp.asarray(w_fs)), winf_j, jnp.asarray(0.0)))
         rfs_eq = np.sqrt(np.mean((R_fs / self.vol[:, None]) ** 2, 0))
         self._eq_w = self._eq_weights(rfs_eq)
@@ -2731,23 +2736,13 @@ def ncrit_from_tu(tu_percent):
 def wall_direction(mesh, k=6, nearest=False):
     """Точное расстояние до стенки (до ближайшей точки на отрезках) и единичный вектор
     ∇d в центрах ячеек; nearest=True — ещё ближайшая точка стенки (nc,2) и номер тела."""
-    from scipy.spatial import cKDTree
-    wf = np.where(mesh.face_tag == 1)[0]
-    pa = mesh.nodes[mesh.face_nodes[wf, 0]]
-    pb = mesh.nodes[mesh.face_nodes[wf, 1]]
-    c = mesh.centroid
-    _, cand = cKDTree(0.5 * (pa + pb)).query(c, k=min(k, len(wf)))
-    t = pb[cand] - pa[cand]                                    # (nc,k,2)
-    s_ = np.clip(np.sum((c[:, None, :] - pa[cand]) * t, 2) / np.maximum(np.sum(t * t, 2), 1e-300), 0, 1)
-    q = pa[cand] + s_[:, :, None] * t
-    r = c[:, None, :] - q
-    dd = np.hypot(r[:, :, 0], r[:, :, 1])
-    j = np.argmin(dd, 1)
-    i = np.arange(len(c))
-    d = dd[i, j]
-    g = r[i, j] / np.maximum(d, 1e-300)[:, None]
+    from .wall_distance import nearest_segments
+    wf = np.flatnonzero(mesh.face_tag == 1)
+    pa, pb = mesh.nodes[mesh.face_nodes[wf].T]
+    d, delta, face = nearest_segments(mesh.centroid, pa, pb, k=k)
+    g = delta / np.maximum(d, 1e-300)[:, None]
     if nearest:
-        return d, g, q[i, j], mesh.face_body[wf][cand[i, j]]
+        return d, g, mesh.centroid - delta, mesh.face_body[wf[face]]
     return d, g
 
 
@@ -2758,7 +2753,7 @@ def wake_lines(elements, alpha, re, chord=1.0, length=0.6):
         return None
     try:
         from .mviscous import MultiViscousSolver
-        ms = MultiViscousSolver(elements, re)
+        ms = MultiViscousSolver(elements, re, chord=chord)
         ms._alpha = float(alpha)
         wk = ms._wakes(ms.mp.gamma(ms._alpha))
         xe = max(float(e.x.max()) for e in elements) + length * chord
@@ -2801,6 +2796,8 @@ def mesh_for(elements, alpha, re, chord=1.0, fine=False, opts=None):
         raise ValueError("O-grid с механизацией: оставьте «точек на сторону» равным 0. "
                          "Размер ячеек меняется в поле «ячейки у стенок и в щелях».")
     if o.n_surface and o.n_surface > 10:
+        from .contour_checks import check_contours
+        check_contours(elements)
         cmax = max(float(np.ptp(e.x)) for e in elements)
         els = [repanel(e, max(20, int(round(o.n_surface * float(np.ptp(e.x)) / cmax))), keep_frame=True)
                for e in elements]
@@ -2821,7 +2818,10 @@ def mesh_for(elements, alpha, re, chord=1.0, fine=False, opts=None):
     # рост треугольников: у одного профиля 0,12 — NACA 0012 (α 10°, TMR) Cdp 0,00597 при эталоне
     # 0,00612 (с 0,25 — 0,00487: недобор от разрешения у носка и в корме); ячеек +30 %, итераций ×2.
     # С механизацией пока 0,25 (мелкая сетка на ней не проверена)
-    kw = dict(yplus=o.yplus, ratio=o.ratio, bl_thickness=(o.bl_thickness or None), far_radius=o.far_radius,
+    # MeshOptions stores fractions of the reference chord. The meshers take
+    # the layer thickness and the near-wall size in geometry coordinates.
+    thickness = o.bl_thickness * chord if o.bl_thickness else None
+    kw = dict(yplus=o.yplus, ratio=o.ratio, bl_thickness=thickness, far_radius=o.far_radius,
               far_size=o.far_size, slot_size=near * chord, growth=o.growth or (0.25 if multi else 0.12),
               wake_block=(o.wake_length if o.wake_refine else 0.0), cblock=getattr(o, "cblock", True),
               upper_refine_height=o.upper_refine_height, upper_refine_size=o.upper_refine_size)

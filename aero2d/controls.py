@@ -71,10 +71,13 @@ def _join_side(xs, ys, h, deg, upper):
     # сжатая сторона: ищем пересечение неподвижной и повёрнутой обшивок
     P = np.column_stack([fx, fy])
     Q = np.column_stack([rx, ry])
+    # На тонком профиле обе пересекающиеся панели могут примыкать
+    # прямо к оси. Соединение их дугой оставило бы петлю на обшивке.
+    compressed = deg < 0 if upper else deg > 0
     for i in range(len(P) - 2, max(len(P) - 60, -1), -1):
         for j in range(0, min(len(Q) - 1, 60)):
             r = _seg_intersection(P[i], P[i + 1], Q[j], Q[j + 1])
-            if r is not None and (i < len(P) - 2 or j > 0):
+            if r is not None and (compressed or i < len(P) - 2 or j > 0):
                 pt = P[i] + r[0] * (P[i + 1] - P[i])
                 return np.concatenate([fx[:i + 1], [pt[0]], rx[j + 1:]]), \
                     np.concatenate([fy[:i + 1], [pt[1]], ry[j + 1:]])

@@ -241,16 +241,30 @@ def Joukowski(eps=0.1, delta=0.0, c=1.0) -> KarmanTrefftz:
 # ---------------------------------------------------------------------------
 # Подготовка произвольного контура (из файла) к расчёту
 # ---------------------------------------------------------------------------
+def _lednicer_split(x, y):
+    """Две поверхности от носка к торцу. Проверяем переход между ними в масштабе хорды."""
+    if len(x) < 4:
+        return None
+    steps = np.hypot(np.diff(x), np.diff(y))
+    k = int(steps.argmax()) + 1
+    chord = steps[k - 1]
+    if (2 <= k <= len(x) - 2 and chord > 0.5 * max(np.ptp(x), np.ptp(y))
+            and np.hypot(x[0] - x[k], y[0] - y[k]) < 0.01 * chord
+            and np.hypot(x[k - 1] - x[-1], y[k - 1] - y[-1]) < 0.1 * chord):
+        return k
+    return None
+
+
 def normalize(af: Airfoil) -> Airfoil:
     """Приводит контур к соглашению пакета: обход задняя кромка → верх →
     передняя кромка → низ → задняя кромка, хорда 1, передняя кромка в (0,0)."""
     x, y = np.asarray(af.x, float), np.asarray(af.y, float)
     # формат Lednicer: две половины, каждая от передней к задней кромке
-    if x[0] < 0.5 and np.any(np.diff(x) < -0.5):
-        k = int(np.argmax(np.diff(x) < -0.5)) + 1
-        up, lo = slice(0, k), slice(k, None)
-        x = np.concatenate([x[up][::-1], x[lo][1:] if np.isclose(x[lo][0], x[up][0]) else x[lo]])
-        y = np.concatenate([af.y[up][::-1], af.y[lo][1:] if np.isclose(af.x[lo][0], af.x[up][0]) else af.y[lo]])
+    k = _lednicer_split(x, y)
+    if k is not None:
+        start = k + 1 if x[0] == x[k] and y[0] == y[k] else k
+        x = np.concatenate([x[:k][::-1], x[start:]])
+        y = np.concatenate([y[:k][::-1], y[start:]])
     # уже нормированные данные (типичные файлы профилей) не трогаем: иначе
     # у профилей с кривизной поворот на угол «геометрической» хорды сдвинет
     # отсчёт угла атаки относительно справочных данных
@@ -331,8 +345,11 @@ def repanel(af: Airfoil, n_side: int = 100, spacing: str = "cosine", keep_frame:
     Изломы контура (поворот больше corner_angle градусов: углы ниши, острый
     носок) сохраняются: сплайн разрезается в них, точка излома остаётся узлом."""
     x, y = np.asarray(af.x, float), np.asarray(af.y, float)
-    keep = np.concatenate([[True], np.hypot(np.diff(x), np.diff(y)) > 1e-10])
+    scale = max(float(np.ptp(x)), float(np.ptp(y)))
+    keep = np.r_[True, np.hypot(np.diff(x), np.diff(y)) > 1e-10 * scale]
     x, y = x[keep], y[keep]
+    if len(x) < 3 or not np.isfinite(scale):
+        raise ValueError("Для перераспределения точек нужен невырожденный контур.")
     s = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
     cuts = _corners(x, y, corner_angle) if corner_angle else np.array([], int)
     # углы торца тупой задней кромки (в 0,5 % хорды от концевых точек контура) не
@@ -364,21 +381,44 @@ def repanel(af: Airfoil, n_side: int = 100, spacing: str = "cosine", keep_frame:
     # сдвигаются следом с затуханием (перенос одного узла давал рядом панели,
     # различающиеся по длине в десятки раз, — пограничный слой на них не сходился)
     m = 6
-    fixed = set()
-    for sc in s[cuts]:
-        k = int(np.argmin(np.abs(st[1:-1] - sc))) + 1
-        d = sc - st[k]
-        for j in range(-m, m + 1):
-            i = k + j
-            if 0 < i < len(st) - 1 and i not in fixed:
-                st[i] += d * (1.0 - abs(j) / (m + 1))
-        st[k] = sc
-        fixed.add(k)
-    st = np.sort(st)
+    # Косинусный шаг у торца бывает меньше сдвига соседнего угла.
+    # Не даём узлу выйти за конец сплайна или перескочить через уже
+    # закреплённый излом. Иначе после сортировки на кромке возникает петля.
+    if len(cuts) > len(st) - 2:
+        raise ValueError("Для сохранения изломов увеличьте число точек на сторону.")
+    fixed = 0
+    for i, sc in enumerate(s[cuts]):
+        last = len(st) - 1 - (len(cuts) - i)
+        k = fixed + 1 + int(np.argmin(np.abs(st[fixed+1:last+1] - sc)))
+        lo = max(fixed, k - m - 1)
+        hi = min(len(st) - 1, k + m + 1)
+        while hi < len(st) - 1 and st[hi] <= sc:
+            hi += 1
+        span = np.arange(lo, hi + 1)
+        moved = st[span] + (sc - st[k]) * np.maximum(0., 1 - np.abs(span - k) / (m + 1))
+        moved[0], moved[-1], moved[k - lo] = st[lo], st[hi], sc
+        if np.any(np.diff(moved) <= 0):
+            moved = np.interp(st[span], st[[lo, k, hi]], [st[lo], sc, st[hi]])
+        st[span] = moved
+        fixed = k
     xo, yo = sp(st)
+    # При заострённой кромке кубический сплайн иногда меняет стороны
+    # местами на долях процента хорды. В таком случае пересчитываем
+    # только крайние участки по исходной ломаной, сохраняя изломы.
+    if keep_frame and np.hypot(x[0]-x[-1], y[0]-y[-1]) <= 1e-10 * scale:
+        from .contour_checks import check_contours
+        try:
+            check_contours([Airfoil(xo, yo, af.name)])
+        except ValueError:
+            check_contours([af])
+            end_mask = np.minimum(st, s[-1] - st) <= near_end
+            xo[end_mask] = np.interp(st[end_mask], s, x)
+            yo[end_mask] = np.interp(st[end_mask], s, y)
+            check_contours([Airfoil(xo, yo, af.name)])
     out = Airfoil(xo, yo, af.name)
     if keep_frame:            # элементы механизации: без нормировки и поворота
-        area = 0.5 * np.sum(out.x[:-1] * out.y[1:] - out.x[1:] * out.y[:-1])
+        dx, dy = xo - xo[0], yo - yo[0]
+        area = 0.5 * np.sum(dx[:-1] * dy[1:] - dx[1:] * dy[:-1])
         if area < 0:
             out = Airfoil(out.x[::-1].copy(), out.y[::-1].copy(), af.name)
     else:
@@ -425,25 +465,69 @@ def smooth_airfoil(af: Airfoil, strength: float = 1.0) -> Airfoil:
     return Airfoil(xx, yy, af.name)
 
 
+def _coordinate_lines(path):
+    """Числовые строки с номерами. Пустые строки и подписи разделяют контуры."""
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        for number, line in enumerate(f, 1):
+            text = line.partition("#")[0].partition("!")[0].strip()
+            parts = text.split()
+            if ";" in text:
+                parts = text.replace(",", ".").split(";")
+            elif ("," in text and len(parts) == 2 and "." not in text
+                  and not parts[0].endswith(",") and not parts[1].startswith(",")):
+                parts = [s.replace(",", ".") for s in parts]
+            elif "," in text:
+                parts = text.replace(",", " ").split()
+            # Заголовки «63-415» и «2412 AIRFOIL» встречаются в файлах Selig.
+            if not parts or (number == 1 and (
+                    (len(parts) == 1 and all(s.isdigit() for s in text.split("-")))
+                    or (len(parts) > 1 and parts[0].isdigit() and parts[1].isalpha()
+                        and parts[1].lower() not in ("nan", "inf", "infinity")))):
+                yield number, text, None
+                continue
+            # В файлах MSES встречаются числа с показателем Fortran D.
+            parts = [s.replace("D", "E").replace("d", "e") for s in parts[:4]]
+            try:
+                x = float(parts[0])
+            except ValueError:
+                # Заголовок тоже может начинаться с цифры, например 30P30N.
+                token = parts[0].strip()
+                if token.lstrip("+-.")[:1].isdigit() and not token.strip("0123456789.+-Ee"):
+                    raise ValueError(f"Строка {number}. Ошибка в координате X.") from None
+                yield number, text, None
+                continue
+            try:
+                y = float(parts[1])
+            except (ValueError, IndexError):
+                raise ValueError(f"Строка {number}. Ожидается пара чисел X Y.") from None
+            if not np.isfinite(x) or not np.isfinite(y):
+                raise ValueError(f"Строка {number}. Координаты X и Y должны быть конечными числами.")
+            try:
+                extra = tuple(map(float, parts[2:]))
+            except ValueError:
+                extra = ()  # подпись после координат
+            yield number, text, (x, y, *extra)
+
+
 def read_airfoil_coordinates(path: str) -> Airfoil:
     """Читает исходные точки из файла Selig или Lednicer."""
     rows, name = [], None
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            parts = ln.replace(",", " ").split()
-            try:
-                v = [float(p) for p in parts[:2]]
-                if len(v) == 2:
-                    rows.append(v)
-                    continue
-            except ValueError:
-                pass
-            if name is None and ln.strip():
-                name = ln.strip()
-    pts = np.array(rows)
-    # строка Lednicer «число точек верх / низ» (значения > 1)
-    if len(pts) and pts[0, 0] > 1.5 and pts[0, 1] > 1.5:
-        pts = pts[1:]
+    for number, text, values in _coordinate_lines(path):
+        if values is not None:
+            if not rows:
+                first = number
+            rows.append(values[:2])
+        elif text and name is None:
+            name = text
+    pts = np.asarray(rows, dtype=float).reshape(-1, 2)
+    # Счётчики Lednicer подтверждаются двумя поверхностями. В файле Selig
+    # первая точка сама может иметь целые положительные координаты в мм.
+    if rows and all(v >= 2 and v.is_integer() for v in rows[0]):
+        k = _lednicer_split(*pts[1:].T)
+        if k is not None:
+            if rows[0] != (k, len(rows) - 1 - k):
+                raise ValueError(f"Строка {first}. Число точек Lednicer не совпадает с контурами в файле.")
+            pts = pts[1:]
     if len(pts) < 10:
         raise ValueError("В файле слишком мало точек контура")
     return Airfoil(pts[:, 0], pts[:, 1], name or "airfoil")

@@ -202,29 +202,7 @@ def subdivide_to_quads(seed, elements=None, *, wall_ratio=None):
     if np.any(np.abs(area_by_parent - areas) > np.maximum(5e-11 * areas, area_roundoff)):
         raise ValueError("All-quad: при разбиении изменилась площадь исходных ячеек")
 
-    # The legacy connector evaluates polygon moments in absolute coordinates.
-    # Re-centre its temporary geometry and finally replace cell moments with
-    # local polygon moments: tiny BL volumes must not inherit cancellation of
-    # large nearly equal products merely because the profile is translated.
-    wall_nodes = np.unique(np.asarray(list(wall), dtype=np.int64))
-    origin = new_nodes[wall_nodes].mean(axis=0)
-    result = _connectivity(new_nodes - origin, child_cells.tolist(), wall, far, elements)
-    local = child_points - child_points[:, :1, :]
-    following = np.roll(local, -1, axis=1)
-    cr = _cross(local, following)
-    result.centroid = child_points[:, 0, :] + ((local + following) * cr[..., None]).sum(axis=1) / (6 * child_areas[:, None])
-    result.volume = child_areas
-    result.nodes = new_nodes
-    pa, pb = new_nodes[result.face_nodes[:, 0]], new_nodes[result.face_nodes[:, 1]]
-    tangent = pb - pa
-    result.face_area = np.linalg.norm(tangent, axis=1)
-    result.face_center = pa + .5 * tangent
-    result.face_normal = np.column_stack((tangent[:, 1], -tangent[:, 0])) / result.face_area[:, None]
-    from scipy.spatial import cKDTree
-    wf = np.flatnonzero(result.face_tag == 1)
-    sub = np.linspace(0., 1., 9)
-    wp = (pa[wf, None, :] - origin + sub[None, :, None] * tangent[wf, None, :]).reshape(-1, 2)
-    result.wall_dist = cKDTree(wp).query(result.centroid - origin)[0]
+    result = _connectivity(new_nodes, child_cells.tolist(), wall, far, elements)
     if (not np.isfinite(result.centroid).all() or not np.isfinite(result.volume).all()
             or np.any(result.volume <= 0) or not np.isfinite(result.wall_dist).all()
             or not np.isfinite(result.face_normal).all() or np.any(result.face_area <= 0)):

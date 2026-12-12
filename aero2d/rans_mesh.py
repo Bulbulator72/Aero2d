@@ -166,6 +166,7 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
     """elements — список Airfoil (обход: ЗК → верх → носок → низ → ЗК), в общей
     системе координат; Re — по хорде chord. Первый шаг у стенки — по оценке
     y⁺ = yplus для турбулентной пластины (Cf ≈ 0,026 Re^(−1/7)).
+    bl_thickness и slot_size заданы в единицах координат профиля.
     wakes — список ломаных (x, y) линий следа для сгущения; wake_block — длина блока
     четырёхугольников вдоль следа, хорд (0 — без него: короткий разрез у кромки).
     wake_half_width — полуширина полосы вокруг линий следа во внешней области С-блока, хорд.
@@ -264,17 +265,12 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
         cf = 0.026 * re ** (-1 / 7)
         m.all_quad_requested_h0 = yplus * chord / (re * np.sqrt(cf / 2))
         return m
+    from .contour_checks import check_contours
+    min_gap, _ = check_contours(elements)
     import gmsh
     cf = 0.026 * re ** (-1 / 7)
     h0 = yplus * chord / (re * np.sqrt(cf / 2))
-    # толщина слоя четырёхугольников: не больше трети наименьшей щели
-    gaps = []
-    for i in range(len(elements)):
-        for j in range(i + 1, len(elements)):
-            a, b = elements[i], elements[j]
-            d = np.hypot(a.x[:, None] - b.x[None, :], a.y[:, None] - b.y[None, :]).min()
-            gaps.append(d)
-    min_gap = min(gaps) if gaps else np.inf
+    # Для автоматического слоя используем зазор между отрезками стенок.
     if layer_count:
         if cblock:
             bl_thickness = min(target_thickness, 0.3 * min_gap)
@@ -488,23 +484,29 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
 
 
 def _connectivity(nodes, cells, wall_edges, far_edges, elements):
-    # ориентация против часовой стрелки
-    cells2 = []
-    cen = np.zeros((len(cells), 2))
-    vol = np.zeros(len(cells))
-    for k, c in enumerate(cells):
-        p = nodes[c]
-        a = 0.5 * np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1])
-        if a < 0:
-            c = c[::-1]
-            p = p[::-1]
-            a = -a
-        cells2.append(c)
-        # центр масс многоугольника
-        cr = p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1]
-        cen[k] = [np.sum((p[:, 0] + np.roll(p[:, 0], -1)) * cr), np.sum((p[:, 1] + np.roll(p[:, 1], -1)) * cr)]
-        cen[k] /= 6 * a
-        vol[k] = a
+    # Считаем моменты в локальной системе каждой ячейки. В глобальных
+    # координатах разность больших произведений теряет точность в тонком слое.
+    nodes = np.asarray(nodes, dtype=float)
+    cells2 = list(cells)
+    cen = np.empty((len(cells), 2))
+    vol = np.empty(len(cells))
+    sizes = np.fromiter(map(len, cells), dtype=int, count=len(cells))
+    for size in np.unique(sizes):
+        group = np.flatnonzero(sizes == size)
+        for start in range(0, len(group), 32768):
+            ids = group[start:start + 32768]
+            points = nodes[np.asarray([cells[i] for i in ids], dtype=int)]
+            local = points - points[:, :1]
+            following = np.roll(local, -1, axis=1)
+            cr = local[..., 0] * following[..., 1] - local[..., 1] * following[..., 0]
+            area = .5 * cr.sum(axis=1)
+            invalid = np.flatnonzero(~np.isfinite(area) | (area == 0))
+            if len(invalid):
+                raise ValueError(f"Сетка: недопустимая площадь ячейки {ids[invalid[0]] + 1}.")
+            for i in ids[area < 0]:
+                cells2[i] = cells[i][::-1]
+            cen[ids] = points[:, 0] + ((local + following) * cr[..., None]).sum(axis=1) / (6 * area[:, None])
+            vol[ids] = np.abs(area)
     edges = {}
     for k, c in enumerate(cells2):
         n = len(c)
@@ -535,14 +537,13 @@ def _connectivity(nodes, cells, wall_edges, far_edges, elements):
     pa, pb = nodes[fn[:, 0]], nodes[fn[:, 1]]
     t = pb - pa
     area = np.hypot(t[:, 0], t[:, 1])
-    normal = np.column_stack([t[:, 1], -t[:, 0]]) / area[:, None]     # наружу из левой ячейки
-    fcen = 0.5 * (pa + pb)
-    # расстояние до стенки — до отрезков стенок
-    from scipy.spatial import cKDTree
-    wf = np.where(tag == 1)[0]
-    sub = np.linspace(0, 1, 9)
-    wp = (pa[wf, None, :] + sub[None, :, None] * t[wf, None, :]).reshape(-1, 2)
-    d, _ = cKDTree(wp).query(cen)
+    if np.any(area <= 0):
+        raise ValueError("Сетка: обнаружена грань нулевой длины.")
+    normal = np.column_stack([t[:, 1], -t[:, 0]]) / area[:, None]
+    fcen = pa + .5 * t
+    from .wall_distance import segment_distances
+    wf = tag == 1
+    d = segment_distances(cen, pa[wf], pb[wf])
     return Mesh(nodes, cells2, cen, vol, fc, fn, normal, area, fcen, tag, body, d)
 
 

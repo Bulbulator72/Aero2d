@@ -11,6 +11,16 @@ from aero2d.rans_mesh import MeshOptions
 from tests.test_icem_gui import controls
 
 
+def test_growth_cap_handles_long_thin_wakes_without_overflow():
+    from aero2d.cblock import _limited_growth
+
+    cols = np.arange(1, 10001)
+    with np.errstate(over="raise"):
+        heights = _limited_growth(1e-5, 1.8, cols, .002)
+    np.testing.assert_array_equal(heights[:100], np.minimum(1e-5 * 1.8**cols[:100], .002))
+    assert np.all(heights[100:] == .002)
+
+
 def test_width_is_only_active_for_cblock_wake_refinement():
     app = controls(True)
     assert app.mesh_opts().wake_half_width == 0.0

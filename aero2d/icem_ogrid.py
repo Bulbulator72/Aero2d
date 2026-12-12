@@ -52,6 +52,8 @@ def build_ogrid_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
         raise ValueError('C-grid по статье: нужны основной профиль и отдельный закрылок.')
     if reference_layout and layer_count:
         raise ValueError('C-grid по статье: число пристеночных рядов подбирается автоматически.')
+    from .contour_checks import check_contours
+    check_contours(elements)
     first_height = None
     layer_re, layer_yplus = re, yplus
     if reference_layout:
