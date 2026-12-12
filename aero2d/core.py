@@ -634,7 +634,7 @@ def sst_inlet_description(options, reynolds):
 def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 250,
              name: str | None = None, chord=None, mesh=None, mesh_opts=None, conv=None,
              control=None, workers: int = 1, init=None, rref=None, solver_opts=None,
-             coarse_start="auto", seeds=None, *, hinges=None, checkpoint=None) -> Polar:
+             coarse_start="auto", seeds=None, *, hinges=None, checkpoint=None, refine_hook=None) -> Polar:
     """RANS (Навье–Стокс + Спаларт–Аллмарас, полностью турбулентный) для профиля
     или механизации (список элементов). Медленно, но описывает отрыв и слияние
     следов в щелях — для Cl_max механизации. callback(text, fraction) -> True для остановки.
@@ -843,6 +843,8 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
         checkpoint(polar_from_results([i], [result]))
 
     delivery = {"checkpoint": save_point} if checkpoint is not None else {}
+    if refine_hook is not None:
+        delivery["refine_hook"] = refine_hook
     res, mesh = rans_polar(elements, alphas, re, mach=mach, chord=chord, callback=cb, max_iter=max_iter,
                            mesh=mesh, conv=conv, control=control, workers=workers, init=init, rref=rref,
                            solver_opts=solver_opts, mesh_opts=mesh_opts, coarse_start=coarse_start,

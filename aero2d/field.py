@@ -50,9 +50,41 @@ def _grid(box, n):
     return np.meshgrid(xs, ys)
 
 
-def compute_field(ctx: dict, k: int, box=None, n: int = 320) -> dict:
+def _residual_fields(mesh, history, tri_cells, origin, scale):
+    """Keep the per-cell data on the original mesh, including subpixel wall cells."""
+    data = {"tri_cells": tri_cells}
+    if "res_cell" in history:
+        values = np.asarray(history["res_cell"])
+        if values.shape == (mesh.n_cells,):
+            data["final"] = values
+            worst = np.asarray(history.get("worst", []), int)
+            worst = worst[(worst >= 0) & (worst < mesh.n_cells)]
+            data["worst_xy"] = (mesh.centroid[worst] - origin) / scale
+    for key, source, mask_key in (("current", history, "res_cell_mask"),
+                                  ("before", history.get("refine_window"), "selected_mask")):
+        if not source or "res_cell_count" not in source:
+            continue
+        count = int(source["res_cell_count"])
+        window = dict(count=count, order=int(source.get("res_cell_order", 0)),
+                      iteration=source.get("refine_iteration"))
+        if count:
+            # A pre-refinement mask belongs exclusively to its coarse mesh.
+            med = np.asarray(source.get("res_cell_median"))
+            osc = np.asarray(source.get("res_cell_osc"))
+            mask = np.asarray(source.get(mask_key), bool)
+            if not med.shape == osc.shape == mask.shape == (mesh.n_cells,):
+                continue
+            window.update(median=med, oscillation=osc,
+                          xy=(mesh.centroid[mask] - origin) / scale)
+        data[key] = window
+    return data
+
+
+def compute_field(ctx: dict, k: int, box=None, n: int = 320, *, chord_axes=False) -> dict:
     """ctx — описание расчёта (Polar.field_ctx), k — номер точки поляры.
-    Возвращает сетку X, Y, скорости U, V (в долях V∞), Cp и маску тела."""
+    Возвращает сетку X, Y, скорости U, V (в долях V∞), Cp и маску тела.
+    Для RANS с chord_axes=True область и координаты задаются в долях
+    опорной хорды относительно самой передней точки стенки."""
     box = box or REGIONS["Весь профиль"]
     X, Y = _grid(box, n)
     xp, yp = X.ravel(), Y.ravel()
@@ -150,6 +182,15 @@ def compute_field(ctx: dict, k: int, box=None, n: int = 320) -> dict:
         ip = ctx.get("_interp")
         if ip is None:
             ip = ctx["_interp"] = NodeInterp(mesh)
+        origin, scale = np.zeros(2), 1.
+        nodes = ip.nodes
+        if chord_axes:
+            scale = float(ctx.get("chord") or 1.)
+            wall_nodes = ip.nodes[ip.wall]
+            origin = wall_nodes[np.argmin(wall_nodes[:, 0])]
+            nodes = (nodes - origin) / scale
+            xp, yp = xp * scale + origin[0], yp * scale + origin[1]
+            extra["origin"] = origin
         tv = turb_values(Q, M, ctx.get("re", 1e6), ctx.get("chord") or 1.0)
         sst = "omega_ln" in tv
         vals = np.column_stack([u / M, v / M, (p - 1 / GAM) / (0.5 * M**2),
@@ -166,7 +207,7 @@ def compute_field(ctx: dict, k: int, box=None, n: int = 320) -> dict:
             Nv[ip.wall, j_] = v_
         x0b, x1b, y0b, y1b = box
         dx_, dy_ = 0.05 * (x1b - x0b), 0.05 * (y1b - y0b)
-        P = ip.nodes[ip.tris]
+        P = nodes[ip.tris]
         sel = ((P[..., 0].max(1) >= x0b - dx_) & (P[..., 0].min(1) <= x1b + dx_)
                & (P[..., 1].max(1) >= y0b - dy_) & (P[..., 1].min(1) <= y1b + dy_))
         nodes_ = {"cp": Nv[:, 2], "speed": np.hypot(Nv[:, 0], Nv[:, 1]), "mach_local": Nv[:, 3],
@@ -175,25 +216,35 @@ def compute_field(ctx: dict, k: int, box=None, n: int = 320) -> dict:
             nodes_.update(k_turb=Nv[:, 4], omega=np.exp(Nv[:, 6]))
         else:
             nodes_["nut"] = Nv[:, 4]
-        extra.update(tri=(ip.nodes[:, 0], ip.nodes[:, 1], ip.tris[sel]), node=nodes_)
+        extra.update(tri=(nodes[:, 0], nodes[:, 1], ip.tris[sel]), node=nodes_)
         U, V = f[:, 0], f[:, 1]
         from .rans_mesh import wall_loops
         inside = ~np.isfinite(U)                       # вне расчётной области — внутри тел
         bodies = ctx.get("_walls")
         if bodies is None:
             bodies = ctx["_walls"] = wall_loops(mesh)    # тела — по стенкам самой сетки
-        extra.update(bodies=bodies, converged=True, mach_local=f[:, 3].reshape(X.shape),
+        if chord_axes:
+            bodies = [((bx - origin[0]) / scale, (by - origin[1]) / scale) for bx, by in bodies]
+        histories = ctx.get("history") or ()
+        history = histories[k] if k < len(histories) else None
+        # Older sessions have no outcome. Keep their previous display behaviour.
+        outcome = (history or {}).get("outcome")
+        converged = outcome in (None, "converged", "forces_stable")
+        extra.update(bodies=bodies, converged=converged, mach_local=f[:, 3].reshape(X.shape),
                      mut=f[:, 5].reshape(X.shape), cp_rans=f[:, 2])
         if sst:
             extra.update(k_turb=f[:, 4].reshape(X.shape), omega=np.exp(f[:, 6]).reshape(X.shape))
         else:
             extra["nut"] = f[:, 4].reshape(X.shape)
-        H = (ctx.get("history") or [None] * (k + 1))[k]
-        if H is not None and "res_cell" in H:
-            ci = ip.cell_at(xp, yp)
-            rc = np.where(ci >= 0, np.asarray(H["res_cell"], float)[np.maximum(ci, 0)], np.nan)
-            extra["res_cell"] = rc.reshape(X.shape)
-            extra["worst_xy"] = mesh.centroid[np.asarray(H.get("worst", []), int)]
+        if history:
+            data = _residual_fields(mesh, history, ip.tcell[sel], origin, scale)
+            extra["residual"] = data
+            if "final" in data:
+                # Preserve the raster API for existing field consumers.
+                ci = ip.cell_at(xp, yp)
+                rc = np.where(ci >= 0, np.asarray(data["final"], float)[np.maximum(ci, 0)], np.nan)
+                extra["res_cell"] = rc.reshape(X.shape)
+                extra["worst_xy"] = data["worst_xy"]
         x, y = bodies[0]
     elif ctx["method"] == "multi":
         from .multi import MultiPanelSolver

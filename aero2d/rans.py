@@ -1833,6 +1833,10 @@ class RansSolver:
         rfs_eq = np.sqrt(np.mean((R_fs / self.vol[:, None]) ** 2, 0))
         self._eq_w = self._eq_weights(rfs_eq)
         r_fs = float((self._eq_w * rfs_eq).sum())
+        from .residual_window import ResidualWindow
+        window = ResidualWindow(self._eq_w, r_fs, crit.orders)
+        refine_hook = getattr(self, "_refine_hook", None)
+        refine_requested = False
         warm = Q0 is not None
         # старт от соседнего угла: первые итерации невязка мала (у тела поле ещё прежнее), потом
         # законно растёт в десятки–сотни раз, пока поле перестраивается. Запоминать эти первые
@@ -1966,6 +1970,7 @@ class RansSolver:
             order = 1 if (it <= first_order_iters and Q0 is None) or it <= first_until else self.order
             if order != accepted_order:
                 accepted_order = order
+                window.reset(order)
                 accepted_baseline = True
                 accepted_peak = 0.0
                 o2.clear()
@@ -1992,7 +1997,8 @@ class RansSolver:
             Qj = jnp.asarray(Q)
             gm = jnp.asarray(self.gamma_vortex if self.vortex_bc else 0.0)
             R = np.asarray(resf(Qj, winf_j, gm))
-            req = np.sqrt(np.mean((R / self.vol[:, None]) ** 2, 0))
+            density = R / self.vol[:, None]
+            req = np.sqrt(np.mean(density ** 2, 0))
             rn = float((self._eq_w * req).sum())
             # --- защита от развала: откат к состоянию с наименьшей невязкой
             manual = control is not None and control.rollback
@@ -2005,6 +2011,7 @@ class RansSolver:
             blowup = (not np.isfinite(rn)) or (self.rollback_auto and rn > rb_factor * best["rn"]
                                                and it - best["it"] >= 3 and not (warm and it <= 8))
             if (blowup or manual) and best["Q"] is not None:
+                window.reset(order)
                 pending_step = False
                 accepted_baseline = True
                 accepted_peak = 0.0
@@ -2065,11 +2072,18 @@ class RansSolver:
                     control.monitor(dict(alpha=alpha, it=it, event=f"шаг отменён, CFL → {cfl:.3g}"))
                 continue
             if not np.isfinite(rn):
+                window.reset(order)
                 status = "расходится"
                 outcome = RansOutcome.FAILED
                 break
             n_rej = 0
             new_state = pending_step or accepted_baseline
+            # Не учитываем стартовое поле, повторы без шага и первый замер
+            # после смены порядка, когда поправка вычислена по прежней схеме.
+            observed = pending_step and prev is not None and prev[2] == order
+            if observed:
+                window.append(density)
+            del density
             if pending_step:
                 accepted_it.append(it)
             ok_streak = ok_streak + 1 if pending_step else 0
@@ -2169,6 +2183,7 @@ class RansSolver:
                             control.monitor(dict(alpha=alpha, it=it, event=reason))
                         phi = None
                         self.gamma_vortex = gamma
+                        window.reset(order)
                         accepted_baseline = True
                         accepted_peak = 0.0
                         o2.clear()
@@ -2183,6 +2198,21 @@ class RansSolver:
                 outcome = accept_outcome
                 status = "сошлось" if outcome == RansOutcome.CONVERGED else "принято по силам (невязка застряла)"
                 break
+            # Переход на другую сетку возможен ровно в принятом состоянии Q.
+            # Сначала проверяем сходимость. Ни одного дополнительного вызова
+            # оператора для наблюдения невязки или подбора ячеек не требуется.
+            if (refine_hook is not None and observed and order == 2 and window.full
+                    and it < max_iter and not (control is not None and
+                                               (control.stop or control.skip or control.rollback))):
+                stats = window.summary()
+                mask = stats["res_cell_mask"]
+                if mask.any():
+                    score = stats["res_cell_median"] * np.minimum(stats["res_cell_osc"], 2.)
+                    if refine_hook(mask, score, it):
+                        refine_requested = True
+                        status = "принятое поле передано для локального сгущения сетки"
+                        outcome = RansOutcome.STOPPED
+                        break
             # CFL: по формуле пользователя или рост по уменьшению невязки (SER)
             if self.cfl_mode == "formula":
                 dres = rn / max(hist[-2][0], 1e-300) if len(hist) >= 2 else 1.0
@@ -2463,6 +2493,9 @@ class RansSolver:
         H["ilu_backend"] = ilu_backend
         # Номера наблюдений принятых обновлений, в том числе до возможного отката.
         H["accepted_it"] = np.asarray(accepted_it, dtype=np.int64)
+        H.update(window.summary())
+        if refine_requested:
+            H.update(refine_requested=True, refine_iteration=it, refine_cfl=float(cfl))
         H["outcome"] = outcome.value
         if n_back:
             status += f"; откатов: {n_back}"
@@ -3251,7 +3284,8 @@ def _split_chunks(alphas, seq, i0, w):
 
 def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None, callback=None,
                max_iter=250, verbose=False, conv=None, control=None, workers=1, init=None, rref=None,
-               solver_opts=None, mesh_opts=None, coarse_start="auto", seeds=None, *, checkpoint=None):
+               solver_opts=None, mesh_opts=None, coarse_start="auto", seeds=None, *, checkpoint=None,
+               refine_hook=None):
     """Поляра RANS для одно- или многоэлементного профиля: сетка строится один
     раз (сгущение по линиям следа невязкого решения при среднем угле), углы
     атаки считаются от ближайшего к нулю в обе стороны, каждый — от решения
@@ -3275,6 +3309,8 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
     alphas = np.asarray(alphas, float)
     seeds = [(float(a), np.asarray(Q)) for a, Q in (seeds or []) if Q is not None]
     init = dict(init or {})
+    if refine_hook is not None and (len(alphas) != 1 or init.get(0) is None or seeds or mesh is None):
+        raise ValueError("Для локального сгущения требуется одно сохранённое поле на рабочей сетке.")
     solver_opts = viscous_transition_opts(elements, alphas, re, mach, solver_opts)
     if mesh is None:
         mesh_opts = transition_mesh_options(mesh_opts, solver_opts, alphas, mach)
@@ -3284,6 +3320,8 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
     solver = RansSolver(mesh, mach, re, chord=chord, xref=xr)
     for k_, v_ in (solver_opts or {}).items():          # например {"prec_fill": 3}
         setattr(solver, k_, v_)
+    if refine_hook is not None:
+        solver._refine_hook = refine_hook
     if rref:
         solver._rref = float(rref)
     seq = _seq_from(alphas, [a for a, _ in seeds]) if seeds else _seq_order(alphas)
