@@ -1209,6 +1209,10 @@ class App(tk.Tk):
         messagebox.showerror("Проверьте данные", str(e), parent=self)
 
     def run(self):
+        brush = self.__dict__.get("mesh_brush")
+        if brush and brush.busy:
+            self.status.set("Подождите окончания проверки сетки после мазка.")
+            return
         if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
                 or (self.worker and self.worker.is_alive())):
             return
@@ -1254,7 +1258,7 @@ class App(tk.Tk):
             # уже есть поляра RANS этого профиля на той же сетке, той же моделью — новые углы можно
             # добавить к ней: каждый стартует от ближайшего посчитанного решения, без грубой сетки
             ext = None
-            if len(re_) == 1:
+            if len(re_) == 1 and not getattr(mesh0, "brush_refinement", None):
                 tm_, trn_ = sopts.get("turb_model", "sa"), sopts.get("xtr_source") == "viscous"
                 bodies = af if isinstance(af, list) else [af]
                 chord = ch_rans if ch_rans is not None else max(e.x.max() for e in bodies) - min(e.x.min() for e in bodies)
@@ -1262,6 +1266,8 @@ class App(tk.Tk):
                     c_ = q_.field_ctx or {}
                     if q_.method != "rans" or c_.get("mesh") is None:
                         continue
+                    if getattr(c_["mesh"], "brush_refinement", None):
+                        continue  # a manually painted grid has a distinct size distribution
                     same_prod = (tm_ != "sst" or str(c_.get("sst_prod") or "V") == str(sopts.get("sst_prod", "V")))
                     same_inlet = tm_ != "sst" or core.sst_inlet_signature(c_) == core.sst_inlet_signature(sopts)
                     # тот же профиль и Re (сетка — сохранённая с этой поляры; настройки сетки в окне при
@@ -1505,6 +1511,8 @@ class App(tk.Tk):
                 elif msg[0] == "mesh":
                     if msg[1] == self._current_mesh_signature():
                         self._set_mesh(*msg[1:])
+                elif msg[0] == "mesh_brush":
+                    self.mesh_brush.finish(*msg[1:])
                 elif msg[0] == "mesh_preview":
                     self._finish_mesh_preview(*msg[1:])
                 elif msg[0] == "error":
@@ -2566,6 +2574,11 @@ class App(tk.Tk):
         self._mesh = None            # (подпись, сетка)
         self._mesh_preview_request = None
         self._mesh_input_check_pending = False
+        from .gui_mesh_brush import MeshBrush
+        self.mesh_brush = MeshBrush(self, right, qp)
+        Tooltip(self.mesh_brush.toggle, "Постройте гибридную сетку С-блока, затем выделите область "
+                "левой кнопкой мыши. Радиус задаётся в долях хорды. Шаг уменьшается к центру мазка. "
+                "Кисть не меняет пристеночные ряды. Перед рисованием выключите панораму и лупу.")
 
     def reset_mesh_opts(self):
         for key, _, val, _ in self.MESH_FIELDS:
@@ -2902,6 +2915,8 @@ class App(tk.Tk):
         return sig
 
     def _clear_mesh_preview(self, message):
+        if brush := self.__dict__.get("mesh_brush"):
+            brush.bind_grid()
         self._mesh = None
         self._mesh_rejection = None
         self._mesh_cq = None
@@ -2995,6 +3010,8 @@ class App(tk.Tk):
 
     def _set_mesh(self, sig, m, re, chord, rejection=None):
         from .rans_mesh import quality, cell_quality, quality_summary
+        if brush := self.__dict__.get("mesh_brush"):
+            brush.bind_grid(None if rejection else m, re, chord)
         self._mesh = (sig, m)
         self._mesh_rejection = rejection
         q = quality(m)
@@ -3040,6 +3057,8 @@ class App(tk.Tk):
         sections = "" if rejection else self._section_info(m, chord)
         layers = self._wall_layer_info(m, chord)
         detail = ""
+        if brush_info := getattr(m, "brush_refinement", None):
+            detail = f"\nКисть сгущения добавила {brush_info['added']:,} ячеек за последнее применение.".replace(",", " ")
         if getattr(m, "ogrid", False):
             report = m.icem_report
             source_label = "Пристеночных областей" if getattr(m, "cgrid_reference", False) else "O-блоков"
@@ -3171,6 +3190,12 @@ class App(tk.Tk):
                     bottom = min(visible[:, 1].min(), tip_y)-.10*length
                     top = max(visible[:, 1].max(), tip_y)+.10*length
                     box = tip_x-.18*length, tip_x+1.05*length, bottom, top
+            brush = self.__dict__.get("mesh_brush")
+            if box is None and brush and brush.chord and str(getattr(m, "generator", "")).startswith("С-блок"):
+                points = m.nodes[m.face_nodes[m.face_tag == 1].ravel()]
+                tip_x, tip_y = points[np.argmax(points[:, 0])]
+                c = brush.chord
+                box = tip_x - .30*c, tip_x + .9*c, tip_y - .35*c, tip_y + .35*c
             if box is None:
                 region, box = next((name, limit) for name, limit in REGIONS.items() if limit is not None)
         full = box is None

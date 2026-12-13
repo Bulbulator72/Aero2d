@@ -28,9 +28,17 @@ def eligible_outer(mesh, chord):
         raise ValueError("Для сгущения нужна положительная опорная хорда.")
     if getattr(mesh, "local_refinement", None) is not None:
         raise ValueError("На этой сетке уже выполнено локальное сгущение.")
-    generator = str(getattr(mesh, "generator", ""))
-    if (not generator.startswith("С-блок")
-            or any(getattr(mesh, name, False) for name in ("structured", "all_quad", "icem", "ogrid"))):
+    return exterior_triangles(mesh) & (mesh.wall_dist <= MAX_DISTANCE * chord)
+
+
+def is_hybrid_cblock(mesh):
+    return (str(getattr(mesh, "generator", "")).startswith("С-блок")
+            and not any(getattr(mesh, name, False) for name in ("structured", "all_quad", "icem", "ogrid")))
+
+
+def exterior_triangles(mesh):
+    """Triangles reachable from the far boundary without crossing a protected layer."""
+    if not is_hybrid_cblock(mesh):
         raise ValueError("Локальное сгущение доступно только для гибридного С-блока.")
     sizes = np.fromiter(map(len, mesh.cells), count=mesh.n_cells, dtype=int)
     triangle = sizes == 3
@@ -50,7 +58,7 @@ def eligible_outer(mesh, chord):
                        shape=(mesh.n_cells, mesh.n_cells))
     _, component = connected_components(graph, directed=False)
     exterior = np.isin(component, component[left[mesh.face_tag == 2]])
-    return triangle & exterior & (mesh.wall_dist <= MAX_DISTANCE * chord)
+    return triangle & exterior
 
 
 def _check_state(state, n):
@@ -175,6 +183,11 @@ def _bisect(mesh, faces, opposite):
         cells[left] = [i, node, c]
         cells[right] = [j, node, d]
         cells.extend(([node, j, c], [node, i, d]))
+    return rebuild_exterior(mesh, nodes, cells, parents), parents
+
+
+def rebuild_exterior(mesh, nodes, cells, parents):
+    """Reconnect split cells while keeping boundaries and unsplit cell moments."""
     wall = {tuple(sorted(mesh.face_nodes[i])): mesh.face_body[i] for i in np.flatnonzero(mesh.face_tag == 1)}
     far = {tuple(sorted(v)) for v in mesh.face_nodes[mesh.face_tag == 2]}
     new = _connectivity(nodes, cells, wall, far, ())
@@ -185,7 +198,7 @@ def _bisect(mesh, faces, opposite):
     new.volume[indices] = mesh.volume[indices]
     new.centroid[indices] = mesh.centroid[indices]
     validate_rans_mesh(new)
-    return new, parents
+    return new
 
 
 def _transfer(mesh, new, parents, q):
@@ -246,10 +259,14 @@ def refine_outer(mesh, state, mask, *, chord, scores=None):
                   quality_min=float(cq["quality"].min()), min_angle=float(cq["angle"].min()),
                   volume_ratio_max=float(cq["vol_ratio"].max()), nonortho_max=float(cq["nonortho"].max()),
                   conservation_error=error)
+    copy_layer_metadata(mesh, new)
+    new.generator = mesh.generator + " (локальное сгущение)"
+    new.local_refinement = report.copy()
+    return new, mapped, report
+
+
+def copy_layer_metadata(mesh, new):
     for attr in ("mesh_opts", "tr_zones", "wall_layer_counts", "wall_layer_target_thickness",
                  "closed_wall_blocks", "closed_wall_fallbacks", "corner_repair_blocks", "corner_repair_stats"):
         if hasattr(mesh, attr):
             setattr(new, attr, deepcopy(getattr(mesh, attr)))
-    new.generator = mesh.generator + " (локальное сгущение)"
-    new.local_refinement = report.copy()
-    return new, mapped, report
