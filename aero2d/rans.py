@@ -2317,13 +2317,21 @@ class RansSolver:
                          or not (0.5 < cfl / ilu_state[1] < 2.0) or ilu_state[2] != order)
                 if fresh:
                     blocks = self._jac1_values(Qj, winf_j, gm, dt)
-                    ilu = self._tri.factor(blocks) if self._tri is not None else self._bilu.factor(blocks)
-                    if not np.all(np.isfinite(ilu.invU)):
+                    factorizer = self._tri if self._tri is not None else self._bilu
+                    try:
+                        ilu = factorizer.factor(blocks)
+                    except np.linalg.LinAlgError:
+                        singular = True
+                    else:
+                        singular = not np.all(np.isfinite(ilu.invU))
+                    if singular:
+                        # Повторить с меньшим CFL и свежим разложением даже при prec_lag > 1.
+                        ilu = ilu_state = None
+                        self._last_ok = False
                         retry_cfl = auto_cfl.retry(used_cfl, 0.1) if auto_cfl is not None else max(cfl0, cfl / 10)
                         if verbose:
                             print(f"  it {it:4d}: ILU вырождена, CFL {cfl:.3g} → {retry_cfl:.3g}", flush=True)
                         cfl = retry_cfl
-                        ilu_state = None
                         continue
                     ilu_state = (it, cfl, order)
             Vdt = np.broadcast_to(self.vol[:, None] / (dt if dt.ndim == 2 else dt[:, None]), (self.nc, nv)).ravel()
@@ -2348,6 +2356,7 @@ class RansSolver:
             gh = []
             if timing_meta is not None:
                 linear_started = perf_counter()
+            primary_right = bool(self.right_prec or self.transition or not self.turbulent or self.lam_xtr is not None)
             if self.right_prec:
                 # правое предобусловливание: GMRES минимизирует истинную линейную невязку
                 Aop = spla.LinearOperator((N5, N5), lambda y: mv(ilu.solve(y)), dtype=np.float64)
@@ -2361,11 +2370,11 @@ class RansSolver:
                 # 300 итераций вместо 0,00059; с правым — Блазиус за 90 итераций)
                 from .krylov import gmres as _gmres
                 dq, info = _gmres(mv, -R.ravel(), prec=ilu.solve, rtol=gtol, maxiter=gmres_iter,
-                                  callback=gh.append, right=bool(self.transition or not self.turbulent or self.lam_xtr is not None))
+                                  callback=gh.append, right=primary_right)
             rnorm = max(np.linalg.norm(R), 1e-300)
             lin = float(np.linalg.norm(mv(dq) + Rf) / rnorm)
             primary_steps = len(gh)
-            retried = not self.right_prec and not (np.isfinite(lin) and lin < 0.5)
+            retried = not primary_right and not (np.isfinite(lin) and lin < 0.5)
             if retried:
                 # левое предобусловливание минимизирует ‖M⁻¹r‖ и может «сойтись» за одну
                 # итерацию при истинной невязке > 1 (на структурированной С-сетке до 500 хорд —
