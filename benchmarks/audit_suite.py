@@ -14,11 +14,11 @@ from benchmarks.public_rans import CASES
 
 QUICK = """
 audit_followup adaptive_cfl adaptive_rans brush_check contour_checks geometry_workflow
-gmres_timing gmres_timing_gui gui_mesh_brush highlift_hinge hinge_output hinge_postprocess
+gmres_timing gmres_timing_gui gui_mesh_brush highlift_hinge hinge_output hinge_postprocess icem_gui
 mesh_brush mesh_check mesh_sections native_cpu native_ilu_gui rans_accepted_steps
 rans_checkpoint_delivery rans_extend rans_final_diagnostics rans_hinge rans_mesh_session
 rans_mesh_session_gui rans_outcomes rans_positive_step rans_session_updates rans_timing
-residual_window separation wall_distance wall_yplus
+residual_window sarc_mesh_diagnostics separation wall_distance wall_yplus
 """.split()
 
 

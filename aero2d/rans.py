@@ -961,7 +961,12 @@ class RansSolver:
         S2 = 2 * (s11 ** 2 + s22 ** 2 + 2 * s12 ** 2)
         W2 = 4 * w12 ** 2
         D2 = 0.5 * (S2 + W2) + 1e-30
-        rs = jnp.sqrt(S2) / jnp.sqrt(W2 + 1e-30)
+        # At zero strain JAX differentiates sqrt(S2) as 0/0.
+        # Keep the original value and positive-strain formula, with a
+        # finite zero tangent on the zero-strain branch.
+        has_strain = S2 > 0
+        S = jnp.where(has_strain, jnp.sqrt(jnp.where(has_strain, S2, 1.0)), 0.0)
+        rs = S / jnp.sqrt(W2 + 1e-30)
         rt = 2 * w12 * (s12 * (d11 - d22) + d12 * (s22 - s11)) / D2 ** 2
         # вторые производные МНК на неструктурированной сетке шумят — сгладить r̃
         # усреднением по соседям через грани (rc_smooth проходов)
