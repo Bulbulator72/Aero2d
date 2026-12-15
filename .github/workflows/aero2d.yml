@@ -55,6 +55,8 @@ jobs:
             & "$dir/Aero2D.bat" --check
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+          & "$dir/app/env/Scripts/python.exe" -I -B -X utf8 benchmarks/check_recovery.py --app "$dir/app"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   public:
     if: inputs.release || startsWith(github.ref, 'refs/tags/v')

@@ -43,7 +43,8 @@ def build(cache, output, fetch=False):
     revision = git("rev-parse", "HEAD").decode().strip()
     if git("status", "--porcelain", "--", "aero2d", "packaging/windows").strip():
         raise ValueError("Commit runtime and packaging changes before building")
-    data = git("archive", "--format=zip", revision, "aero2d", "packaging/windows")
+    # Use the committed bytes even on hosts with a CRLF checkout.
+    data = git("-c", "core.autocrlf=false", "archive", "--format=zip", revision, "aero2d", "packaging/windows")
     with zipfile.ZipFile(BytesIO(data)) as archive:
         files = {"app/"+n: archive.read(n) for n in archive.namelist()
                  if re.fullmatch(r"aero2d/[^/]+\.py|aero2d/data/airfoils/[^/]+\.dat|aero2d/data/native/aero2d_cpu\.dll", n)}
@@ -70,15 +71,16 @@ def build(cache, output, fetch=False):
             info = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
             info.create_system = 3
             info.external_attr = 0o100644 << 16
-            z.writestr(info, content, compress_type=zipfile.ZIP_DEFLATED,
-                       compresslevel=1 if name.endswith((".exe", ".whl")) else 9)
+            # Wheels and installers already contain compressed data. Storing files
+            # verbatim avoids different deflate streams across zlib builds.
+            z.writestr(info, content, compress_type=zipfile.ZIP_STORED)
     manifest = {n: sha(v) for n, v in sorted(files.items())}
     with zipfile.ZipFile(output) as z:
         if len(set(n.casefold() for n in z.namelist())) != len(files) or {
                 n: sha(z.read(n)) for n in z.namelist()} != manifest:
             raise ValueError("Archive verification failed")
     report = dict(commit=revision, version=version, sha256=sha(output.read_bytes()), files=manifest)
-    output.with_suffix(".manifest.json").write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
+    output.with_suffix(".manifest.json").write_bytes((json.dumps(report, indent=2)+"\n").encode("utf-8"))
     print(output, version, revision, report["sha256"])
 
 
