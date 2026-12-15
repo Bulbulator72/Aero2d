@@ -1425,6 +1425,8 @@ class App(tk.Tk):
 
     def _session_polars(self):
         polars = list(self.polars)
+        # A recoverable angle is separate from completed rows and original polars.
+        polars.extend(self.__dict__.get("_rans_snapshots", {}).values())
         pending = self.__dict__.get("_last_rans_checkpoint")
         if pending is None:
             return polars
@@ -1445,12 +1447,20 @@ class App(tk.Tk):
                     self.progress["value"] = msg[2]
                 elif msg[0] == "partial":
                     self.add_polar(msg[1])
+                elif msg[0] == "rans_snapshot":
+                    if msg[2] is None:
+                        self._rans_snapshots.pop(msg[1], None)
+                    else:
+                        self._rans_snapshots[msg[1]] = msg[2]
+                        self._autosave_snapshot(self._session_polars())
                 elif msg[0] == "checkpoint":
                     self._last_rans_checkpoint = (msg[1], msg[2])
                     self._autosave_snapshot(self._session_polars())
                 elif msg[0] == "comparison_done":
                     self._finish_comparison(*msg[1:])
                 elif msg[0] in ("done", "resumed"):
+                    if msg[0] == "resumed":
+                        self._retain_interrupted_angles()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[1])
@@ -1480,12 +1490,15 @@ class App(tk.Tk):
                     if self.__dict__.pop("_closing", False):
                         messagebox.showerror("Сохранение расчётов", msg[1], parent=self)
                 elif msg[0] == "replace":                  # поляра дополнена новыми углами
+                    self._retain_interrupted_angles()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[2])
                     self.replace_polar(msg[1], msg[2])
                     self._autosave()
                 elif msg[0] == "run_cancelled":
+                    if self._retain_interrupted_angles():
+                        self._autosave()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self.status.set("Расчёт остановлен.")
@@ -1516,6 +1529,7 @@ class App(tk.Tk):
                 elif msg[0] == "mesh_preview":
                     self._finish_mesh_preview(*msg[1:])
                 elif msg[0] == "error":
+                    self._retain_interrupted_angles()
                     pending = self.__dict__.pop("_last_rans_checkpoint", None)
                     if pending is not None:
                         source, polars = pending
@@ -1540,7 +1554,16 @@ class App(tk.Tk):
                     return
             self.after(150, self._poll)
 
+    def _retain_interrupted_angles(self):
+        # Продолжение и расширение поляры исключают остановленный угол
+        # из слияния. Сохраняем его отдельно, не затирая исходное поле.
+        pending = self.__dict__.pop("_rans_snapshots", {})
+        for point in pending.values():
+            self.add_polar(point)
+        return bool(pending)
+
     def _finish(self):
+        self.__dict__.pop("_rans_snapshots", None)
         self._rans_job_active = False
         if self.__dict__.pop("_comparison_active", False):
             for widget in self._manual_rans_widgets:
@@ -3924,6 +3947,20 @@ class App(tk.Tk):
                 details.append(f"Cl={stage['cl']:.6g}, Cd={stage['cd']:.6g}")
             details.append(stage.get("status", "этап продолжается"))
             lines.append(" · ".join(details))
+            costs = stage.get("costs")
+            if costs:
+                orth = costs["orthogonalization"]
+                orth_text = f"{orth:.3f} с" if orth is not None else "нет данных (SciPy)"
+                lines.append(f"  Якобиан {costs['assembly']:.3f} с · факторизация ILU {costs['factor']:.3f} с"
+                             f" ({costs['factorizations']} раз) · ход предобусловливателя {costs['apply']:.3f} с"
+                             f" · Jv с проверками {costs['matvec']:.3f} с · ортогонализация {orth_text}")
+                lines.append(f"  Принято шагов {stage['accepted_steps']} · GMRES {costs['gmres_steps']} шагов"
+                             f" · повторов {costs['retries']} ({costs['retry_steps']} шагов)"
+                             f" · отказов ILU {costs['ilu_failures']}, GMRES {costs['gmres_failures']}"
+                             f" · недопустимых поправок {costs['invalid_updates']} · отмен {costs['cancellations']}"
+                             f" · откатов {stage['rollbacks']}")
+                if stage.get("final_rn") is not None and stage.get("r_fs", 0.) > 0:
+                    lines.append(f"  Итоговая R/Rfs = {stage['final_rn'] / stage['r_fs']:.6g}")
             for window in stage.get("linear_windows", ()):
                 label = "Начало этапа" if window["position"] == "early" else "Недавний отрезок"
                 orders = ", ".join(map(str, window["orders"]))
@@ -4097,6 +4134,8 @@ class App(tk.Tk):
 
         self._begin_live_res()
         self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
+        self._rans_snapshots = {}
+        self._rans_ctl.snapshot = lambda alpha, point: self.q.put(("rans_snapshot", alpha, point))
         self._reset_pause()
         self._last_rans_checkpoint = None
         self._rans_job_active = True
@@ -4109,6 +4148,7 @@ class App(tk.Tk):
         self.btn_skip.configure(state="disabled" if comparison else "normal")
         self.progress["value"] = 0
         if comparison:
+            self._rans_ctl.snapshot = None
             self._comparison_active = True
             for widget in self._manual_rans_widgets:
                 widget.state(["disabled"])

@@ -40,16 +40,23 @@ def prepare(path):
                  sizes=[len(c) for c in mesh.cells], q0=q0)
 
 
-def run(path, gmres_iter):
+def run(path, gmres_iter, variant="standard", *, capture=None):
     with np.load(path, allow_pickle=False) as data:
         arrays = dict(data)
     q0 = arrays.pop("q0")
     cells = np.split(arrays.pop("vertices"), np.cumsum(arrays.pop("sizes"))[:-1])
     solver = make_solver(Mesh(cells=cells, **arrays))
+    if variant in ("lag", "refresh"):
+        solver.prec_lag = 3
+    if variant == "refresh":
+        solver.prec_refresh_steps = 5
+    solver.prec_wall_lines = variant == "lines"
     samples = {}
     summary = {}
 
     def monitor(message):
+        if capture is not None:
+            capture.append(message)
         if "timing_summary" in message:
             summary.update(message["timing_summary"])
         timing = message.get("timing", summary)
@@ -64,7 +71,7 @@ def run(path, gmres_iter):
     result = solver.solve(ALPHA, Q0=q0.copy(), max_iter=130, gmres_iter=gmres_iter, control=control)
     elapsed = perf_counter() - start
     retries = [s for s in samples.values() if s["retried"]]
-    return dict(input_sha256=sha256(path.read_bytes()).hexdigest(),
+    return dict(variant=variant, costs=summary.get("costs"), input_sha256=sha256(path.read_bytes()).hexdigest(),
                 state_sha256=sha256(result.state.tobytes()).hexdigest(),
                 cells=solver.nc, backend=summary["ilu_backend"], gmres_limit=gmres_iter,
                 attempts=summary["completed"], accepted=summary["accepted_steps"],
@@ -81,8 +88,9 @@ if __name__ == "__main__":
     parser.add_argument("case", type=Path)
     parser.add_argument("--prepare", action="store_true", help="write the common mesh and initial state")
     parser.add_argument("--gmres-iter", type=int, default=6, help="stress case 6, standard limit 60")
+    parser.add_argument("--variant", choices=["standard", "lag", "refresh", "lines"], default="standard")
     args = parser.parse_args()
     if args.prepare:
         prepare(args.case)
     else:
-        print(json.dumps(run(args.case, args.gmres_iter), indent=2))
+        print(json.dumps(run(args.case, args.gmres_iter, args.variant), indent=2))

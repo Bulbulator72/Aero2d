@@ -138,6 +138,16 @@ def _linear_timing_windows(samples):
     ]
 
 
+def _timed_product(operation, totals, key):
+    """Measure a synchronous host-vector operation, including device transfer."""
+    def apply(x):
+        started = perf_counter()
+        result = operation(x)
+        totals[key] += perf_counter() - started
+        return result
+    return apply
+
+
 class RansControl:
     """Связь с окном программы во время расчёта: monitor(info) вызывается
     на каждой итерации (info — словарь: alpha, it, res — невязки 5 уравнений,
@@ -150,6 +160,9 @@ class RansControl:
     def __init__(self, monitor=None, *, timing=False):
         self.monitor = monitor
         self.timing = timing
+        # Separate recovery snapshots, never delivered as completed angles.
+        self.snapshot = None
+        self.snapshot_every = 50
         self.skip = False
         self.stop = False
         self.cfl_factor = 1.0          # ≠ 1 — умножить текущий CFL (кнопка «CFL ×0,5»)
@@ -578,6 +591,8 @@ class RansSolver:
         self.max_rejects = 6           # подряд отменённых шагов не больше
         self.prec_lag = 1              # >1: разложение ILU повторно до prec_lag итераций (CFL ×2 — заново); на
                                        # механизации это ухудшило сходимость — по умолчанию каждую итерацию
+        self.prec_wall_lines = False   # опытная поправка вдоль нормалей в слое четырёхугольников
+        self.prec_refresh_steps = 0    # опытный порог работы GMRES для досрочного обновления ILU при prec_lag > 1
         self.jax_trisolve = True       # прямой/обратный ход ILU — скомпилированным циклом JAX
         # точность решения линейной задачи на итерации (GMRES): 5 % — NLR 7301, SST, 167 тыс. ячеек:
         # 40,7 мин на угол против 59,8 при 1 % (итераций 130 против 119), Cl и Cd те же до 5 знаков;
@@ -854,7 +869,15 @@ class RansSolver:
         dun = unR - unL
         dut = (uR - uL) * tx + (vR - vL) * ty
         aL = jnp.sqrt(GAM * pL / rL); aR = jnp.sqrt(GAM * pR / rR)
-        z = jnp.minimum(1.0, jnp.maximum(jnp.sqrt(uL**2 + vL**2) / aL, jnp.sqrt(uR**2 + vR**2) / aR))
+
+        def speed(u, v):
+            # В покое норма равна нулю. Выбираем нулевую производную,
+            # исключая 0/0 в JVP sqrt при старте URANS из покоя.
+            squared = u**2 + v**2
+            zero = squared == 0
+            return jnp.where(zero, 0., jnp.sqrt(jnp.where(zero, 1., squared)))
+
+        z = jnp.minimum(1.0, jnp.maximum(speed(uL, vL) / aL, speed(uR, vR) / aR))
         z = jnp.maximum(z, self.zmin)
         a1 = (dp - rh * ah * z * dun) / (2 * ah**2)
         a2 = dr - dp / ah**2
@@ -970,7 +993,9 @@ class RansSolver:
         St = jnp.where(Sbar >= -CV2 * Om, Om + Sbar,
                        Om + Om * (CV2**2 * Om + CV3 * Sbar) / ((CV3 - 2 * CV2) * Om - Sbar + 1e-30))
         St = jnp.maximum(St, 1e-16)
-        r = jnp.minimum(nut / (St * KAP**2 * wd**2), 10.0)
+        # SA-neg не использует fw при χ < 0. Не вычисляем там отрицательное
+        # r огромной величины, иначе (r**6)**6 переполняет производную JAX.
+        r = jnp.minimum(jnp.where(chi >= 0, nut, 0.) / (St * KAP**2 * wd**2), 10.0)
         gg = r + CW2 * (r**6 - r)
         fw = gg * ((1 + CW3**6) / (gg**6 + CW3**6)) ** (1.0 / 6.0)
         t2 = 0.0 if ft2 is None else ft2
@@ -1823,6 +1848,10 @@ class RansSolver:
                        else "jax" if self._tri is not None else "numpy")
         if timing_meta is not None:
             timing_meta.update(ilu_backend=ilu_backend, native_requested=native_requested)
+        factorizer = self._tri if self._tri is not None else self._bilu
+        if self.prec_wall_lines and self.prec == "ilu":
+            from .wall_lines import WallLineCorrection
+            factorizer = WallLineCorrection(factorizer, self.m, self._jac1_pattern(), nv, use_native)
         ilu_state = None                              # (итерация, CFL, порядок) последнего разложения ILU
         # опорная невязка критерия сходимости — невязка однородного набегающего потока
         # при этом угле (не зависит от того, откуда начат расчёт: поляра и отдельная
@@ -1892,6 +1921,20 @@ class RansSolver:
             rc = np.where(np.isfinite(rc), rc, np.inf)
             return [int(i) for i in np.argsort(-rc)[:k]]
 
+        def field_diagnostics(history, state, forces):
+            # Карта и нормы относятся к возвращаемому Q. Используется заданный
+            # пространственный порядок с ограничителем и циркуляцией от этого поля.
+            final_residual = res1 if self.order == 1 else F_["res2f"]
+            gamma = 0.5 * forces["cl"] * self.mach * self.chord if self.vortex_bc else 0.0
+            final_R = np.asarray(final_residual(jnp.asarray(state), winf_j, jnp.asarray(gamma)))
+            squared = (final_R / self.vol[:, None]) ** 2
+            rc = np.sqrt(np.sum(squared, axis=1))
+            history["final_order"] = self.order
+            history["final_res"] = np.sqrt(np.mean(squared, axis=0))
+            history["final_rn"] = float((self._eq_w * history["final_res"]).sum())
+            history["res_cell"] = np.where(np.isfinite(rc), rc, np.nan).astype(np.float32)
+            history["worst"] = worst_cells(final_R)
+
         if timing_meta is not None:
             prep_seconds = perf_counter() - phase_started
             pause_seconds = 0.0
@@ -1899,6 +1942,11 @@ class RansSolver:
             attempt_seconds = []
             linear_attempt = None
             linear_samples = []
+            costs = dict(assembly=0., factor=0., apply=0., matvec=0., orthogonalization=0.,
+                         factorizations=0, ilu_failures=0, gmres_failures=0, invalid_updates=0,
+                         cancellations=0, gmres_steps=0, retries=0, retry_steps=0)
+            if self.right_prec:  # SciPy uses its own Arnoldi implementation.
+                costs["orthogonalization"] = None
 
             def finish_timing_attempt():
                 nonlocal attempt_started, linear_attempt
@@ -1914,11 +1962,20 @@ class RansSolver:
 
             def timing_snapshot():
                 return dict(timing_meta, seconds=perf_counter() - phase_started - pause_seconds,
-                            prep_seconds=prep_seconds,
+                            prep_seconds=prep_seconds, costs=costs.copy(), rollbacks=n_back,
+                            accepted_steps=len(accepted_it),
                             iteration_seconds=attempt_seconds[-1] if attempt_seconds else None,
                             completed=len(attempt_seconds),
                             linear_last=linear_samples[-1] if linear_samples else None,
                             linear_windows=_linear_timing_windows(linear_samples))
+
+        recovery = getattr(self, "_recovery", None)
+        if recovery:
+            target, model, transition, every, deliver = recovery
+            # Exclude intermediate angles, SA warm-up for SST, and the turbulent
+            # precursor of a prescribed transition calculation.
+            if (alpha != target or self.turb_model != model or (self.lam_xtr is not None) != transition):
+                recovery = None
 
         for it in range(1, max_iter + 1):
             # На входе завершилась предыдущая попытка, включая отмену или сбой GMRES.
@@ -2054,6 +2111,8 @@ class RansSolver:
                 pending_step = False
                 ok_streak = 0
                 n_rej += 1
+                if timing_meta is not None:
+                    costs["cancellations"] += 1
                 ilu_state = None
                 Q = prev[0].copy()
                 jump = rn / max(prev[1], 1e-300)
@@ -2198,6 +2257,20 @@ class RansSolver:
                 outcome = accept_outcome
                 status = "сошлось" if outcome == RansOutcome.CONVERGED else "принято по силам (невязка застряла)"
                 break
+            if recovery and observed and order == 2 and len(accepted_it) % every == 0:
+                # Take a detached FP64 copy before constructing the next update.
+                saved = {k: np.asarray(v) for k, v in H.items()}
+                saved.update(events=list(events), accepted_it=np.asarray(accepted_it, dtype=np.int64),
+                             rref=float(self._rref), r_fs=r_fs, ilu_backend=ilu_backend,
+                             outcome=RansOutcome.STOPPED.value, recovery=True)
+                loads = self._forces_primitive(w, alpha, include_hinges=True) if self.hinges else fr_
+                field_diagnostics(saved, Q, loads)
+                deliver(RansResult(alpha, loads["cl"], loads["cd"], loads["cdp"], loads["cdf"], loads["cm"],
+                                   False, it, list(saved["rn"]), loads["elements"], Q.copy(),
+                                   "контрольный снимок", saved, outcome=RansOutcome.STOPPED,
+                                   hinge_moments=loads.get("hinge_moments", []),
+                                   hinge_pressure=loads.get("hinge_pressure", []),
+                                   hinge_friction=loads.get("hinge_friction", [])))
             # Переход на другую сетку возможен ровно в принятом состоянии Q.
             # Сначала проверяем сходимость. Ни одного дополнительного вызова
             # оператора для наблюдения невязки или подбора ячеек не требуется.
@@ -2316,14 +2389,22 @@ class RansSolver:
                 fresh = (ilu_state is None or it - ilu_state[0] >= max(1, int(self.prec_lag))
                          or not (0.5 < cfl / ilu_state[1] < 2.0) or ilu_state[2] != order)
                 if fresh:
+                    if timing_meta is not None:
+                        started = perf_counter()
                     blocks = self._jac1_values(Qj, winf_j, gm, dt)
-                    factorizer = self._tri if self._tri is not None else self._bilu
+                    if timing_meta is not None:
+                        costs["assembly"] += perf_counter() - started
+                        costs["factorizations"] += 1
+                        started = perf_counter()
                     try:
                         ilu = factorizer.factor(blocks)
                     except np.linalg.LinAlgError:
                         singular = True
                     else:
                         singular = not np.all(np.isfinite(ilu.invU))
+                    if timing_meta is not None:
+                        costs["factor"] += perf_counter() - started
+                        costs["ilu_failures"] += int(singular)
                     if singular:
                         # Повторить с меньшим CFL и свежим разложением даже при prec_lag > 1.
                         ilu = ilu_state = None
@@ -2354,23 +2435,28 @@ class RansSolver:
             # после отката — 1 % (SA с нуля при 10°: с 5 % развал, с 1 % сходится)
             gtol = gmres_tol if (warm and n_back == 0) else min(gmres_tol, 0.01)
             gh = []
+            apply_prec = ilu.solve
+            gmres_options = {}
             if timing_meta is not None:
                 linear_started = perf_counter()
+                mv = _timed_product(mv, costs, "matvec")
+                apply_prec = _timed_product(apply_prec, costs, "apply")
+                gmres_options["timings"] = costs
             primary_right = bool(self.right_prec or self.transition or not self.turbulent or self.lam_xtr is not None)
             if self.right_prec:
                 # правое предобусловливание: GMRES минимизирует истинную линейную невязку
-                Aop = spla.LinearOperator((N5, N5), lambda y: mv(ilu.solve(y)), dtype=np.float64)
+                Aop = spla.LinearOperator((N5, N5), lambda y: mv(apply_prec(y)), dtype=np.float64)
                 y, info = spla.gmres(Aop, -R.ravel(), rtol=gtol, maxiter=1, restart=gmres_iter,
                                      callback=lambda rr: gh.append(rr), callback_type="pr_norm")
-                dq = ilu.solve(y)
+                dq = apply_prec(y)
             else:
                 # с ламинарными областями (расчёт с переходом, ламинарный) — правое
                 # предобусловливание: левое «сходится» по ‖M⁻¹r‖ при истинной невязке ~0,2, CFL
                 # не растёт, ламинарный слой не развивается (пластина Re 5·10⁶: Cd 0,00016 за
                 # 300 итераций вместо 0,00059; с правым — Блазиус за 90 итераций)
                 from .krylov import gmres as _gmres
-                dq, info = _gmres(mv, -R.ravel(), prec=ilu.solve, rtol=gtol, maxiter=gmres_iter,
-                                  callback=gh.append, right=primary_right)
+                dq, info = _gmres(mv, -R.ravel(), prec=apply_prec, rtol=gtol, maxiter=gmres_iter,
+                                  callback=gh.append, right=primary_right, **gmres_options)
             rnorm = max(np.linalg.norm(R), 1e-300)
             lin = float(np.linalg.norm(mv(dq) + Rf) / rnorm)
             primary_steps = len(gh)
@@ -2380,13 +2466,18 @@ class RansSolver:
                 # итерацию при истинной невязке > 1 (на структурированной С-сетке до 500 хорд —
                 # в огромных ячейках у внешней границы); правое минимизирует саму невязку
                 from .krylov import gmres as _gmres
-                dq2, _ = _gmres(mv, -R.ravel(), prec=ilu.solve, rtol=gtol, maxiter=gmres_iter,
-                                callback=gh.append, right=True)
+                dq2, _ = _gmres(mv, -R.ravel(), prec=apply_prec, rtol=gtol, maxiter=gmres_iter,
+                                callback=gh.append, right=True, **gmres_options)
                 lin2 = float(np.linalg.norm(mv(dq2) + Rf) / rnorm)
                 if np.isfinite(lin2) and (not np.isfinite(lin) or lin2 < lin):
                     dq, lin = dq2, lin2
             linear_steps = len(gh)
+            if self.prec_refresh_steps > 0 and linear_steps >= self.prec_refresh_steps:
+                ilu_state = None
             if timing_meta is not None:
+                costs["gmres_steps"] += linear_steps
+                costs["retries"] += int(retried)
+                costs["retry_steps"] += linear_steps - primary_steps
                 # Count the GMRES callbacks before the separate true-residual sample.
                 # This CFL has already passed through growth/limits for this attempt.
                 linear_attempt = dict(attempt=it, cfl=float(used_cfl), order=order, steps=linear_steps,
@@ -2399,6 +2490,8 @@ class RansSolver:
             self._last_ok = bool(np.isfinite(lin) and lin < 0.5)
             self._last_lin = lin
             if not np.isfinite(lin) or lin > 0.9:      # линейная задача не решилась — уменьшить шаг
+                if timing_meta is not None:
+                    costs["gmres_failures"] += 1
                 retry_cfl = auto_cfl.retry(used_cfl, 0.25) if auto_cfl is not None else max(cfl0, cfl / 4)
                 if verbose:
                     print(f"  it {it:4d}: GMRES не сошёлся ({lin:.2g}), невязка {rn:.3e}, CFL {cfl:.3g} → "
@@ -2428,6 +2521,8 @@ class RansSolver:
                     dq[:, k_] = new * rq - Q[:, k_]
             step = _limited_rans_step(Q, dq, w[:, 3], self.step_limit_cells)
             if step is None:
+                if timing_meta is not None:
+                    costs["invalid_updates"] += 1
                 cfl = auto_cfl.retry(used_cfl, 0.25) if auto_cfl is not None else max(cfl0, cfl / 4)
                 self._last_ok = False
                 reason = f"недопустимая поправка Ньютона отклонена, CFL → {cfl:.3g}"
@@ -2509,21 +2604,10 @@ class RansSolver:
         if n_back:
             status += f"; откатов: {n_back}"
         if R is not None:
-            # Карта и нормы относятся к возвращаемому Q. Используется заданный
-            # пространственный порядок с ограничителем и циркуляцией от этого поля.
-            final_residual = res1 if self.order == 1 else F_["res2f"]
-            gamma = 0.5 * fr["cl"] * self.mach * self.chord if self.vortex_bc else 0.0
-            final_R = np.asarray(final_residual(jnp.asarray(Q), winf_j, jnp.asarray(gamma)))
-            squared = (final_R / self.vol[:, None]) ** 2
-            rc = np.sqrt(np.sum(squared, axis=1))
-            H["final_order"] = self.order
-            H["final_res"] = np.sqrt(np.mean(squared, axis=0))
-            H["final_rn"] = float((self._eq_w * H["final_res"]).sum())
-            H["res_cell"] = np.where(np.isfinite(rc), rc, np.nan).astype(np.float32)
-            H["worst"] = worst_cells(final_R)
+            field_diagnostics(H, Q, fr)
         if timing_meta is not None and control.monitor is not None:
             summary = timing_snapshot()
-            summary.update(status=status, outcome=outcome.value, accepted_steps=len(accepted_it),
+            summary.update(status=status, outcome=outcome.value, final_rn=H.get("final_rn"), r_fs=r_fs,
                            cl=float(fr["cl"]), cd=float(fr["cd"]),
                            median_seconds=float(np.median(attempt_seconds[1:])) if len(attempt_seconds) > 1 else None)
             control.monitor(dict(alpha=float(alpha), it=it, timing_summary=summary))
@@ -2610,14 +2694,20 @@ class RansSolver:
         sub_iter итераций, пока невязка не упадёт в 1/sub_tol раз. Каждые
         frame_every шагов сохраняется кадр (float32).
         callback(k, n, t, cl, cd) → True — остановить. Возвращает словарь:
-        t, cl, cd, cm (по шагам), frames (список (t, Q)), status."""
+        t, cl, cd, cm (по шагам), frames (список (t, Q)), status, sub_relative (последняя невязка
+        подытерации / начальная), sub_converged (достигнут sub_tol)."""
         jax, jnp = self.jax, self.jnp
-        from .bilu import BlockILU0
+        from .bilu import block_ilu_type
         from .krylov import gmres as _gmres
+        if self.lam_xtr_table:
+            self.lam_xtr = lam_xtr_at(self.lam_xtr_table, alpha)
         U = self.mach                                  # V∞ в единицах a∞
         t_unit = self.chord / U                        # c/V∞ в единицах решателя
         if dt is None:
             dt = 1.0 / float(steps_per_chord or 40)
+        if not (np.isfinite(dt) and dt > 0 and np.isfinite(t_end) and t_end > 0
+                and sub_iter >= 1 and 0 < sub_tol < 1):
+            raise ValueError("Проверьте шаг, длительность и критерии подытераций URANS.")
         dtp = float(dt) * t_unit
         n_steps = int(np.ceil(float(t_end) / float(dt) - 1e-9))
         winf = self.freestream(alpha)
@@ -2631,19 +2721,19 @@ class RansSolver:
         Q = self._convert_state(np.array(Q0, float), winf)
         F_ = self._fns()
         resf, jvpf = F_["res2f"], F_["jvp2f"]
+        ilu_type = block_ilu_type(nv, native=bool(self.native_ilu) and jax.config.jax_enable_x64
+                                  and jax.default_backend() == "cpu")
         if (not hasattr(self, "_bilu") or self._bilu.fill != int(self.prec_fill) or self._bilu.k != nv
-                or getattr(self._bilu, "native", False)):
+                or type(self._bilu) is not ilu_type):
             r_, c_ = self._jac1_pattern()
-            self._bilu = BlockILU0(self.nc, r_, c_, k=nv, fill=int(self.prec_fill))
+            self._bilu = ilu_type(self.nc, r_, c_, k=nv, fill=int(self.prec_fill))
             self._tri = None
         cfl = float(cfl or 300.0)
         vol = self.vol[:, None]
         Qn, Qnm1 = Q.copy(), None
         winf_j = jnp.asarray(winf)
-        gam_full = self.gamma_vortex
-        out = dict(t=[], cl=[], cd=[], cm=[], frames=[], sub=[], status="", dt=float(dt), alpha=float(alpha),
+        out = dict(t=[], cl=[], cd=[], cm=[], frames=[], sub=[], sub_relative=[], sub_converged=[], status="", dt=float(dt), alpha=float(alpha),
                    mach=self.mach, re=self.re)
-        fr = self.forces(Q, alpha)
         out["frames"].append((0.0, Q.astype(np.float32)))
         for k in range(1, n_steps + 1):
             if control is not None and control.pause and not control.stop:
@@ -2663,27 +2753,35 @@ class RansSolver:
                 w_[1:3] *= fr_
                 winf_j = jnp.asarray(w_)
             Q = 2 * Qn - Qnm1 if bdf2 else Qn.copy()                      # экстраполяция — начальное приближение
-            if not np.all(Q[:, 0] > 0):
+            if not np.isfinite(Q).all() or not np.all(Q[:, 0] > 0) or not np.all(_step_pressure(Q) > 0):
                 Q = Qn.copy()
             r_first, nsub = None, 0
-            for sub in range(sub_iter):
+            # Оцениваем также поле после последней разрешённой поправки.
+            for sub in range(sub_iter + 1):
                 gm = jnp.asarray(self.gamma_vortex if self.vortex_bc else 0.0)
                 Qj = jnp.asarray(Q)
                 Rs = np.asarray(resf(Qj, winf_j, gm))
                 Rt = Rs + vol * (c0 * Q + c1 * Qn + (c2 * Qnm1 if bdf2 else 0.0)) / dtp
                 rn = float((self._eq_weights() * np.sqrt(np.mean((Rt / vol) ** 2, 0))).sum())
                 if not np.isfinite(rn):
+                    out["status"] = "расходится"
                     break
                 if verbose and verbose > 1:
                     print(f"     подытерация {sub}: невязка {rn:.3e}", flush=True)
                 if r_first is None:
                     r_first = rn
-                elif rn < sub_tol * r_first:
+                if rn <= sub_tol * r_first or sub == sub_iter:
                     break
                 dtau = self.local_dt(Q, cfl)
                 inv_eff = 1.0 / dtau + c0 / dtp                  # V/Δτ + c0·V/Δt на диагонали
                 blocks = self._jac1_values(Qj, winf_j, gm, 1.0 / inv_eff)
-                ilu = self._bilu.factor(blocks)
+                try:
+                    ilu = self._bilu.factor(blocks)
+                except np.linalg.LinAlgError:
+                    ilu = None
+                if ilu is None or not np.isfinite(ilu.invU).all():
+                    out["status"] = "URANS. Вырожденная ILU, физический шаг отклонён"
+                    break
                 Vd = np.broadcast_to(self.vol[:, None] * (inv_eff if inv_eff.ndim == 2 else inv_eff[:, None]),
                                      (self.nc, nv)).ravel()
 
@@ -2692,15 +2790,20 @@ class RansSolver:
                 dq, _ = _gmres(mv, -Rt.ravel(), prec=ilu.solve, rtol=0.05, maxiter=40)
                 dq = dq.reshape(-1, nv)
                 w = np.asarray(self.prim(Qj))
-                wn = np.asarray(self.prim(jnp.asarray(Q + dq)))
-                rel = np.maximum(np.max(-(wn[:, 0] - w[:, 0]) / w[:, 0]), np.max(-(wn[:, 3] - w[:, 3]) / w[:, 3]))
-                Q = Q + (1.0 if rel < 0.2 else 0.2 / rel) * dq
+                update = _limited_rans_step(Q, dq, w[:, 3], 0)
+                if update is None:
+                    out["status"] = "URANS. Недопустимая поправка, физический шаг отклонён"
+                    break
+                Q = update[0]
                 nsub = sub + 1
+            if out["status"]:
+                break
+            out["sub_relative"].append(rn / r_first if r_first else 0.)
+            out["sub_converged"].append(rn <= sub_tol * r_first)
             Qnm1, Qn = Qn, Q.copy()
             fr = self.forces(Q, alpha)
             if self.vortex_bc:
                 self.gamma_vortex = 0.5 * fr["cl"] * self.mach * self.chord
-            gam_full = self.gamma_vortex
             t = k * float(dt)
             for key in ("cl", "cd", "cm"):
                 out[key].append(fr[key])
@@ -2717,8 +2820,9 @@ class RansSolver:
                 out["status"] = "расходится"
                 break
         if not out["status"]:
-            out["status"] = "готово"
-        for key in ("t", "cl", "cd", "cm", "sub"):
+            missed = len(out["sub_converged"]) - sum(out["sub_converged"])
+            out["status"] = "готово" if not missed else f"не достигнут допуск подытераций на {missed} из {n_steps} шагов"
+        for key in ("t", "cl", "cd", "cm", "sub", "sub_relative", "sub_converged"):
             out[key] = np.asarray(out[key])
         return out
 
@@ -3091,6 +3195,13 @@ def _solve_sequence(solver, alphas, idx, states, out, max_iter, verbose, conv, c
             Q, a_src = init[i], None
         elif cand:
             a_src, Q = min(cand, key=lambda c: abs(c[0] - alphas[i]))
+        if getattr(solver, "_snapshot_every", 0):
+            def deliver(result, index=i, send=solver._snapshot_point):
+                result.history["run_options"] = run_options.copy()
+                send(index, result)
+
+            transition = solver.lam_xtr is not None or bool(solver.lam_xtr_table)
+            solver._recovery = (float(alphas[i]), solver.turb_model, transition, solver._snapshot_every, deliver)
         r = _solve_angle(solver, float(alphas[i]), Q, a_src, max_iter, verbose,
                          (lambda it, rn: on_iter(i, it, rn)), conv, control)
         r.history["run_options"] = run_options.copy()
@@ -3247,6 +3358,9 @@ def _rans_chunk(args):
         setattr(solver, k_, v_)
     if rref:
         solver._rref = rref
+    if len(args) > 19 and args[19]:
+        solver._snapshot_every = args[19]
+        solver._snapshot_point = lambda i, result: queue.put(("snapshot", i, result))
     ctl = _ProcControl(queue, skip_gen, stop_ev, cfl_gen, back_gen, ext, timing=timing)
     a1 = float(alphas[idx[0]])
     if cmesh is not None and a0 is not None and abs(a1 - float(a0)) > 2.5 and not init:
@@ -3294,7 +3408,7 @@ def _split_chunks(alphas, seq, i0, w):
 def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None, callback=None,
                max_iter=250, verbose=False, conv=None, control=None, workers=1, init=None, rref=None,
                solver_opts=None, mesh_opts=None, coarse_start="auto", seeds=None, *, checkpoint=None,
-               refine_hook=None):
+               refine_hook=None, snapshot=None):
     """Поляра RANS для одно- или многоэлементного профиля: сетка строится один
     раз (сгущение по линиям следа невязкого решения при среднем угле), углы
     атаки считаются от ближайшего к нулю в обе стороны, каждый — от решения
@@ -3329,6 +3443,10 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
     solver = RansSolver(mesh, mach, re, chord=chord, xref=xr)
     for k_, v_ in (solver_opts or {}).items():          # например {"prec_fill": 3}
         setattr(solver, k_, v_)
+    snapshot_every = int(getattr(control, "snapshot_every", 0)) if snapshot is not None else 0
+    if snapshot_every > 0:
+        solver._snapshot_every = snapshot_every
+        solver._snapshot_point = snapshot
     if refine_hook is not None:
         solver._refine_hook = refine_hook
     if rref:
@@ -3433,7 +3551,7 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
             futs = [ex.submit(_rans_chunk, (mesh, mach, re, chord, xr, alphas, c, Q0, a0, rref, max_iter, conv,
                                             queue, (skip_gen, stop_ev, cfl_gen, back_gen, ext),
                                             {i: init[i] for i in c if i in init}, solver_opts, cmesh, timing,
-                                            checkpoint is not None))
+                                            checkpoint is not None, max(0, snapshot_every)))
                     for c in chunks]
             pending = set(futs)
             while pending:
@@ -3449,6 +3567,8 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
                             control.monitor(d)
                         if "rn" in d and callback and callback(count[0], n, d["it"], d["rn"], None):
                             stop_ev.set()
+                    elif msg[0] == "snapshot":
+                        snapshot(msg[1], msg[2])
                     elif msg[0] == "point":
                         _, i, r = msg
                         out[i] = r

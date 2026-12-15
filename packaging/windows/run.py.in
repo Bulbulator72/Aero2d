@@ -1,0 +1,131 @@
+"""Start the Windows CPU build, installing only the bundled packages on first use."""
+from __future__ import annotations
+
+import hashlib
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+import sys
+import traceback
+
+APP = Path(__file__).resolve().parent
+INSTALL = APP / "install"
+ENV = APP / "env"
+PYTHON = ENV / "Scripts" / "python.exe"
+READY = ENV / ".ready"
+HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Aero2D"
+DATA = HOME / "UserData"
+VC_SHA256 = "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+COMMIT = "__COMMIT__"
+FILES = __FILE_HASHES__
+
+
+def prepare():
+    DATA.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(APP))
+    sys.dont_write_bytecode = True
+    os.environ["MPLCONFIGDIR"] = str(HOME / "Cache" / "matplotlib")
+    os.environ["AERO2D_JAX_CACHE"] = str(HOME / "Cache" / "jax")
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    for name, digest in FILES.items():
+        path = APP / name
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"Файл {name} отсутствует или повреждён. Распакуйте весь архив заново.")
+
+
+def install():
+    import venv
+
+    if sys.version_info[:2] != (3, 12) or sys.maxsize < 2**32 or sys.prefix != sys.base_prefix:
+        raise RuntimeError("Нужен базовый Python 3.12 x64 с Tcl/Tk.")
+    if not (INSTALL / "requirements.lock").is_file():
+        raise RuntimeError("Не хватает установочных файлов. Распакуйте весь архив заново.")
+    print("Создаю локальное окружение Python в папке программы…", flush=True)
+    # This directory belongs only to the extracted copy. Never search for or
+    # rename a virtual environment from an earlier installation.
+    venv.EnvBuilder(with_pip=True, symlinks=False).create(ENV)
+    command = [str(PYTHON), "-I", "-B", "-X", "utf8"]
+    pip = command + ["-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir"]
+    subprocess.run(pip + ["install", "--no-input", "--no-index", "--only-binary=:all:",
+                           "--require-hashes", "--find-links", str(INSTALL),
+                           "--no-compile", "--progress-bar", "off",
+                           "-r", str(INSTALL / "requirements.lock")], check=True)
+    subprocess.run(pip + ["check"], check=True)
+    print("Проверяю запуск окна, JAX и Gmsh…", flush=True)
+    subprocess.run(command + [str(APP / "run.py"), "--check"], check=True)
+    READY.write_text(sys.version.split()[0], encoding="ascii")
+    print("Готово. Для следующих запусков используйте Aero2D.bat.", flush=True)
+
+
+def open_app(check=False):
+    from aero2d import gui, __version__
+    if Path(gui.__file__).resolve() != APP / "aero2d" / "gui.py":
+        raise RuntimeError("Загружена другая копия Aero2D.")
+    gui.App.AUTOSAVE = str(DATA / "aero2d_autosave.a2d")
+    gui.App.SETTINGS = str(DATA / ".aero2d_gui.json")
+    print(f"Aero2D {__version__} ({COMMIT[:10]})  |  {gui.App.AUTOSAVE}", flush=True)
+    if not check:
+        gui.main()
+        return
+
+    import gmsh
+    import jax
+    import jax.numpy as jnp
+    from aero2d import rans, gui_mesh_brush
+    from aero2d._native_cpu import native_status
+    from scipy.sparse.linalg import gmres
+    from inspect import signature
+    window = gui.App()
+    try:
+        window.withdraw()
+        window.update_idletasks()
+        if not hasattr(window, "mesh_brush"):
+            raise RuntimeError("В окне отсутствует кисть сгущения.")
+    finally:
+        window.destroy()
+    if "rtol" not in signature(gmres).parameters:
+        raise RuntimeError("Эта версия SciPy не поддерживает gmres(rtol).")
+    gmsh.initialize(["gmsh", "-nopopup"], readConfigFiles=False)
+    try:
+        gmsh.model.add("Aero2D")
+    finally:
+        gmsh.finalize()
+    jax.config.update("jax_enable_x64", True)
+    u = jnp.array([2., 3.], dtype=jnp.float64)
+    v = jax.jit(lambda x: jnp.dot(x, x))(u)
+    if v.dtype != jnp.float64 or float(v) != 13. or jax.default_backend() != "cpu":
+        raise RuntimeError("Не прошла проверка вычислений JAX CPU FP64.")
+    status = native_status()
+    if os.environ.get("AERO2D_REQUIRE_NATIVE") == "1" and status["backend"] != "native-float64":
+        raise RuntimeError(f"Не прошла проверка нативного ILU. {status.get('reason')}")
+    print("Tk, Gmsh, JAX CPU FP64, RANS и кисть доступны. ILU:", status["backend"])
+
+
+def main():
+    try:
+        prepare()
+        if sys.argv[1:] == ["--install"]:
+            install()
+        else:
+            open_app(check=sys.argv[1:] == ["--check"])
+        return 0
+    except Exception as exc:
+        details = traceback.format_exc()
+        print(details, file=sys.stderr)
+        try:
+            path = HOME / "last-error.log"
+            path.write_text(details, encoding="utf-8-sig")
+            print("Отчёт об ошибке:", path)
+        except OSError:
+            pass
+        if (isinstance(exc, (ImportError, OSError, subprocess.CalledProcessError))
+                and (INSTALL / "vc_redist.x64.exe").is_file()
+                and hashlib.sha256((INSTALL / "vc_redist.x64.exe").read_bytes()).hexdigest() == VC_SHA256):
+            print(r"При ошибке загрузки DLL запустите app\install\vc_redist.x64.exe и повторите запуск.")
+        return 1
+
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    raise SystemExit(main())
