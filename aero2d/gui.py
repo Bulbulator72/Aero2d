@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import os
 import copy
+import json
 import queue
+import tempfile
 import threading
 import time
 import traceback
@@ -18,9 +20,11 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure  # noqa: E402
 from matplotlib import colors as mpl_colors  # noqa: E402
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # noqa: E402
+from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk  # noqa: E402
 
 from . import core  # noqa: E402
+from .gui_theme import GuiTheme  # noqa: E402
+from .plot_theme import ThemedCanvas  # noqa: E402
 
 COLORS = ["#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf", "#8c564b", "#e377c2"]
 
@@ -31,7 +35,7 @@ class PlotTab:
         nb.add(self.frame, text=title)
         self.fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
         self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.fig, master=self.frame)
+        self.canvas = ThemedCanvas(self.fig, master=self.frame)
         NavigationToolbar2Tk(self.canvas, self.frame).update()
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
 
@@ -85,18 +89,24 @@ class App(tk.Tk):
         self.title(f"aero2d — аэродинамика профилей · версия {__version__}")
         self.geometry("1280x880")
         self.minsize(1000, 650)
-        self._init_fonts()
+        settings = self._read_ui_settings()
+        self.dark_theme = tk.BooleanVar(self, value=settings.get("theme") == "dark")
+        self._gui_theme = GuiTheme(self)
+        self._init_fonts(settings)
         self.polars: list[core.Polar] = []
         self.airfoil = None
         self.q: queue.Queue = queue.Queue()
         self.worker = None
         self.stop_flag = threading.Event()
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self._apply_theme(save=False)
         self.preview_airfoil()
         self.after(100, self._poll)
 
     # ------------------------------------------------------------------ UI
     def _build(self):
+        ttk.Style(self).configure("Bad.TEntry", fieldbackground="#fde2df")
         # строка состояния внизу окна (всегда видна)
         sb = ttk.Frame(self, padding=(8, 3))
         sb.pack(side="bottom", fill="x")
@@ -330,15 +340,23 @@ class App(tk.Tk):
         fm.add_separator()
         fm.add_command(label="Очистить графики и таблицу", command=self.clear)
         fm.add_separator()
-        fm.add_command(label="Выход", command=self.destroy)
+        fm.add_command(label="Выход", command=self._request_close)
         mb.add_cascade(label="Файл", menu=fm)
         vm = tk.Menu(mb, tearoff=0)
         vm.add_command(label="Крупнее шрифт", accelerator="Ctrl++", command=lambda: self.set_font_scale(+1))
         vm.add_command(label="Мельче шрифт", accelerator="Ctrl+−", command=lambda: self.set_font_scale(-1))
         vm.add_command(label="Обычный размер", accelerator="Ctrl+0", command=lambda: self.set_font_scale(0))
+        vm.add_separator()
+        vm.add_checkbutton(label="Тёмная тема", variable=self.dark_theme, command=self._apply_theme)
         mb.add_cascade(label="Вид", menu=vm)
         rm = tk.Menu(mb, tearoff=0)
+        rm.add_command(label="Добавить углы к выбранному расчёту…", command=self.add_rans_angles)
+        rm.add_command(label="Локальное сгущение RANS (эксперимент)…", command=self.refinement_dialog)
+        rm.add_command(label="Отчёт о сгущении RANS…", command=self.saved_comparison_report)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
+        rm.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
+        rm.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
+        rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
         rm.add_command(label="Переименовать расчёт…", command=self.rename_result)
         rm.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
@@ -346,6 +364,9 @@ class App(tk.Tk):
         rm.add_separator()
         rm.add_command(label="Отменить последнее изменение", command=self.undo_result_edit)
         mb.add_cascade(label="Расчёты", menu=rm)
+        dm = tk.Menu(mb, tearoff=0)
+        dm.add_command(label="Обратное проектирование…", command=self.open_inverse_design)
+        mb.add_cascade(label="Проектирование", menu=dm)
         for k in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
             self.bind_all(k, lambda _: self.set_font_scale(+1))
         for k in ("<Control-minus>", "<Control-KP_Subtract>"):
@@ -405,12 +426,16 @@ class App(tk.Tk):
                           values=["Давление Cp", "Скорость |V|/V∞", "Число Маха (RANS)",
                                   "Вихревая вязкость μt/μ∞ (RANS)", "Переменная SA ν̃/ν∞ (RANS, SA)",
                                   "Энергия турбулентности k/V∞² (RANS, SST)",
-                                  "Удельная диссипация ω·c/V∞ (RANS, SST)", "Невязка по ячейкам (RANS)",
+                                  "Удельная диссипация ω·c/V∞ (RANS, SST)", *self.RESIDUAL_MAPS,
                                   "Нет (только линии тока)"],
                           state="readonly", width=34)
         cq.pack(side="left")
         Tooltip(cq, "μt/μ∞ — для обеих моделей турбулентности (SA: ρν̃·fv1, SST: ρk/ω). "
-                    "ν̃ — только SA; k и ω — только k-ω SST. ω показана в логарифмической шкале.")
+                    "ν̃ — только SA. k и ω — только k-ω SST. ω показана в логарифмической шкале.\n"
+                    "Для невязки доступны итоговое поле и окно принятых итераций. "
+                    "Колебания — размах без крайних значений в процентах от медианы. "
+                    "Метки показывают ячейки с высокой устойчиво колеблющейся невязкой. "
+                    "Карта до сгущения доступна на исходной сетке эксперимента.")
         cq.bind("<<ComboboxSelected>>", lambda _: self._redraw_field())
         ttk.Label(bar, text="   область: ").pack(side="left")
         from .field import REGIONS
@@ -463,6 +488,11 @@ class App(tk.Tk):
         self.table.bind("<Delete>", lambda _: self.delete_selected_points())
         self.table.bind("<F2>", lambda _: self.rename_result())
         self.result_menu = tk.Menu(self.table, tearoff=0)
+        self.result_menu.add_command(label="Добавить углы…", command=self.add_rans_angles)
+        self.result_menu.add_command(label="Локальное сгущение RANS (эксперимент)…", command=self.refinement_dialog)
+        self.result_menu.add_command(label="Отчёт о сгущении RANS…", command=self.saved_comparison_report)
+        self.result_menu.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
+        self.result_menu.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
         self.result_menu.add_command(label="Переименовать расчёт…", command=self.rename_result)
         self.result_menu.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
         self.result_menu.add_command(label="Удалить расчёт…", command=self.delete_selected_results)
@@ -470,10 +500,10 @@ class App(tk.Tk):
         self.table.heading("#0", text="Расчёт")
         self.table.column("#0", width=260, stretch=True)
         for c, t, w in zip(cols, ["α, °", "Cl", "Cd", "Cd трения", "Cm", "Ch", "x/c перехода, верх",
-                                  "x/c перехода, низ", "Надёжно"], [55, 75, 80, 80, 75, 75, 145, 145, 70]):
+                                  "x/c перехода, низ", "Статус"], [55, 75, 80, 80, 75, 75, 145, 145, 145]):
             self.table.heading(c, text=t)
             self.table.column(c, width=w, anchor="e", stretch=False)
-        self._table_widths = dict(zip(("#0",) + cols, (260, 55, 75, 80, 80, 75, 75, 145, 145, 70)))
+        self._table_widths = dict(zip(("#0",) + cols, (260, 55, 75, 80, 80, 75, 75, 145, 145, 145)))
         self.table.tag_configure("bad", foreground="#b03a2e")
         self.table.tag_configure("group", font="BoldFont")
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.table.yview)
@@ -499,6 +529,31 @@ class App(tk.Tk):
         self.set_font_scale(None)                      # сохранённый размер шрифта — и для панелей, графиков
 
     # ------------------------------------------------------------- профиль
+    def open_inverse_design(self):
+        from .geometry import normalize, read_airfoil_coordinates
+        from .gui_inverse import InverseDesignWindow
+
+        window = getattr(self, "_inverse_window", None)
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        source = self.src.get()
+        try:
+            if source == "mfile" or self.hl_cfg["flap"] or self.hl_cfg["slat"]:
+                raise ValueError("Выберите профиль с одним контуром и отключите механизацию.")
+            if source in ("file", "lib"):
+                path = self.file.get() if source == "file" else self._lib[self.lib_name.get()]
+                if not path:
+                    raise ValueError("Выберите файл координат профиля.")
+                foil = normalize(read_airfoil_coordinates(path))
+            else:
+                foil = self.get_airfoil()
+        except (OSError, ValueError, KeyError) as exc:
+            messagebox.showerror("Обратное проектирование", str(exc), parent=self)
+            return
+        self._inverse_window = InverseDesignWindow(self, foil, self.a0.get(), self.mach.get())
+        self.set_font_scale(None)
+
     def open_file(self):
         p = filedialog.askopenfilename(title="Файл координат профиля",
                                        filetypes=[("Координаты профиля", "*.dat *.txt *.csv"), ("Все файлы", "*.*")])
@@ -537,43 +592,81 @@ class App(tk.Tk):
         except (OSError, ValueError) as error:
             messagebox.showerror("Оси шарниров", str(error), parent=self)
             return
-        window = tk.Toplevel(self)
+
+        def remember(hinges):
+            self._file_hinges[path] = hinges
+            self.preview_airfoil()
+
+        self._edit_hinge_axes(self, elements, self._file_hinges.get(path, ()), remember)
+
+    def _edit_hinge_axes(self, parent, elements, specs, on_apply, *, saved_field=False):
+        window = tk.Toplevel(parent)
         window.title("Оси шарниров")
-        window.transient(self)
+        window.transient(parent)
         frame = ttk.Frame(window, padding=10)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Отметьте подвижные элементы. X, Y и хорда органа задаются в единицах файла.",
-                  wraplength=450).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
-        for col, label in enumerate(("Орган", "X оси", "Y оси", "Хорда органа")):
+        labels = ("Орган", "X оси", "Y оси", "Хорда органа")
+        intro = "Отметьте подвижные элементы. X, Y и хорда органа задаются в единицах геометрии."
+        if saved_field:
+            labels += ("Направление к ЗК, °",)
+            intro += ("\nДля отдельного элемента оставьте направление пустым. Для руля на цельном контуре "
+                      "задайте угол от +X против часовой стрелки. Нагрузка будет взята за осью в этом направлении.")
+        ttk.Label(frame, text=intro, wraplength=560).grid(
+            row=0, column=0, columnspan=len(labels), sticky="w", pady=(0, 6))
+        for col, label in enumerate(labels):
             ttk.Label(frame, text=label).grid(row=1, column=col, sticky="w", padx=4)
-        saved = {entry["body"]: entry for entry in self._file_hinges.get(path, ())}
+        saved = {entry["body"]: entry for entry in specs}
         rows = []
         for body, element in enumerate(elements):
-            name = element.name.capitalize()
             hinge = saved.get(body)
+            name = hinge["name"] if hinge else element.name.capitalize()
             include = tk.BooleanVar(window, value=hinge is not None)
             values = (*hinge["axis"], hinge["chord"]) if hinge is not None else ("", "", "")
+            direction, angle = None, ""
+            if saved_field:
+                direction = hinge.get("direction") if hinge else None
+                if direction is not None:
+                    angle = str(float(np.degrees(np.arctan2(direction[1], direction[0]))))
+                values += (angle,)
             entries = [tk.StringVar(window, value=str(value)) for value in values]
             ttk.Checkbutton(frame, text=name, variable=include).grid(row=body + 2, column=0, sticky="w", padx=4)
             for col, entry in enumerate(entries, 1):
                 ttk.Entry(frame, textvariable=entry, width=12).grid(row=body + 2, column=col, padx=4, pady=2)
-            rows.append((body, name, include, entries))
+            rows.append((body, name, include, entries, direction, angle))
 
         def apply():
             try:
-                hinges = tuple(self._file_hinge(body, name, [entry.get() for entry in entries])
-                               for body, name, include, entries in rows if include.get())
+                hinges = []
+                for body, name, include, entries, direction, initial_angle in rows:
+                    if not include.get():
+                        continue
+                    fields = [entry.get() for entry in entries]
+                    hinge = self._file_hinge(body, name, fields[:3])
+                    if saved_field and fields[3].strip():
+                        try:
+                            angle = float(fields[3].strip().replace(",", "."))
+                            if not np.isfinite(angle):
+                                raise ValueError
+                        except ValueError:
+                            raise ValueError(f"{name}. Введите числом угол направления к задней кромке.") from None
+                        if fields[3].strip() == initial_angle:
+                            hinge["direction"] = direction
+                        else:
+                            angle = np.radians(angle)
+                            hinge["direction"] = (float(np.cos(angle)), float(np.sin(angle)))
+                    hinges.append(hinge)
+                if saved_field and not hinges:
+                    raise ValueError("Отметьте хотя бы один орган управления и задайте его ось.")
             except ValueError as error:
                 messagebox.showerror("Оси шарниров", str(error), parent=window)
                 return
-            self._file_hinges[path] = hinges
             window.destroy()
-            self.preview_airfoil()
+            on_apply(tuple(hinges))
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=len(rows) + 2, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        buttons.grid(row=len(rows) + 2, column=0, columnspan=len(labels), sticky="e", pady=(8, 0))
         ttk.Button(buttons, text="Отмена", command=window.destroy).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Применить", command=apply).pack(side="left")
+        ttk.Button(buttons, text="Пересчитать" if saved_field else "Применить", command=apply).pack(side="left")
         window.bind("<Escape>", lambda _: window.destroy())
         window.grab_set()
 
@@ -719,7 +812,62 @@ class App(tk.Tk):
 
     SETTINGS = os.path.join(os.path.expanduser("~"), ".aero2d_gui.json")
 
-    def _init_fonts(self):
+    def _read_ui_settings(self):
+        try:
+            with open(self.SETTINGS, encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_ui_settings(self, **changes):
+        data = self._read_ui_settings()
+        data.update(changes)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=os.path.dirname(os.path.abspath(self.SETTINGS)),
+                                             prefix=".aero2d-", suffix=".tmp", delete=False) as fh:
+                temporary = fh.name
+                json.dump(data, fh, ensure_ascii=False)
+            os.replace(temporary, self.SETTINGS)
+            temporary = None
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def _plot_canvases(self):
+        canvases = [tab.canvas for tab in vars(self).values() if isinstance(tab, PlotTab)]
+        canvases.extend(self.__dict__[name] for name in ("mesh_canvas", "res_canvas", "mesh_hcanvas")
+                        if name in self.__dict__)
+        inverse_window = getattr(self, "_inverse_window", None)
+        if inverse_window is not None and inverse_window.winfo_exists():
+            canvases.append(inverse_window.canvas)
+        return canvases
+
+    def _apply_theme(self, save=True):
+        dark = self.dark_theme.get()
+        self._gui_theme.apply(dark)
+        for canvas in self._plot_canvases():
+            canvas.set_dark(dark)
+        # ttk row sizes belong to the active theme.
+        self.set_font_scale(None)
+        if save:
+            self._save_ui_settings(theme="dark" if dark else "light")
+
+    def _set_foreground(self, widget, color):
+        theme = self.__dict__.get("_gui_theme")
+        if theme is None:
+            widget.configure(foreground=color)
+        else:
+            theme.set_foreground(widget, color)
+
+    def _init_fonts(self, settings):
         """Именованные шрифты окна; их размер меняется меню «Вид» и запоминается между запусками."""
         from tkinter import font as tkfont
         self._fonts = {n: tkfont.nametofont(n) for n in ("TkDefaultFont", "TkTextFont", "TkFixedFont",
@@ -732,10 +880,8 @@ class App(tk.Tk):
         self._font_base["SmallFont"] = max(self._font_base["TkDefaultFont"] - 1, 7)
         self._font_step = 0
         try:
-            import json
-            with open(self.SETTINGS, encoding="utf-8") as fh:
-                self._font_step = int(json.load(fh).get("font_step", 0))
-        except (OSError, ValueError, AttributeError):
+            self._font_step = min(max(int(settings.get("font_step", 0)), -3), 6)
+        except (TypeError, ValueError, OverflowError):
             pass
         self.set_font_scale(None)
 
@@ -754,10 +900,7 @@ class App(tk.Tk):
             for c, w in self._table_widths.items():
                 self.table.column(c, width=int(w * k))
         # графики: надписи matplotlib крупнее вместе со шрифтом окна (dpi фигуры, размер в пикселях тот же)
-        canv = [t.canvas for t in vars(self).values() if isinstance(t, PlotTab)]
-        canv += [c for c in (getattr(self, "mesh_canvas", None), getattr(self, "res_canvas", None),
-                             getattr(self, "mesh_hcanvas", None)) if c]
-        for c in canv:
+        for c in self._plot_canvases():
             fig, w = c.figure, c.get_tk_widget()
             fig._original_dpi = 100 * k              # Tk-бэкенд пересчитывает dpi от исходного
             fig.set_dpi(100 * k)
@@ -765,12 +908,7 @@ class App(tk.Tk):
                 fig.set_size_inches(w.winfo_width() / fig.dpi, w.winfo_height() / fig.dpi, forward=False)
             c.draw_idle()
         if d is not None:
-            try:
-                import json
-                with open(self.SETTINGS, "w", encoding="utf-8") as fh:
-                    json.dump({"font_step": self._font_step}, fh)
-            except OSError:
-                pass
+            self._save_ui_settings(font_step=self._font_step)
 
     def show_error(self, title, text, details=""):
         """Понятное сообщение об ошибке; техническая трасса — по кнопке «Подробнее»."""
@@ -832,7 +970,7 @@ class App(tk.Tk):
         self.sst_inlet_button.configure(state="normal" if m == "rans" and model.startswith("sst") else "disabled")
         for key, (lb, fr_) in self._cond_rows.items():
             st = "normal" if need.get(key, True) else "disabled"
-            lb.configure(foreground="" if st == "normal" else "#999")
+            self._set_foreground(lb, "" if st == "normal" else "#999")
             for ch_ in fr_.winfo_children():
                 try:
                     ch_.configure(state=st)
@@ -860,8 +998,8 @@ class App(tk.Tk):
             c = float(v)
         except ValueError:
             raise ValueError("Опорная хорда — число или «авто»") from None
-        if c <= 0:
-            raise ValueError("Опорная хорда должна быть > 0")
+        if not np.isfinite(c) or c <= 0:
+            raise ValueError("Опорная хорда должна быть конечной и больше нуля")
         return c
 
     def get_config(self):
@@ -882,6 +1020,9 @@ class App(tk.Tk):
                 # O-блоки строятся по отрезкам файла с сохранением углов и торцов.
                 return els
             from .geometry import repanel
+            from .contour_checks import check_contours
+            # При перераспределении точек касание в исходных данных может исчезнуть.
+            check_contours(els)
             # не меньше точек, чем в файле (мелкие детали — ниша, кромки — не теряются)
             te = 1e-5 if rans else 2e-3        # RANS: торцы кромок сохраняются
             return [repanel(e, max(80, len(e.x) // 2 + 1), keep_frame=True, te_merge=te) for e in els]
@@ -922,8 +1063,17 @@ class App(tk.Tk):
                            os.path.basename(self.mfile.get()) if src == "mfile" else "")
         try:
             af = self.get_config()
+            if isinstance(af, list):
+                from .contour_checks import check_contours
+                gap, pair = check_contours(af)
         except Exception as e:  # noqa: BLE001
             self.status.set(f"Профиль: {e}")
+            if src in ("mfile", "file"):
+                self.airfoil = None
+                ax = self.t_geo.ax
+                ax.clear()
+                ax.text(.5, .5, str(e), ha="center", va="center", transform=ax.transAxes, wrap=True)
+                self.t_geo.draw()
             return
         self.airfoil = af
         ax = self.t_geo.ax
@@ -939,9 +1089,14 @@ class App(tk.Tk):
             ax.set_aspect("equal")
             ax.grid(alpha=0.3)
             ax.legend(fontsize=8)
-            ax.set_title(f"Многоэлементный профиль, элементов: {len(af)}")
-            ax.set_xlabel("x/c")
-            ax.set_ylabel("y/c")
+            caption = f"Элементов {len(af)}"
+            if pair is not None:
+                caption += f"  ·  минимальная щель {gap:.6g} между элементами {pair[0]+1} и {pair[1]+1}"
+            ax.set_title(caption)
+            ax.set_xlabel("x, ед. файла" if src == "mfile" else "x/c")
+            ax.set_ylabel("y, ед. файла" if src == "mfile" else "y/c")
+            if src == "mfile" and not self.__dict__.get("_rans_job_active"):
+                self.status.set(f"Профиль загружен. {caption}. Размеры в единицах файла.")
             self.t_geo.draw()
             return
         ax.plot(af.x, af.y, "-", color="#1f77b4", lw=1.5)
@@ -1005,7 +1160,6 @@ class App(tk.Tk):
                     continue
             except tk.TclError:
                 continue
-            ttk.Style(self).configure("Bad.TEntry", fieldbackground="#fde2df")
             old = w.cget("style")
             w.configure(style="Bad.TEntry")
             w.focus_set()
@@ -1057,13 +1211,28 @@ class App(tk.Tk):
         messagebox.showerror("Проверьте данные", str(e), parent=self)
 
     def run(self):
-        if self.worker and self.worker.is_alive():
+        brush = self.__dict__.get("mesh_brush")
+        if brush and brush.busy:
+            self.status.set("Подождите окончания проверки сетки после мазка.")
+            return
+        if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
+                or (self.worker and self.worker.is_alive())):
             return
         try:
             af = self.get_config()
+            if isinstance(af, list):
+                from .contour_checks import check_contours
+                check_contours(af)
             mach, alphas, niter, re_, ncrit, xtr = self._params()
         except Exception as e:  # noqa: BLE001
             self._input_error(e)
+            return
+        is_mfile = self.src.get() == "mfile"
+        try:
+            ch_multi = self._cref(None if is_mfile else 1.0)
+            ch_rans = self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
+        except ValueError as e:
+            self._input_error(self.InputError(self.cref, "Опорная хорда c", str(e)))
             return
         self.airfoil = af
         method, grid = self.method.get(), self.grid_name.get()
@@ -1073,6 +1242,8 @@ class App(tk.Tk):
         if method == "rans":
             try:
                 rit = int(self.rans_iter.get())
+                if rit < 1:
+                    raise ValueError("Число итераций на угол должно быть положительным.")
                 conv = self.conv_settings()
                 sopts = self.solver_settings()
                 els_, re0, a_mid, mopts, _, sig = self._mesh_inputs()
@@ -1081,27 +1252,49 @@ class App(tk.Tk):
                 return
             mesh0 = self._mesh[1] if self._mesh and self._mesh[0] == sig else None
             rejected_preview = None
-            if mesh0 is not None and getattr(mopts, "ogrid", False) and not self._same_mesh_mode(mesh0, mopts):
+            if mesh0 is not None and (self.__dict__.get("_mesh_rejection") or
+                                      (getattr(mopts, "ogrid", False) and not self._same_mesh_mode(mesh0, mopts))):
                 rejected_preview = self.__dict__.get("_mesh_rejection")
                 mesh0 = None
             geo_sig = self._mesh_signature(af, re_[0], 0.0, None)     # профиль и Re — без настроек сетки
             # уже есть поляра RANS этого профиля на той же сетке, той же моделью — новые углы можно
             # добавить к ней: каждый стартует от ближайшего посчитанного решения, без грубой сетки
             ext = None
-            if len(re_) == 1:
+            if len(re_) == 1 and not getattr(mesh0, "brush_refinement", None):
                 tm_, trn_ = sopts.get("turb_model", "sa"), sopts.get("xtr_source") == "viscous"
+                bodies = af if isinstance(af, list) else [af]
+                chord = ch_rans if ch_rans is not None else max(e.x.max() for e in bodies) - min(e.x.min() for e in bodies)
                 for q_ in reversed(self.polars):
                     c_ = q_.field_ctx or {}
+                    if q_.method != "rans" or c_.get("mesh") is None:
+                        continue
+                    if getattr(c_["mesh"], "brush_refinement", None):
+                        continue  # a manually painted grid has a distinct size distribution
                     same_prod = (tm_ != "sst" or str(c_.get("sst_prod") or "V") == str(sopts.get("sst_prod", "V")))
                     same_inlet = tm_ != "sst" or core.sst_inlet_signature(c_) == core.sst_inlet_signature(sopts)
                     # тот же профиль и Re (сетка — сохранённая с этой поляры; настройки сетки в окне при
                     # продолжении не нужны: после открытия файла .a2d их не надо вспоминать)
                     same_geo = (c_.get("geo_sig") == geo_sig) if c_.get("geo_sig") is not None else c_.get("sig") == sig
+                    saved_bodies = c_.get("elements") or ()
+                    same_geo = (same_geo and len(saved_bodies) == len(bodies)
+                                and all(a.n == b.n and np.allclose(a.coords(), b.coords(), rtol=0,
+                                                                  atol=1e-10 * chord)
+                                        for a, b in zip(saved_bodies, bodies)))
                     same_mesh_mode = self._same_mesh_mode(c_.get("mesh"), mopts)
-                    if (q_.method == "rans" and same_geo and same_mesh_mode
+                    same_chord = np.isclose(c_.get("chord", q_.chord_ref), chord, rtol=1e-10, atol=1e-12)
+                    old_opts = c_.get("solver_opts") or {}
+                    recipe = c_.get("transition_recipe")
+                    same_transition = bool(c_.get("transition") or recipe) == trn_
+                    if trn_:
+                        same_transition = same_transition and recipe is not None and all(
+                            recipe.get(k) == sopts.get(k) for k in ("ncrit", "tu", "xtr_forced"))
+                    if tm_.endswith("aft"):
+                        same_transition = same_transition and all(
+                            old_opts.get(k) == sopts.get(k) for k in ("ncrit", "tu", "xtr_u", "xtr_l"))
+                    if (same_geo and same_mesh_mode and same_chord and same_transition
                             and core.hinge_signature(c_) == core.hinge_signature(hinges)
                             and c_.get("turb_model", "sa") == tm_ and same_prod and same_inlet
-                            and bool(c_.get("transition")) == trn_ and abs(q_.mach - max(mach, 0.1)) < 1e-9
+                            and abs(q_.mach - max(mach, 0.1)) < 1e-9
                             and core.rans_seeds(q_)):
                         ext = q_
                         break
@@ -1114,25 +1307,23 @@ class App(tk.Tk):
                     f"α = {', '.join(f'{a:g}' for a in done_)}°.\n\n"
                     f"Да — добавить к ней углы {', '.join(f'{a:g}' for a in new_) or '(новых нет)'}° на её сетке "
                     f"({ext.field_ctx['mesh'].n_cells} ячеек; {getattr(ext.field_ctx['mesh'], 'generator', 'прежняя сетка')}; "
-                    "настройки сетки в окне не используются): каждый "
-                    "угол стартует от ближайшего уже посчитанного решения, без грубой сетки; посчитанные углы "
-                    "не пересчитываются.\nНет — отдельный расчёт с нуля на сетке по настройкам окна.")
+                    "с сохранёнными физическими условиями и текущим CFL). Готовые углы сохраняются.\n"
+                    "Нет — отдельный расчёт с настройками окна.")
                 if ans is None:
                     return
                 if ans:
                     if not new_:
                         messagebox.showinfo("Продолжить поляру", "Все заданные углы в этой поляре уже сошлись.")
                         return
-                    alphas = np.array(new_)
+                    cfl = {k: sopts[k] for k in core.RANS_CFL_OPTIONS if k in sopts}
+                    self._extend_saved_rans(ext, np.array(new_), rit, cfl, include_incomplete=True)
+                    return
                 else:
                     ext = None
             if ext is None and rejected_preview:
                 self._input_error(ValueError(rejected_preview))
                 return
-            from .rans import RansControl
-            self._begin_live_res()
-            self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
-            self._reset_pause()
+            self._init_rans_controls()
         if isinstance(af, list) and method != "rans":
             if method == "euler":
                 messagebox.showinfo("Механизация", "Для многоэлементного профиля доступны вязкий, RANS и "
@@ -1148,15 +1339,7 @@ class App(tk.Tk):
 
         # всё, что нужно из окна, читается здесь: из потока расчёта переменные Tk
         # трогать нельзя (ошибка «main thread is not in main loop» или зависание)
-        is_mfile = self.src.get() == "mfile"
         nm_multi = os.path.basename(self.mfile.get()) if is_mfile else self.hl_desc.get()
-        try:
-            ch_multi = self._cref(None if is_mfile else 1.0)
-            ch_rans = self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
-        except ValueError as e:
-            self._finish()
-            self._input_error(self.InputError(self.cref, "Опорная хорда c", str(e)))
-            return
         coarse = "auto" if method == "rans" and self.coarse_start.get() else False
         rans_par = bool(self.rans_parallel.get())
 
@@ -1183,20 +1366,19 @@ class App(tk.Tk):
                             break
                         ctl = self._rans_ctl
                         ctl.stop = False
-                        if ext is not None:              # добавить углы к прежней поляре
-                            p_ = core.run_rans(af, alphas, mach, r_, cb, rit, nm, chord=ch_rans,
-                                               mesh=ext.field_ctx["mesh"], mesh_opts=mopts, conv=conv,
-                                               control=ctl, workers=nw, solver_opts=sopts, coarse_start=False,
-                                               seeds=core.rans_seeds(ext), hinges=hinges)
-                            p_.field_ctx["sig"] = sig
-                            p_.field_ctx["geo_sig"] = geo_sig
-                            self.q.put(("replace", ext, core.merge_polars(ext, p_)))
-                            break
+                        accumulated = None
+
+                        def checkpoint(point):
+                            nonlocal accumulated
+                            point.field_ctx.update(sig=sig, geo_sig=geo_sig)
+                            accumulated = point if accumulated is None else core.merge_polars(accumulated, point)
+                            self.q.put(("checkpoint", None, (*ps, accumulated)))
+
                         p_ = core.run_rans(af, alphas, mach, r_, cb, rit, nm,
                                            chord=ch_rans,
                                            mesh=(mesh0 if r_ == re0 else None), mesh_opts=mopts, conv=conv,
                                            control=ctl, workers=nw, solver_opts=sopts,
-                                           coarse_start=coarse, hinges=hinges)
+                                           coarse_start=coarse, hinges=hinges, checkpoint=checkpoint)
                         if p_.field_ctx is not None:
                             p_.field_ctx["sig"] = sig
                             p_.field_ctx["geo_sig"] = geo_sig
@@ -1215,6 +1397,8 @@ class App(tk.Tk):
                     ps = [p]
                 for k, p in enumerate(ps):
                     self.q.put(("done" if k == len(ps) - 1 else "partial", p))
+                if not ps:
+                    self.q.put(("run_cancelled",))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
 
@@ -1228,7 +1412,35 @@ class App(tk.Tk):
             ctl.stop = True
         self.status.set("Остановка после текущей итерации…")
 
-    def _poll(self):
+    def _request_close(self):
+        if self.__dict__.get("_closing"):
+            return
+        if self.__dict__.get("_rans_job_active"):
+            self._closing = True
+            self.stop()
+            return
+        if self.__dict__.get("_save_writer") is not None:
+            self._closing = True
+            self.status.set("Сохраняю расчёты перед выходом…")
+            return
+        self.destroy()
+
+    def _session_polars(self):
+        polars = list(self.polars)
+        # A recoverable angle is separate from completed rows and original polars.
+        polars.extend(self.__dict__.get("_rans_snapshots", {}).values())
+        pending = self.__dict__.get("_last_rans_checkpoint")
+        if pending is None:
+            return polars
+        source, additions = pending
+        if source is not None:
+            for index, polar in enumerate(polars):
+                if polar is source:
+                    polars[index:index + 1] = additions
+                    return polars
+        return polars + list(additions)
+
+    def _poll(self, reschedule=True):
         try:
             while True:
                 msg = self.q.get_nowait()
@@ -1237,7 +1449,21 @@ class App(tk.Tk):
                     self.progress["value"] = msg[2]
                 elif msg[0] == "partial":
                     self.add_polar(msg[1])
+                elif msg[0] == "rans_snapshot":
+                    if msg[2] is None:
+                        self._rans_snapshots.pop(msg[1], None)
+                    else:
+                        self._rans_snapshots[msg[1]] = msg[2]
+                        self._autosave_snapshot(self._session_polars())
+                elif msg[0] == "checkpoint":
+                    self._last_rans_checkpoint = (msg[1], msg[2])
+                    self._autosave_snapshot(self._session_polars())
+                elif msg[0] == "comparison_done":
+                    self._finish_comparison(*msg[1:])
                 elif msg[0] in ("done", "resumed"):
+                    if msg[0] == "resumed":
+                        self._retain_interrupted_angles()
+                    self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[1])
                     self.add_polar(msg[1])
@@ -1255,13 +1481,31 @@ class App(tk.Tk):
                     self.status.set(f"Открыто расчётов: {len(msg[1])} из {msg[2]}"
                                     + (f" · RANS с сохранённой сеткой — {n_r}. Продолжение на вкладке «Невязки»."
                                        if n_r else ""))
+                elif msg[0] == "load_error":
+                    self.status.set("Ошибка открытия расчёта")
+                    if not self.__dict__.get("_closing"):
+                        self.show_error("Открытие расчётов", msg[1], msg[2])
                 elif msg[0] == "saved":
                     self.status.set(msg[1])
+                elif msg[0] == "save_error":
+                    self.status.set(msg[1])
+                    if self.__dict__.pop("_closing", False):
+                        messagebox.showerror("Сохранение расчётов", msg[1], parent=self)
                 elif msg[0] == "replace":                  # поляра дополнена новыми углами
+                    self._retain_interrupted_angles()
+                    self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[2])
                     self.replace_polar(msg[1], msg[2])
                     self._autosave()
+                elif msg[0] == "run_cancelled":
+                    if self._retain_interrupted_angles():
+                        self._autosave()
+                    self._last_rans_checkpoint = None
+                    self._finish()
+                    self.status.set("Расчёт остановлен.")
+                elif msg[0] == "hinge_done":
+                    self._finish_hinge_postprocess(*msg[1:])
                 elif msg[0] == "field":
                     self._draw_field(*msg[1:])
                 elif msg[0] == "field_error":
@@ -1282,17 +1526,50 @@ class App(tk.Tk):
                 elif msg[0] == "mesh":
                     if msg[1] == self._current_mesh_signature():
                         self._set_mesh(*msg[1:])
+                elif msg[0] == "mesh_brush":
+                    self.mesh_brush.finish(*msg[1:])
                 elif msg[0] == "mesh_preview":
                     self._finish_mesh_preview(*msg[1:])
                 elif msg[0] == "error":
+                    self._retain_interrupted_angles()
+                    pending = self.__dict__.pop("_last_rans_checkpoint", None)
+                    if pending is not None:
+                        source, polars = pending
+                        for p in polars:
+                            if source is None:
+                                self.add_polar(p)
+                            else:
+                                self.replace_polar(source, p)
+                        self._autosave()
                     self._finish()
                     self.status.set("Ошибка расчёта")
-                    self.show_error("Ошибка расчёта", msg[1], msg[2] if len(msg) > 2 else "")
+                    if not self.__dict__.get("_closing"):
+                        self.show_error("Ошибка расчёта", msg[1], msg[2] if len(msg) > 2 else "")
         except queue.Empty:
             pass
-        self.after(150, self._poll)
+        if reschedule:
+            if (self.__dict__.get("_closing") and (self.worker is None or not self.worker.is_alive())
+                    and self.__dict__.get("_save_writer") is None):
+                self._poll(reschedule=False)
+                if self.__dict__.get("_closing") and self.__dict__.get("_save_writer") is None:
+                    self.destroy()
+                    return
+            self.after(150, self._poll)
+
+    def _retain_interrupted_angles(self):
+        # Продолжение и расширение поляры исключают остановленный угол
+        # из слияния. Сохраняем его отдельно, не затирая исходное поле.
+        pending = self.__dict__.pop("_rans_snapshots", {})
+        for point in pending.values():
+            self.add_polar(point)
+        return bool(pending)
 
     def _finish(self):
+        self.__dict__.pop("_rans_snapshots", None)
+        self._rans_job_active = False
+        if self.__dict__.pop("_comparison_active", False):
+            for widget in self._manual_rans_widgets:
+                widget.state(["!disabled"])
         self.btn_run.configure(state="normal")
         self._reset_pause()
         self.btn_stop.configure(state="disabled")
@@ -1319,7 +1596,8 @@ class App(tk.Tk):
         p.label = self._unique_result_name(p.label)
         self.polars.append(p)
         n_ok = int(p.ok.sum())
-        self.status.set(f"Готово: {p.label}. Надёжных точек {n_ok} из {len(p.alpha)}.")
+        counted = "Принято точек" if p.method == "rans" else "Надёжных точек"
+        self.status.set(f"Готово: {p.label}. {counted} {n_ok} из {len(p.alpha)}.")
         self.notes.insert("end", f"■ {p.label}\n" + "".join(f"   • {t}\n" for t in p.notes + [core.coef_note(p)])
                           + "\n")
         fmt = lambda arr, k, f: "—" if arr is None or not np.isfinite(arr[k]) else format(arr[k], f)
@@ -1332,7 +1610,7 @@ class App(tk.Tk):
             row = self.table.insert(grp, "end", text="", tags=() if p.ok[k] else ("bad",), values=(
                 f"{p.alpha[k]:g}", f"{p.cl[k]:.4f}", fmt(p.cd, k, ".5f"), fmt(p.cdf, k, ".5f"),
                 f"{p.cm[k]:.4f}", ch, fmt(p.xtr_u, k, ".3f"), fmt(p.xtr_l, k, ".3f"),
-                "да" if p.ok[k] else "нет"))
+                core.rans_point_status(p, k) or ("Принято" if p.ok[k] else "Не принято")))
             self.__dict__.setdefault("_point_rows", {})[row] = (p, k)
         if not getattr(self, "_rebuilding_results", False):
             self._refresh_result_selectors(field_choice=p.label if p.field_ctx is not None else None)
@@ -1360,16 +1638,24 @@ class App(tk.Tk):
             choices[label] = p
         return choices
 
+    @staticmethod
+    def _has_saved_rans_field(p):
+        ctx = p.field_ctx or {}
+        states = ctx.get("states")
+        return (p.method == "rans" and ctx.get("mesh") is not None
+                and bool(ctx.get("elements")) and states is not None
+                and len(states) == len(p.alpha) and any(state is not None for state in states))
+
     def hinge_results_dialog(self):
-        choices = self._polar_choices(p for p in self.polars if self._hinge_series(p))
+        choices = self._polar_choices(p for p in self.polars if self._hinge_series(p) or self._has_saved_rans_field(p))
         if not choices:
-            messagebox.showinfo("Шарнирные моменты", "Сначала рассчитайте профиль с заданными осями шарниров.",
-                                parent=self)
+            messagebox.showinfo("Шарнирные моменты", "Откройте расчёт .a2d с сохранённым полем RANS "
+                                "или выполните расчёт с заданными осями шарниров.", parent=self)
             return
-        picked = self._selected_results()
+        picked = self._result_for_edit()
         selected = next(reversed(choices))
-        if len(picked) == 1:
-            selected = next((label for label, p in choices.items() if p is picked[0]), selected)
+        if picked is not None:
+            selected = next((label for label, p in choices.items() if p is picked), selected)
         window = tk.Toplevel(self)
         window.title("Шарнирные моменты")
         window.transient(self)
@@ -1379,14 +1665,19 @@ class App(tk.Tk):
         controls.pack(fill="x")
         ttk.Label(controls, text="Расчёт").pack(side="left", padx=(0, 6))
         current = tk.StringVar(window, value=selected)
-        selector = ttk.Combobox(controls, textvariable=current, values=list(choices), state="readonly", width=64)
+        selector = ttk.Combobox(controls, textvariable=current, values=list(choices), state="readonly", width=54)
         selector.pack(side="left", fill="x", expand=True)
         ttk.Label(frame, justify="left", text="Ch = M′ш / (q∞ · c²орг), где cорг — хорда органа.\n"
-                   "Положительный момент направлен по часовой стрелке на чертеже.").pack(anchor="w", pady=6)
-        columns = ("alpha", "organ", "ch", "x", "y", "chord", "ok")
+                   "Положительный момент направлен по часовой стрелке на чертеже.\n"
+                   "По опорной хорде — тот же момент относительно оси шарнира с нормировкой на q∞ · c²оп.").pack(
+                       anchor="w", pady=6)
+        message = tk.StringVar(window)
+        ttk.Label(frame, textvariable=message, anchor="w").pack(fill="x", pady=(0, 4))
+        columns = ("alpha", "organ", "ch", "pressure", "friction", "reference", "x", "y", "chord", "ok")
         table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse", height=14)
-        labels = ("α, °", "Орган", "Ch", "X оси", "Y оси", "Хорда органа", "Надёжно")
-        for key, label, width in zip(columns, labels, (65, 175, 85, 90, 90, 110, 80)):
+        labels = ("α, °", "Орган", "Ch", "Давление", "Трение", "По опорной хорде", "X оси", "Y оси",
+                  "Хорда органа", "Надёжно")
+        for key, label, width in zip(columns, labels, (50, 130, 85, 84, 84, 128, 83, 83, 108, 80)):
             table.heading(key, text=label)
             table.column(key, width=width, anchor="w" if key == "organ" else "e", stretch=key == "organ")
         table.tag_configure("bad", foreground="#b03a2e")
@@ -1398,22 +1689,88 @@ class App(tk.Tk):
         def refresh(_=None):
             table.delete(*table.get_children())
             p = choices[current.get()]
+            entries = self._hinge_series(p)
+            has_field = self._has_saved_rans_field(p)
+            edit.configure(state="normal" if has_field else "disabled")
+            message.set("" if entries else "Задайте оси, чтобы вычислить моменты по сохранённому полю RANS.")
             show = lambda value: "—" if value is None or not np.isfinite(value) else f"{value:.6g}"
             for k, alpha in enumerate(p.alpha):
-                for entry in self._hinge_series(p):
+                for entry in entries:
                     x, y = entry.get("axis", (None, None))
+                    chord = entry.get("chord")
+                    ch = entry["ch"][k]
+                    pressure, friction = entry.get("ch_pressure"), entry.get("ch_friction")
                     table.insert("", "end", tags=() if p.ok[k] else ("bad",), values=(
-                        f"{alpha:g}", entry["name"], show(entry["ch"][k]), show(x), show(y),
-                        show(entry.get("chord")), "да" if p.ok[k] else "нет"))
+                        f"{alpha:g}", entry["name"], show(ch),
+                        show(pressure[k] if pressure is not None else None),
+                        show(friction[k] if friction is not None else None),
+                        show(ch * (chord / p.chord_ref)**2 if chord is not None else None),
+                        show(x), show(y), show(chord), "—" if not np.isfinite(ch) else ("да" if p.ok[k] else "нет")))
 
+        def recalculate():
+            if not self._edit_results_allowed() or getattr(self, "_hinge_pending", False):
+                return
+            label = current.get()
+            p = choices[label]
+            if not any(result is p for result in self.polars):
+                messagebox.showinfo("Шарнирные моменты", "Этот расчёт изменился. Откройте список заново.",
+                                    parent=window)
+                return
+            ctx = p.field_ctx
+            specs = (ctx.get("solver_opts") or {}).get("hinges") or self._hinge_series(p)
+            specs = tuple(spec for spec in specs if "body" in spec)
+
+            def on_finish(replacement):
+                if window.winfo_exists():
+                    if replacement is not None:
+                        choices[label] = replacement
+                    refresh()
+
+            def apply(hinges):
+                edit.configure(state="disabled")
+                message.set("Интегрирование нагрузки по сохранённому полю…")
+                self._start_hinge_postprocess(p, hinges, on_finish)
+
+            self._edit_hinge_axes(window, ctx["elements"], specs, apply, saved_field=True)
+
+        edit = ttk.Button(controls, text="Задать оси и пересчитать…", command=recalculate)
+        edit.pack(side="left", padx=(6, 0))
         selector.bind("<<ComboboxSelected>>", refresh)
         refresh()
+
+    def _start_hinge_postprocess(self, p, hinges, on_finish):
+        self._hinge_pending = True
+        self.status.set("Шарнирные моменты по сохранённому полю RANS…")
+
+        def job():
+            try:
+                new = core.recompute_rans_hinges(p, hinges)
+                self.q.put(("hinge_done", p, new, on_finish, None))
+            except Exception as error:  # noqa: BLE001
+                self.q.put(("hinge_done", p, None, on_finish, (str(error), traceback.format_exc())))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _finish_hinge_postprocess(self, old, new, on_finish, error):
+        self._hinge_pending = False
+        if error is not None:
+            self.status.set("Ошибка пересчёта шарнирных моментов")
+            self.show_error("Шарнирные моменты", *error)
+        elif any(p is old for p in self.polars):
+            self._remember_result_edit()
+            self.replace_polar(old, new, preserve_undo=True)
+            self._autosave()
+            self.status.set(f"Шарнирные моменты пересчитаны · {new.label}")
+        else:
+            new = None
+            self.status.set("Выбранный расчёт был изменён, шарнирные моменты не записаны.")
+        on_finish(new)
 
     def _style(self, ax, xl, yl):
         ax.grid(alpha=0.3)
         ax.set_xlabel(xl)
         ax.set_ylabel(yl)
-        if self.polars:
+        if self.polars and ax.get_legend_handles_labels()[0]:
             ax.legend(fontsize=8)
 
     def _series(self, ax, x, y, ok, color, label, linestyle="-"):
@@ -1491,9 +1848,12 @@ class App(tk.Tk):
             if len(k) == 0:
                 continue
             k = k[0]
+            if k >= len(p.cp_x) or k >= len(p.cp) or p.cp_x[k] is None or p.cp[k] is None:
+                # Сохранённое поле можно просматривать и без кривой Cp.
+                continue
             ax.plot(p.cp_x[k], p.cp[k], "-", color=COLORS[i % len(COLORS)], lw=1.3,
                     label=p.label + ("" if p.ok[k] else " (НЕ сошёлся)"))
-            if p.cp_inv:
+            if p.cp_inv is not None and k < len(p.cp_inv) and p.cp_inv[k] is not None:
                 ax.plot(p.cp_x[k], p.cp_inv[k], ":", color=COLORS[i % len(COLORS)], lw=1.0,
                         label="  то же без вязкости")
         if self.polars and self.polars[-1].mach > 0:
@@ -1582,7 +1942,7 @@ class App(tk.Tk):
 
         def job():
             try:
-                f = compute_field(p.field_ctx, k, box)
+                f = compute_field(p.field_ctx, k, box, chord_axes=True)
                 self.q.put(("field", p.label, f, key))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("field_error", str(e), key))
@@ -1868,6 +2228,61 @@ class App(tk.Tk):
             w.after(90, step, j + 1)
         step()
 
+    RESIDUAL_MAPS = {"Невязка по ячейкам (RANS)": "final",
+                     "Невязка · медиана окна": "median",
+                     "Невязка · колебания окна": "oscillation",
+                     "Невязка · до сгущения": "before"}
+
+    @staticmethod
+    def _residual_map(f, mode):
+        """Return one value per visible triangle. Never average markers across a wall."""
+        from .residual_window import WINDOW_SIZE
+
+        data = f.get("residual", {})
+        window = data.get("before" if mode == "before" else "current")
+        caption = ""
+        if window and mode != "final":
+            count = window["count"]
+            caption = f"Принято в окне {count}/{WINDOW_SIZE} · порядок {window['order']}"
+            if count == WINDOW_SIZE:
+                marker = "Кандидаты у профиля" if mode == "before" else "Высокая колеблющаяся невязка"
+                caption += f" · {marker.lower()} в {len(window['xy'])} яч."
+            if mode == "before":
+                caption = f"До сгущения, итерация {window['iteration']} · " + caption
+        if mode == "final":
+            if "final" not in data:
+                raise ValueError("Для этого угла нет сохранённой карты невязки RANS.")
+            values = data["final"]
+            xy, marker = data["worst_xy"], "Максимумы итоговой невязки"
+            name = "lg невязки в ячейке (сохранённое поле)"
+        else:
+            if not window:
+                if mode == "before":
+                    raise ValueError("Выберите контрольный результат на исходной сетке эксперимента. "
+                                     "Для этого угла нет среза до сгущения.")
+                raise ValueError("Для этого угла нет статистики окна. Она собирается при стационарном расчёте RANS.")
+            needed = 4 if mode == "oscillation" else 1
+            if count < needed:
+                raise ValueError(f"{caption}. Для карты нужно минимум {needed}.")
+            xy = window["xy"] if count == WINDOW_SIZE else ()
+            marker = marker if count == WINDOW_SIZE else ""
+            if mode == "oscillation":
+                values = window["oscillation"]
+                name = "Размах без крайних значений, % от медианы"
+            else:
+                values = window["median"]
+                name = "lg медианы нормированной невязки"
+        z = np.asarray(values[data["tri_cells"]], float)
+        if not np.isfinite(z).any():
+            raise ValueError("В выбранной области нет значений невязки.")
+        if mode == "oscillation":
+            z, cmap, limits = 100. * z, "magma", (0., 100.)
+        else:
+            z = np.log10(np.maximum(z, 1e-30))
+            hi = np.max(z[np.isfinite(z)])
+            cmap, limits = "inferno", (hi - 6, hi)
+        return z, cmap, name, limits, caption, xy, marker
+
     def _redraw_field(self):
         """Перерисовать уже рассчитанное поле (смена величины, линий тока)."""
         last = getattr(self, "_field_last", None)
@@ -1895,6 +2310,8 @@ class App(tk.Tk):
         ax = fig.add_subplot(111)
         X, Y = f["X"], f["Y"]
         qty = self.fl_qty.get()
+        residual = self.RESIDUAL_MAPS.get(qty)
+        caption = ""
         if qty.startswith("Давление"):
             z, cmap, name = f["cp"], "RdBu_r", "Cp"
             lo = max(np.nanpercentile(z, 1), -6.0)
@@ -1902,15 +2319,15 @@ class App(tk.Tk):
         elif qty.startswith("Скорость"):
             z, cmap, name = f["speed"], "viridis", "|V| / V∞"
             levels = np.linspace(np.nanpercentile(z, 0.5), min(np.nanpercentile(z, 99.5), 3.0), 41)
-        elif qty.startswith("Невязка"):
-            if "res_cell" not in f:
-                self.status.set("Невязка по ячейкам есть только в расчёте RANS.")
-                z, name = None, "линии тока"
-            else:
-                z = np.log10(np.maximum(f["res_cell"], 1e-30))
-                cmap, name = "inferno", "lg невязки в ячейке (последняя итерация)"
-                hi = np.nanmax(z)
-                levels = np.linspace(hi - 6, hi + 1e-9, 41)
+        elif residual:
+            try:
+                z, cmap, name, levels, caption, markers, marker_label = self._residual_map(f, residual)
+            except ValueError as exc:
+                ax.set_axis_off()
+                ax.text(.5, .5, str(exc), ha="center", va="center", transform=ax.transAxes, wrap=True)
+                self.status.set(str(exc))
+                self.t_fl.draw()
+                return
         elif qty.startswith(("Число Маха", "Вихревая", "Переменная SA", "Энергия турб", "Удельная дисс")):
             key, cmap, name = {"Число": ("mach_local", "viridis", "M"),
                                "Вихре": ("mut", "magma", "μt / μ∞"),
@@ -1932,7 +2349,12 @@ class App(tk.Tk):
         else:
             z, name = None, "линии тока"
         nk = {"Cp": "cp", "|V| / V∞": "speed"}.get(name, key if z is not None else None)
-        if z is not None and "node" in f and nk in f["node"]:
+        if residual:
+            c = ax.tripcolor(*f["tri"], facecolors=z, shading="flat", cmap=cmap,
+                             vmin=levels[0], vmax=levels[-1], rasterized=True)
+            fig.colorbar(c, ax=ax, label=name, shrink=0.85,
+                         extend="max" if residual == "oscillation" else "min")
+        elif z is not None and "node" in f and nk in f["node"]:
             # RANS: заливка по самой расчётной сетке (плавно внутри треугольников) — гладкий контур
             # тел, слой и след с той же детализацией, что в расчёте
             from matplotlib.tri import Triangulation
@@ -1951,7 +2373,8 @@ class App(tk.Tk):
         elif z is not None:
             c = ax.contourf(X, Y, z, levels=levels, cmap=cmap, extend="both")
             fig.colorbar(c, ax=ax, label=name, shrink=0.85)
-        if self.fl_lines.get() or z is None:
+        # The saved flow vectors belong to the final field, not the pre-split snapshot.
+        if residual != "before" and (self.fl_lines.get() or z is None):
             ys = np.linspace(Y.min(), Y.max(), 34)
             seeds = np.column_stack([np.full_like(ys, X.min() + 1e-3 * (X.max() - X.min())), ys])
             U = np.nan_to_num(f["U"]); V = np.nan_to_num(f["V"])
@@ -1969,10 +2392,9 @@ class App(tk.Tk):
                     sp.arrows.set_alpha(0.55)
         for bx, by in f.get("bodies", [f["body"]]):
             ax.fill(bx, by, facecolor="#3a3a3a", edgecolor="#d8d8d8", lw=0.6, zorder=3)
-        if "worst_xy" in f and len(f["worst_xy"]) and qty.startswith("Невязка"):   # отладка — не в отчёт
-            wx_, wy_ = f["worst_xy"][:, 0], f["worst_xy"][:, 1]
-            ax.plot(wx_, wy_, "o", mfc="none", mec="#00e5ff", ms=11, mew=1.6, zorder=5,
-                    label="ячейки с наибольшей невязкой")
+        if residual and len(markers):
+            ax.plot(*markers.T, "o", mfc="none", mec="#00e5ff", ms=8 if residual == "final" else 4,
+                    mew=1.2, zorder=5, label=marker_label)
             ax.legend(loc="upper right", fontsize=7)
         if "disp" in f:
             for dx, dy in f["disp"]:
@@ -1985,9 +2407,11 @@ class App(tk.Tk):
         ax.set_aspect("equal")
         extra = "; жёлтым — граница вытеснения (контур + δ*) и линия следа" if "disp" in f else ""
         warn = "" if f.get("converged", True) else " — РАСЧЁТ НЕ СОШЁЛСЯ"
-        ax.set_title(f"{label}, α = {f['alpha']:g}°{warn}\n{name}{extra}", fontsize=9)
-        ax.set_xlabel("x/c")
-        ax.set_ylabel("y/c")
+        ax.set_title(f"{label}, α = {f['alpha']:g}°{warn}\n{name}{extra}" +
+                     ("\n" + caption if caption else ""), fontsize=9)
+        shifted = np.any(f.get("origin", 0))
+        ax.set_xlabel("(x−x₀)/c" if shifted else "x/c")
+        ax.set_ylabel("(y−y₀)/c" if shifted else "y/c")
         self.t_fl.draw()
         self.status.set("Поле течения построено.")
 
@@ -1999,7 +2423,8 @@ class App(tk.Tk):
     )
     MESH_FIELDS = [
         ("yplus", "y⁺ первой ячейки", "1", "1 — для SA без пристеночных функций; больше — грубее и быстрее"),
-        ("ratio", "рост высоты слоя", "1.2", "отношение высот соседних слоёв у стенки (1.1–1.3)"),
+        ("ratio", "рост высоты слоя", "1.2", "целевое отношение высот соседних рядов (может уменьшаться в узких местах)"),
+        ("layer_count", "Рядов у стенки (0 — авто)", "0", ""),
         ("bl_thickness", "толщина слоя четырёхуг., c", "0", "0 — авто: O-grid 0,006c; 0,02c у одного профиля, 0,01c с механизацией (до 0,3 ширины щели)"),
         ("n_surface", "точек на сторону (осн. эл.)", "0", "0 — как в контуре; у закрылков — пропорц. хорде. Для O-grid с механизацией оставьте 0."),
         ("near_size", "ячейки у стенок и в щелях, c", "0", "0 — авто: 0,004c у профиля, 0,001c с механизацией. Для O-grid с механизацией — 0,01c до подстройки под щель."),
@@ -2029,6 +2454,15 @@ class App(tk.Tk):
             ttk.Label(side, text=lbl).grid(row=2 * r + 1, column=0, sticky="w", pady=(3, 0))
             entry = ttk.Entry(side, textvariable=v, width=8)
             entry.grid(row=2 * r + 1, column=1, sticky="w", pady=(3, 0))
+            if key == "layer_count":
+                self._mesh_layer_count_entry = entry
+                Tooltip(entry, "Число ячеек по нормали к стенке. При 0 программа подбирает его по толщине слоя. "
+                               "При ручном числе рядов толщина рассчитывается по y⁺ и росту высоты. "
+                               "Для слоя gmsh число рядов служит целью. "
+                               "В режиме all-quad введите чётное число от 4. Для структурированной сетки "
+                               "число рядов кратно удвоенному числу делений внешнего блока, с минимумом в две такие группы.")
+            if key == "bl_thickness":
+                self._mesh_bl_thickness_entry = entry
             if key == "wake_half_width":
                 self._wake_half_width_entry = entry
                 Tooltip(entry, "Полоса мелких внешних ячеек вокруг линий следа за последней задней кромкой. "
@@ -2086,6 +2520,7 @@ class App(tk.Tk):
                   foreground="#555", font="SmallFont", wraplength=230).grid(row=0, column=0, sticky="w")
         ttk.Button(self._reference_controls, text="Хорда c = 1", command=self._reference_chord_preset).grid(
             row=1, column=0, sticky="w", pady=(2, 0))
+        self.mesh_vars["layer_count"].trace_add("write", self._sync_wall_layer_controls)
         self._sync_structured_controls()
         self.mesh_tr = tk.BooleanVar(value=True)
         cbt = ttk.Checkbutton(side, text="сгущать у точки перехода (SA-AFT)", variable=self.mesh_tr)
@@ -2121,7 +2556,9 @@ class App(tk.Tk):
         from .rans_mesh import QUALITY_METRICS
         self._qm_names = {"нет (только сетка)": None}
         self._qm_names.update({v[0]: k for k, v in QUALITY_METRICS.items()})
-        ttk.Label(bar, text="   качество (как в ICEM): ").pack(side="left")
+        from .mesh_diagnostics import FACE_GUIDES
+        self._qm_names.update({v[0]: k for k, v in FACE_GUIDES.items()})
+        ttk.Label(bar, text="   качество: ").pack(side="left")
         self.mesh_qm = tk.StringVar(value="нет (только сетка)")
         cq_ = ttk.Combobox(bar, textvariable=self.mesh_qm, values=list(self._qm_names), state="readonly", width=20)
         cq_.pack(side="left")
@@ -2137,7 +2574,7 @@ class App(tk.Tk):
         ttk.Label(qp, textvariable=self.mesh_qsum2, foreground="#555").grid(row=1, column=0, columnspan=2,
                                                                           sticky="w")
         cols = ("worst", "norm", "bad", "where")
-        self.mesh_qt = ttk.Treeview(qp, columns=cols, show="tree headings", height=5, selectmode="browse")
+        self.mesh_qt = ttk.Treeview(qp, columns=cols, show="tree headings", height=7, selectmode="browse")
         self.mesh_qt.heading("#0", text="Показатель")
         self.mesh_qt.column("#0", width=180, stretch=False)
         for c, t, w in zip(cols, ("Худшее", "Норма", "Хуже нормы", "Где худшая (x; y)"),
@@ -2152,18 +2589,25 @@ class App(tk.Tk):
         ttk.Label(qp, textvariable=self.mesh_qhint, foreground="#555", wraplength=560).grid(
             row=3, column=0, sticky="w")
         self.mesh_hfig = Figure(figsize=(2.6, 1.6), dpi=100, layout="constrained")
-        self.mesh_hcanvas = FigureCanvasTkAgg(self.mesh_hfig, master=qp)
+        self.mesh_hcanvas = ThemedCanvas(self.mesh_hfig, master=qp)
         self.mesh_hcanvas.get_tk_widget().grid(row=2, column=1, rowspan=2, sticky="nsew", padx=(8, 0))
+        ttk.Button(qp, text="Диагностика сетки…", command=self.show_preview_mesh_diagnostics).grid(
+            row=4, column=0, sticky="w", pady=(3, 0))
         qp.columnconfigure(0, weight=1)
         self._mesh_qrows = {}
         self._draw_quality_hist(None)
         self.mesh_fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
-        self.mesh_canvas = FigureCanvasTkAgg(self.mesh_fig, master=right)
+        self.mesh_canvas = ThemedCanvas(self.mesh_fig, master=right)
         NavigationToolbar2Tk(self.mesh_canvas, right).update()
         self.mesh_canvas.get_tk_widget().pack(fill="both", expand=True)
         self._mesh = None            # (подпись, сетка)
         self._mesh_preview_request = None
         self._mesh_input_check_pending = False
+        from .gui_mesh_brush import MeshBrush
+        self.mesh_brush = MeshBrush(self, right, qp)
+        Tooltip(self.mesh_brush.toggle, "Постройте гибридную сетку С-блока, затем выделите область "
+                "левой кнопкой мыши. Радиус задаётся в долях хорды. Шаг уменьшается к центру мазка. "
+                "Кисть не меняет пристеночные ряды. Перед рисованием выключите панораму и лупу.")
 
     def reset_mesh_opts(self):
         for key, _, val, _ in self.MESH_FIELDS:
@@ -2174,7 +2618,8 @@ class App(tk.Tk):
         self._sync_structured_controls()
 
     def _sync_structured_controls(self):
-        generator = self.MESH_GENERATORS.get(self.mesh_gen.get())
+        generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
+        self._sync_wall_layer_controls()
         self._sync_wake_band_control()
         upper_button = self.__dict__.get("_upper_refinement_button")
         if upper_button is not None:
@@ -2196,6 +2641,19 @@ class App(tk.Tk):
                 reference_controls.grid_remove()
         if getattr(self, "_mesh", None):
             self.draw_mesh()
+
+    def _sync_wall_layer_controls(self, *_):
+        entry = self.__dict__.get("_mesh_layer_count_entry")
+        if entry is None:
+            return
+        generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
+        enabled = generator in self.WALL_LAYER_GENERATORS
+        try:
+            prescribed_count = enabled and int(self.mesh_vars["layer_count"].get()) > 0
+        except ValueError:
+            prescribed_count = False
+        entry.configure(state="normal" if enabled else "disabled")
+        self._mesh_bl_thickness_entry.configure(state="disabled" if prescribed_count else "normal")
 
     def _sync_wake_band_control(self):
         entry = self.__dict__.get("_wake_half_width_entry")
@@ -2282,13 +2740,22 @@ class App(tk.Tk):
                        "O-grid blocking (до 400 000 ячеек)": "ogrid",
                        "O-grid со следом закрылка": "ogrid_wake",
                        "C-grid по статье (NLR 7301)": "cgrid_reference"}
+    WALL_LAYER_GENERATORS = (True, False, "all_quad", "structured", "icem", "ogrid", "ogrid_wake")
 
     def mesh_opts(self):
-        from .rans_mesh import MeshOptions
+        from .rans_mesh import MeshOptions, validate_wall_layer_count
         generator = self.MESH_GENERATORS.get(self.mesh_gen.get(), True)
         wake_refine = self.mesh_wake.get()
+        layer_count = 0
+        if generator in self.WALL_LAYER_GENERATORS:
+            try:
+                layer_count = int(self.mesh_vars["layer_count"].get())
+            except ValueError:
+                raise ValueError("Сетка: число рядов у стенки — целое число, 0 — авто") from None
         kw = {}
         for key, lbl, _, _ in self.MESH_FIELDS:
+            if key == "layer_count" or (layer_count > 0 and key == "bl_thickness"):
+                continue
             if key == "wake_half_width" and (generator is not True or not wake_refine):
                 continue
             if key in ("upper_refine_height", "upper_refine_size") and generator is not True:
@@ -2312,8 +2779,11 @@ class App(tk.Tk):
                     raise ValueError
             except (ValueError, AttributeError):
                 raise ValueError("Структурированная сетка: делений внешнего блока — целое число от 2 до 4") from None
+        validate_wall_layer_count(layer_count, all_quad=generator == "all_quad",
+                                  structured=structured, structured_subdivisions=divisions)
         return MeshOptions(wake_refine=wake_refine, transition_refine=None if self.mesh_tr.get() else False,
                            cblock=generator is not False, all_quad=generator == "all_quad",
+                           layer_count=layer_count,
                            structured=structured, structured_subdivisions=divisions,
                            icem=generator == "icem", ogrid=generator in ("ogrid", "ogrid_wake", "cgrid_reference"),
                            ogrid_wake=generator == "ogrid_wake", cgrid_reference=generator == "cgrid_reference", **kw)
@@ -2407,6 +2877,23 @@ class App(tk.Tk):
         span = lambda a: str(min(a)) if min(a) == max(a) else f"{min(a)}–{max(a)}"
         return f"\nБлоков: {len(sizes)}; ячеек по направлениям блока: {span(ni)} × {span(nj)}."
 
+    @staticmethod
+    def _wall_layer_info(mesh, chord, show_requested=True):
+        parts = []
+        counts = getattr(mesh, "wall_layer_counts", ())
+        target = getattr(mesh, "wall_layer_target_thickness", None)
+        requested = (getattr(mesh, "mesh_opts", None) or {}).get("layer_count", 0)
+        if counts:
+            if all(count == counts[0] for count in counts):
+                parts.append(f"Рядов у стенки — {counts[0]}.")
+            else:
+                parts.append("Рядов у стенки по элементам — " + ", ".join(map(str, counts)) + ".")
+        elif requested and show_requested:
+            parts.append(f"Целевое число рядов у стенки — {requested}.")
+        if target is not None and chord:
+            parts.append(f"Расчётная толщина слоя — {target / chord:.4g} c.")
+        return " ".join(parts)
+
     def _mesh_inputs(self):
         af = self.get_config()
         mach, alphas, niter, re_, ncrit, xtr = self._params()
@@ -2457,13 +2944,17 @@ class App(tk.Tk):
         return sig
 
     def _clear_mesh_preview(self, message):
+        if brush := self.__dict__.get("mesh_brush"):
+            brush.bind_grid()
         self._mesh = None
         self._mesh_rejection = None
         self._mesh_cq = None
+        self._preview_diagnostics = None
+        self._mesh_face_cq = {}
         self._mesh_qrows = {}
         self.mesh_qt.delete(*self.mesh_qt.get_children())
         self.mesh_qsum.set("Постройте сетку для текущих параметров.")
-        self.mesh_qsum_lbl.configure(foreground="#555")
+        self._set_foreground(self.mesh_qsum_lbl, "#555")
         self.mesh_qsum2.set("")
         self.mesh_qhint.set("")
         self._draw_quality_hist(None)
@@ -2491,7 +2982,11 @@ class App(tk.Tk):
             from .icem_quality import ICEMQualityError
             try:
                 from .rans import mesh_for
+                from .mesh_check import validate_rans_mesh
+                from .rans_mesh import Mesh
                 m = mesh_for(els, a_mid, re, chord, opts=opts)
+                if isinstance(m, Mesh):
+                    validate_rans_mesh(m)
                 self.q.put(("mesh_preview", request, m, re, chord))
             except ICEMQualityError as e:
                 m = getattr(e, "mesh", None)
@@ -2527,14 +3022,38 @@ class App(tk.Tk):
         else:
             self._set_mesh(request[1], mesh, re, chord, rejection)
 
+    @staticmethod
+    def _section_info(mesh, chord):
+        from .mesh_sections import mesh_sections
+
+        measured = mesh_sections(mesh, chord)
+        lines = []
+        gap = measured["gap"]
+        if gap:
+            i, j = gap["pair"]
+            lines.append(f"Щель {i+1}–{j+1} ({gap['length']/chord:.5g}c). "
+                         f"Интервалов {gap['count']}, макс. шаг {gap['largest']/chord:.3g}c.")
+        wake = measured["wake"]
+        if wake:
+            lines.append(f"За кромкой на 0,25c по x. На высоте ±0,05c интервалов {wake['count']}, "
+                         f"макс. шаг {wake['largest']/chord:.3g}c.")
+        return "".join("\n" + line for line in lines)
+
     def _set_mesh(self, sig, m, re, chord, rejection=None):
         from .rans_mesh import quality, cell_quality, quality_summary
+        if brush := self.__dict__.get("mesh_brush"):
+            brush.bind_grid(None if rejection else m, re, chord)
         self._mesh = (sig, m)
         self._mesh_rejection = rejection
+        self._preview_diagnostics = (m, chord, re)
         q = quality(m)
         self._mesh_cq = cell_quality(m)
-        wc = m.face_cells[m.face_tag == 1, 0]
-        h1_over_c = float(np.median(2 * m.wall_dist[wc])) / chord
+        from .mesh_diagnostics import face_quality_rows
+        advisory, self._mesh_face_cq = face_quality_rows(m)
+        wall = m.face_tag == 1
+        wc = m.face_cells[wall, 0]
+        dn = np.einsum("ij,ij->i", m.face_center[wall] - m.centroid[wc], m.face_normal[wall])
+        h1_over_c = float(np.median(2 * dn)) / chord
         cf = 0.026 * re ** (-1 / 7)
         yp = h1_over_c * re * np.sqrt(cf / 2)
         # задние кромки — самые дальние по x узлы стенки каждого тела (вершины вееров)
@@ -2548,28 +3067,35 @@ class App(tk.Tk):
         rows = quality_summary(m, self._mesh_cq, singular=self._mesh_singular_points(m, te))
         fmt = lambda r: (f"{r['worst']:.0f}" if r["key"] == "vol_ratio" else f"{r['worst']:.1f}°"
                          if r["key"] in ("angle", "nonortho") else f"{r['worst']:.3f}")
-        mark = {"ok": "✓", "warn": "!", "bad": "✗"}
+        mark = {"ok": "✓", "warn": "!", "bad": "✗", "na": "–"}
         self.mesh_qt.delete(*self.mesh_qt.get_children())
         self._mesh_qrows = {}
-        for r in rows:
-            where = f"{r['xy'][0]:.3f}; {r['xy'][1]:.3f}" + (" (ЗК)" if r["note"] else "")
+        for r in rows + advisory:
+            where = (f"{r['xy'][0]:.5g}; {r['xy'][1]:.5g}" + (" (ЗК)" if r["note"] else "")
+                     if r["xy"] is not None else "—")
+            shown = fmt(r) if r["worst"] is not None else "—"
+            count = f"{r['n_bad']:,}".replace(",", " ") if r["worst"] is not None else "—"
             iid = self.mesh_qt.insert("", "end", text=f"{mark[r['status']]}  {r['name']}", tags=(r["status"],),
-                                      values=(fmt(r), r["norm"], f"{r['n_bad']:,}".replace(",", " "), where))
+                                      values=(shown, r["norm"], count, where))
             self._mesh_qrows[iid] = r
         worst = {"ok": 0, "warn": 1, "bad": 2}
         st = max(worst[r["status_rest"]] for r in rows)
         only_singular = any(r["status"] != r["status_rest"] for r in rows)
-        verdict = ["сетка годится", "есть замечания", "есть плохие ячейки"][st]
+        verdict = ["базовые показатели в норме", "есть замечания", "есть плохие ячейки"][st]
         if rejection:
             st = 2
             verdict = "сетка не прошла проверку. Расчёт отключён"
         self.mesh_qsum.set(f"Итог: {verdict}")
-        self.mesh_qsum2.set(f"Ячеек {q['cells']:,} (четырёхугольников {q['quads']:,}), y⁺ ≈ {yp:.2f}"
+        self.mesh_qsum2.set(f"Ячеек {q['cells']:,} (четырёхугольников {q['quads']:,}), оценка y⁺ по высоте ≈ {yp:.2f}"
                             .replace(",", " ") + ("; вершины острых кромок (ЗК) в итог не входят"
                                                   if only_singular else ""))
-        self.mesh_qsum_lbl.configure(foreground=["#1e7b34", "#9a5b00", "#b03a2e"][st])
+        self._set_foreground(self.mesh_qsum_lbl, ["#1e7b34", "#9a5b00", "#b03a2e"][st])
         readiness = rejection if rejection else "Эта сетка будет использована в расчёте RANS."
+        sections = "" if rejection else self._section_info(m, chord)
+        layers = self._wall_layer_info(m, chord)
         detail = ""
+        if brush_info := getattr(m, "brush_refinement", None):
+            detail = f"\nКисть сгущения добавила {brush_info['added']:,} ячеек за последнее применение.".replace(",", " ")
         if getattr(m, "ogrid", False):
             report = m.icem_report
             source_label = "Пристеночных областей" if getattr(m, "cgrid_reference", False) else "O-блоков"
@@ -2597,7 +3123,8 @@ class App(tk.Tk):
             f"Построение: {getattr(m, 'generator', 'gmsh')}.\n"
             f"Опорная хорда c = {chord:.8g} (в координатах профиля).\n"
             f"Граней на стенках: {q['wall_faces']}. Высота первой ячейки ≈ {h1_over_c:.2e} c, оценка y⁺ ≈ {yp:.2f} "
-            f"(по Cf пластины). {readiness}" + self._structured_block_info(m) + detail +
+            f"(по полной высоте и Cf пластины). {readiness}" + sections +
+            (f"\n{layers}" if layers else "") + self._structured_block_info(m) + detail +
             ("\n⚠ y⁺ > 2: для модели SA без пристеночных функций слой у стенки грубоват." if yp > 2 else "") +
             ("\n⚠ Резкий скачок размеров соседних ячеек (> 300): возможен развал счёта — уменьшите "
              "«рост ячеек внешней области» или «ячейки у стенок и в щелях»." if q["vol_ratio_max"] > 300 else ""))
@@ -2607,7 +3134,8 @@ class App(tk.Tk):
             self.status.set(f"Сетка построена. Ячеек {q['cells']:,}. {readiness}".replace(",", " "))
         # сразу показать самый плохой показатель (без особых точек): где проблема — видно без щелчка
         if st > 0:
-            iid = max(self._mesh_qrows, key=lambda k: worst[self._mesh_qrows[k]["status_rest"]])
+            iid = max((k for k, r in self._mesh_qrows.items() if "status_rest" in r),
+                      key=lambda k: worst[self._mesh_qrows[k]["status_rest"]])
             self.mesh_qm.set(self._mesh_qrows[iid]["name"])
         self._sync_quality_row()
         self.draw_mesh()
@@ -2618,7 +3146,8 @@ class App(tk.Tk):
         if not sel or sel[0] not in self._mesh_qrows:
             return
         r = self._mesh_qrows[sel[0]]
-        self.mesh_qhint.set(f"{r['name']}: {r['hint']}." + (" ЗК — вершина острой задней кромки: там худшая "
+        note = " Справочно. Для каждой ячейки показано худшее значение по её граням." if r["key"] in self._mesh_face_cq else ""
+        self.mesh_qhint.set(f"{r['name']}: {r['hint']}.{note}" + (" ЗК — вершина острой задней кромки: там худшая "
                             "ячейка неизбежна (веер слоя сходится в точку)." if r["note"] else ""))
         if self.mesh_qm.get() != r["name"]:
             self.mesh_qm.set(r["name"])
@@ -2634,6 +3163,7 @@ class App(tk.Tk):
                 self._draw_quality_hist(r["key"])
                 return
         self.mesh_qt.selection_remove(*self.mesh_qt.selection())
+        self.mesh_qhint.set("Щёлкните строку — сетка раскрасится этим показателем.")
         self._draw_quality_hist(None)
 
     def _draw_quality_hist(self, key):
@@ -2649,10 +3179,28 @@ class App(tk.Tk):
                     transform=ax.transAxes)
             self.mesh_hcanvas.draw_idle()
             return
-        v = cq[key]
-        current = getattr(self, "_mesh", None)
-        good, ok, higher = quality_norms(current[1] if current else None)[key]
-        if key in ("det", "quality"):
+        from .mesh_diagnostics import FACE_GUIDES
+        if key in FACE_GUIDES:
+            name, good, higher, _ = FACE_GUIDES[key]
+            v = self._mesh_face_cq[key].compressed()
+            if not len(v):
+                ax.set_axis_off()
+                ax.text(.5, .5, "нет подходящих граней", ha="center", va="center", transform=ax.transAxes)
+                self.mesh_hcanvas.draw_idle()
+                return
+        else:
+            name = QUALITY_METRICS[key][0]
+            v = cq[key]
+            current = getattr(self, "_mesh", None)
+            good, _, higher = quality_norms(current[1] if current else None)[key]
+        if key == "face_offset":
+            # Keep a visible overflow bin rather than letting an outlier hide the bulk.
+            bins = np.r_[np.linspace(0.0, 1.5, 13), 1.625]
+            bins[bins == good] = np.nextafter(good + 1e-10, np.inf)
+            ax.set_xticks([0., .5, 1., 1.5], ["0", "0,5", "1", "≥1,5"])
+        elif key == "face_balance":
+            bins = np.unique(np.r_[np.linspace(0, .5, 11), good])
+        elif key in ("det", "quality"):
             bins = np.linspace(0.0, 1.0, 11)
         elif key == "vol_ratio":
             bins = np.geomspace(1.0, max(10.0, float(v.max()) * 1.01), 12)
@@ -2667,7 +3215,7 @@ class App(tk.Tk):
                color=np.where(good_bin[nz], "#7fb88a", "#e0907f"), edgecolor="white", linewidth=0.5)
         ax.set_xlim(e[0], e[-1])
         ax.axvline(good, color="#333", lw=1, ls="--")
-        ax.set_title(QUALITY_METRICS[key][0], fontsize=8)
+        ax.set_title(name, fontsize=8)
         ax.tick_params(labelsize=7)
         ax.set_ylabel("ячеек", fontsize=7)
         self.mesh_hcanvas.draw_idle()
@@ -2700,10 +3248,36 @@ class App(tk.Tk):
                     bottom = min(visible[:, 1].min(), tip_y)-.10*length
                     top = max(visible[:, 1].max(), tip_y)+.10*length
                     box = tip_x-.18*length, tip_x+1.05*length, bottom, top
+            brush = self.__dict__.get("mesh_brush")
+            if box is None and brush and brush.chord and str(getattr(m, "generator", "")).startswith("С-блок"):
+                points = m.nodes[m.face_nodes[m.face_tag == 1].ravel()]
+                tip_x, tip_y = points[np.argmax(points[:, 0])]
+                c = brush.chord
+                box = tip_x - .30*c, tip_x + .9*c, tip_y - .35*c, tip_y + .35*c
             if box is None:
                 region, box = next((name, limit) for name, limit in REGIONS.items() if limit is not None)
         full = box is None
-        if key and cq is not None:
+        from .mesh_diagnostics import FACE_GUIDES
+        diagnostic = self.__dict__.get("_mesh_face_cq", {})
+        if key in diagnostic:
+            name, _, higher, _ = FACE_GUIDES[key]
+            v = diagnostic[key]
+            pc = PolyCollection(polys, array=v, cmap="RdYlGn" if higher else "RdYlGn_r",
+                                norm=mpl_colors.Normalize(0, .5 if higher else 1),
+                                edgecolor="#1a1a1a", lw=(0.15 if full else 0.45))
+            ax.add_collection(pc)
+            fig.colorbar(pc, ax=ax, shrink=0.8, label=name, extend="neither" if higher else "max")
+            good = ~np.ma.getmaskarray(v)
+            if box is not None:
+                cx, cy = m.centroid.T
+                good &= (cx >= box[0]) & (cx <= box[1]) & (cy >= box[2]) & (cy <= box[3])
+            ids = np.flatnonzero(good)
+            worst = ids[np.argsort(v.data[ids] if higher else -v.data[ids])[:10]]
+            if len(worst):
+                ax.plot(m.centroid[worst, 0], m.centroid[worst, 1], "o", mfc="none", mec="#0050ff", ms=9,
+                        mew=1.4, zorder=5, label="10 худших ячеек в области")
+                ax.legend(fontsize=7, loc="upper right")
+        elif key and cq is not None:
             from .rans_mesh import QUALITY_METRICS
             v = cq[key]
             if key in ("det", "quality"):
@@ -2794,6 +3368,9 @@ class App(tk.Tk):
                            state="readonly", width=15)
         cp_.grid(row=0, column=1, columnspan=2, sticky="we", pady=1)
         cp_.bind("<<ComboboxSelected>>", lambda _: self._apply_cfl_preset())
+        Tooltip(cp_, "«адаптивный (отрыв)»: рост CFL зависит от спада невязки и числа шагов GMRES. "
+                     "После неудачного шага CFL восстанавливается постепенно. "
+                     "Для SA-AFT действует обычное правило роста и собственный предел CFL перехода.")
         self.cfl_vars = {}
         ttk.Label(g2, text="CFL нач. / наиб.").grid(row=1, column=0, sticky="w", padx=(0, 4))
         for key, lbl, val, r, c in (("cfl_start", None, "5", 1, 1), ("cfl_limit", None, "1e6", 1, 2),
@@ -2882,6 +3459,7 @@ class App(tk.Tk):
         self.cb_res_angle.pack(side="left", padx=4)
         self.cb_res_angle.bind("<<ComboboxSelected>>", lambda _: self.plot_res())
         ttk.Button(bar, text="Досчитать несошедшиеся", command=self.continue_rans).pack(side="right")
+        ttk.Button(bar, text="Добавить углы…", command=self.add_rans_angles).pack(side="right", padx=4)
         act = ttk.Frame(fr, padding=(4, 3, 4, 0))
         act.pack(side="top", fill="x")
         ttk.Label(act, text="Во время расчёта:", foreground="#555").pack(side="left")
@@ -2903,10 +3481,12 @@ class App(tk.Tk):
         e_cm = ttk.Entry(act, textvariable=self.cfl_manual, width=8)
         e_cm.pack(side="left", padx=(2, 2))
         e_cm.bind("<Return>", lambda _: self.apply_cfl())
-        ttk.Button(act, text="Применить", command=self.apply_cfl).pack(side="left")
+        apply_button = ttk.Button(act, text="Применить", command=self.apply_cfl)
+        apply_button.pack(side="left")
         self.cfl_manual_hold = tk.BooleanVar(value=True)
         ch_ = ttk.Checkbutton(act, text="держать", variable=self.cfl_manual_hold)
         ch_.pack(side="left", padx=(4, 0))
+        self._manual_rans_widgets = (b1, b2, b3, self.btn_pause, e_cm, apply_button, ch_)
         Tooltip(e_cm, "Новое число CFL — со следующей итерации, во всех процессах расчёта. "
                       "Enter — применить.")
         Tooltip(ch_, "Включено: CFL остаётся заданным до конца расчёта (как Courant number во Fluent; кнопка "
@@ -2934,7 +3514,7 @@ class App(tk.Tk):
         timing_label.bind("<Configure>", lambda e: timing_label.configure(wraplength=max(180, e.width - 6)))
 
         self.res_fig = Figure(figsize=(7, 5), dpi=100, layout="constrained")
-        self.res_canvas = FigureCanvasTkAgg(self.res_fig, master=fr)
+        self.res_canvas = ThemedCanvas(self.res_fig, master=fr)
         NavigationToolbar2Tk(self.res_canvas, fr).update()
         self.res_canvas.get_tk_widget().pack(fill="both", expand=True)
         self._live = None
@@ -2976,6 +3556,8 @@ class App(tk.Tk):
     # Fluent: по умолчанию 200, при плохой сходимости советуют 50–100); «осторожный» — медленно
     CFL_PRESETS = {"обычный": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25", first_order="30",
                                    rollback_factor="100", mode="grow"),
+                   "адаптивный (отрыв)": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25",
+                                             first_order="30", rollback_factor="100", mode="adaptive"),
                    "как Fluent (Courant 200)": dict(cfl_start="5", cfl_limit="200", cfl_growth="1.25",
                                                     first_order="30", rollback_factor="100", mode="fixed"),
                    "осторожный": dict(cfl_start="2", cfl_limit="1e4", cfl_growth="1.1", first_order="60",
@@ -3003,6 +3585,7 @@ class App(tk.Tk):
     def _apply_cfl_preset(self):
         p = self.CFL_PRESETS.get(self.cfl_preset.get())
         if p:
+            self._cfl_preset_selected = True
             for k, v in p.items():
                 if k == "mode":
                     self.cfl_mode_v = v
@@ -3116,16 +3699,29 @@ class App(tk.Tk):
         ttk.Button(buttons, text="Применить", command=apply).pack(side="right")
         win.grab_set()
 
+    @staticmethod
+    def _cfl_step_options(variables):
+        keys = ("cfl_start", "cfl_limit", "cfl_growth")
+        try:
+            options = {key: float(variables[key].get().replace(",", ".")) for key in keys}
+        except ValueError:
+            raise ValueError("Невязки: параметры шага — проверьте числа") from None
+        if (not all(np.isfinite(value) for value in options.values())
+                or not (0 < options["cfl_start"] <= options["cfl_limit"] and options["cfl_growth"] >= 1)):
+            raise ValueError("Невязки: CFL нач. > 0 и ≤ наибольшего, рост ≥ 1")
+        return options
+
     def solver_settings(self, include_sst_inlet=True):
         """Параметры решателя RANS из окна (для RansSolver через solver_opts)."""
         num = lambda v: float(v.get().replace(",", "."))
+        o = App._cfl_step_options(self.cfl_vars)
         try:
-            o = {k: num(v) for k, v in self.cfl_vars.items()}
-        except ValueError:
-            raise ValueError("Невязки: параметры шага — проверьте числа") from None
-        if not (0 < o["cfl_start"] <= o["cfl_limit"]) or o["cfl_growth"] < 1.0 or o["rollback_factor"] <= 1.0:
-            raise ValueError("Невязки: CFL нач. > 0 и ≤ наибольшего, рост ≥ 1, откат при росте > 1")
-        o["first_order"] = int(o["first_order"])
+            o["first_order"] = int(num(self.cfl_vars["first_order"]))
+            o["rollback_factor"] = num(self.cfl_vars["rollback_factor"])
+        except (ValueError, OverflowError):
+            raise ValueError("Невязки: проверьте число итераций 1-го порядка и порог отката") from None
+        if not np.isfinite(o["rollback_factor"]) or o["rollback_factor"] <= 1:
+            raise ValueError("Невязки: порог отката должен быть больше 1")
         o["cfl_mode"] = getattr(self, "cfl_mode_v", "grow")
         o["rollback_auto"] = bool(self.rb_auto.get())
         if o["cfl_mode"] == "formula":
@@ -3179,14 +3775,14 @@ class App(tk.Tk):
         return o
 
     def halve_cfl(self):
-        ctl = getattr(self, "_rans_ctl", None)
-        if ctl is not None and self.worker and self.worker.is_alive():
+        ctl = self._ctl_running()
+        if ctl is not None:
             ctl.cfl_factor = 0.5
             self.status.set("CFL уменьшен вдвое (со следующей итерации)")
 
     def rollback_now(self):
-        ctl = getattr(self, "_rans_ctl", None)
-        if ctl is not None and self.worker and self.worker.is_alive():
+        ctl = self._ctl_running()
+        if ctl is not None:
             ctl.rollback = True
             self.status.set("Откат к состоянию с наименьшей невязкой (со следующей итерации)…")
 
@@ -3203,6 +3799,8 @@ class App(tk.Tk):
         return c
 
     def _ctl_running(self):
+        if self.__dict__.get("_comparison_active"):
+            return None
         ctl = getattr(self, "_rans_ctl", None)
         return ctl if (ctl is not None and self.worker and self.worker.is_alive()) else None
 
@@ -3240,8 +3838,8 @@ class App(tk.Tk):
                                                         if ctl.pause else ""))
 
     def skip_angle(self):
-        ctl = getattr(self, "_rans_ctl", None)
-        if ctl is not None and self.worker and self.worker.is_alive():
+        ctl = self._ctl_running()
+        if ctl is not None:
             ctl.skip = True
             self.status.set("Текущий угол будет принят после этой итерации…")
 
@@ -3337,6 +3935,8 @@ class App(tk.Tk):
                 parts.append(f"из них повтор GMRES {attempt['retry_steps']} шаг.")
             if attempt['residual'] is not None:
                 parts.append(f"истинная линейная невязка {attempt['residual']:.2g}")
+            if attempt.get("cfl_note"):
+                parts.append(f"CFL · {attempt['cfl_note']}")
         return ", ".join(parts)
 
     def _show_res_timing(self, data):
@@ -3380,12 +3980,16 @@ class App(tk.Tk):
             attempt = stage.get("linear_last")
             details = [self._timing_stage_name(stage), f"этап {stage['seconds']:.2f} с",
                        f"попыток {stage['completed']}"]
+            if stage.get("accepted_steps") is not None:
+                details.append(f"проверено принятых шагов {stage['accepted_steps']}")
             if stage.get("prep_seconds") is not None:
                 details.append(f"подготовка {stage['prep_seconds']:.2f} с")
             if stage.get("re") is not None:
                 details.append(f"Re={stage['re']:g}")
             if stage.get("ilu_fill") is not None:
                 details.append(f"ILU({stage['ilu_fill']})")
+            if stage.get("cfl_mode") == "adaptive":
+                details.append("адаптивный CFL")
             backend = self._timing_ilu_name(stage)
             if backend:
                 details.append(backend)
@@ -3398,6 +4002,20 @@ class App(tk.Tk):
                 details.append(f"Cl={stage['cl']:.6g}, Cd={stage['cd']:.6g}")
             details.append(stage.get("status", "этап продолжается"))
             lines.append(" · ".join(details))
+            costs = stage.get("costs")
+            if costs:
+                orth = costs["orthogonalization"]
+                orth_text = f"{orth:.3f} с" if orth is not None else "нет данных (SciPy)"
+                lines.append(f"  Якобиан {costs['assembly']:.3f} с · факторизация ILU {costs['factor']:.3f} с"
+                             f" ({costs['factorizations']} раз) · ход предобусловливателя {costs['apply']:.3f} с"
+                             f" · Jv с проверками {costs['matvec']:.3f} с · ортогонализация {orth_text}")
+                lines.append(f"  Принято шагов {stage['accepted_steps']} · GMRES {costs['gmres_steps']} шагов"
+                             f" · повторов {costs['retries']} ({costs['retry_steps']} шагов)"
+                             f" · отказов ILU {costs['ilu_failures']}, GMRES {costs['gmres_failures']}"
+                             f" · недопустимых поправок {costs['invalid_updates']} · отмен {costs['cancellations']}"
+                             f" · откатов {stage['rollbacks']}")
+                if stage.get("final_rn") is not None and stage.get("r_fs", 0.) > 0:
+                    lines.append(f"  Итоговая R/Rfs = {stage['final_rn'] / stage['r_fs']:.6g}")
             for window in stage.get("linear_windows", ()):
                 label = "Начало этапа" if window["position"] == "early" else "Недавний отрезок"
                 orders = ", ".join(map(str, window["orders"]))
@@ -3447,7 +4065,7 @@ class App(tk.Tk):
             if p.method == "rans" and p.label == src and p.field_ctx:
                 D = self._new_res()
                 D["timing"] = p.field_ctx.get("run_timing") or D["timing"]
-                for a, H in zip(p.field_ctx["alpha"], p.field_ctx["history"]):
+                for a, H in zip(p.field_ctx.get("alpha", p.alpha), p.field_ctx.get("history") or ()):
                     if H is None or not len(H["it"]):
                         continue
                     cf_ = H.get("cfl")
@@ -3566,9 +4184,317 @@ class App(tk.Tk):
         sel = [p for p in cand if p.label == src]
         return sel[-1] if sel else (cand[-1] if cand else None)
 
+    def _init_rans_controls(self):
+        from .rans import RansControl
+
+        self._begin_live_res()
+        self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
+        self._rans_snapshots = {}
+        self._rans_ctl.snapshot = lambda alpha, point: self.q.put(("rans_snapshot", alpha, point))
+        self._reset_pause()
+        self._last_rans_checkpoint = None
+        self._rans_job_active = True
+
+    def _run_saved_rans_job(self, source, operation, *, comparison=False):
+        self._init_rans_controls()
+        self.stop_flag.clear()
+        self.btn_run.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.btn_skip.configure(state="disabled" if comparison else "normal")
+        self.progress["value"] = 0
+        if comparison:
+            self._rans_ctl.snapshot = None
+            self._comparison_active = True
+            for widget in self._manual_rans_widgets:
+                widget.state(["disabled"])
+            self.nb.select(self.t_res_frame)
+            self.status.set("Сравниваю расчёты с локальным сгущением и без него…")
+        else:
+            self.status.set("Добавляю углы к сохранённой поляре…" if source is not None
+                            else "Досчитываю несошедшиеся углы…")
+        control = self._rans_ctl
+
+        def job():
+            try:
+                def cb(text, frac):
+                    self.q.put(("progress", text, frac))
+                    return self.stop_flag.is_set()
+
+                def checkpoint(polar):
+                    self.q.put(("checkpoint", source, tuple(polar) if comparison else (polar,)))
+
+                result = operation(cb, control, checkpoint)
+                if comparison:
+                    self.q.put(("comparison_done", *result))
+                elif source is not None:
+                    self.q.put(("run_cancelled",) if result is source else ("replace", source, result))
+                else:
+                    self.q.put(("resumed", result))
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
+
+        self.worker = threading.Thread(target=job, daemon=True)
+        self.worker.start()
+
+    def _refinement_selection(self):
+        """Only use the selection in the active tab. Never fall back to the last run."""
+        tab = self.nb.select()
+        if tab == str(self.t_table_frame):
+            p = self._result_for_edit()
+            rows = self.table.selection()
+            if p is not None and len(rows) == 1 and rows[0] in self._point_rows:
+                return self._point_rows[rows[0]]
+            return p, None
+        if tab == str(self.t_res_frame):
+            label, angle = self.res_src.get(), self.res_angle.get()
+        elif tab == str(self.t_fl.frame):
+            label, angle = self.fl_polar.get(), self.cp_alpha.get()
+        else:
+            return None, None
+        p = next((p for p in self.polars if p.label == label), None)
+        if p is None:
+            return None, None
+        indices = [i for i, a in enumerate(p.alpha) if f"{a:g}" == angle]
+        return p, indices[0] if len(indices) == 1 else None
+
+    def refinement_dialog(self):
+        from .residual_window import WINDOW_SIZE
+
+        if not self._edit_results_allowed():
+            return
+        title = "Локальное сгущение RANS (эксперимент)"
+        p, index = self._refinement_selection()
+        if p is None or not self._has_saved_rans_field(p):
+            messagebox.showinfo(title, "Выберите расчёт RANS с сохранённой сеткой и полем на вкладке "
+                                "«Таблица», «Невязки» или «Поле течения».", parent=self)
+            return
+        ctx = p.field_ctx
+        mesh = ctx["mesh"]
+        if (not str(getattr(mesh, "generator", "")).startswith("С-блок")
+                or getattr(mesh, "local_refinement", None) is not None):
+            messagebox.showinfo(title, "Выберите исходную сетку гибридного С-блока до сгущения.", parent=self)
+            return
+        indices = [i for i, state in enumerate(ctx["states"]) if state is not None]
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        count = f"{mesh.n_cells:,}".replace(",", " ")
+        model = ctx.get("turb_model", (ctx.get("solver_opts") or {}).get("turb_model", "sa")).upper()
+        description = (f"{p.label}\nЯчеек {count} · Re {p.re:g} · M {p.mach:g} · {model}\n\n"
+                       "Сравним два продолжения от одного поля с сохранёнными настройками CFL, "
+                       "турбулентности и сходимости. Исходная поляра и сетка сохранятся.\n\n"
+                       f"Если за {WINDOW_SIZE} принятых итераций высокая невязка в ячейках устойчиво колеблется, "
+                       "один раз сгустим внешние треугольники С-блока у профиля. Пристеночные ряды "
+                       "сохраним. Второй результат появится после проверок сетки и переноса поля.")
+        ttk.Label(frame, text=description, wraplength=500).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(frame, text="Один угол атаки").grid(row=1, column=0, sticky="w")
+        angle = ttk.Combobox(frame, state="readonly", width=28, values=[
+            f"{p.alpha[i]:.10g}° · " + ("принят" if p.ok[i] else "не принят") for i in indices])
+        angle.grid(row=1, column=1, sticky="e", pady=3)
+        if index is None:
+            index = next((i for i in indices if not p.ok[i]), indices[0])
+        if index in indices:
+            angle.current(indices.index(index))
+        else:
+            angle.set("Нет поля · выберите угол")
+        elements = ctx["elements"]
+        flap = None
+        if len(elements) > 1:
+            ttk.Label(frame, text="Закрылок для оценки отрыва").grid(row=2, column=0, sticky="w")
+            flap = ttk.Combobox(frame, state="readonly", width=28, values=[
+                f"№ {i} · {e.name}" for i, e in enumerate(elements[1:], start=2)])
+            flap.current(len(elements) - 2)
+            flap.grid(row=2, column=1, sticky="e", pady=3)
+        else:
+            ttk.Label(frame, text="Отдельного закрылка нет. Оценка отрыва недоступна.").grid(
+                row=2, column=0, columnspan=2, sticky="w", pady=3)
+        label = "Лимит попыток на каждый вариант"
+        ttk.Label(frame, text=label).grid(row=3, column=0, sticky="w")
+        limit = tk.StringVar(win, value=self.rans_iter.get())
+        ttk.Entry(frame, textvariable=limit, width=9).grid(row=3, column=1, sticky="e", pady=3)
+
+        def apply():
+            if angle.current() < 0:
+                messagebox.showinfo(title, "Выберите угол с сохранённым полем.", parent=win)
+                return
+            try:
+                budget = self._num(limit, label, WINDOW_SIZE + 2, integer=True)
+            except ValueError as exc:
+                messagebox.showerror(title, str(exc), parent=win)
+                return
+            selected = indices[angle.current()]
+            body = None if flap is None else flap.current() + 1
+            win.destroy()
+            self._start_comparison(p, selected, budget, body)
+
+        ttk.Button(frame, text="Запустить сравнение", command=apply).grid(row=4, column=0, sticky="w", pady=(9, 0))
+        ttk.Button(frame, text="Отмена", command=win.destroy).grid(row=4, column=1, sticky="e", pady=(9, 0))
+        win.bind("<Escape>", lambda _: win.destroy())
+        self._center(win)
+        win.grab_set()
+
+    def _start_comparison(self, polar, index, budget, body):
+        def operation(callback, control, checkpoint):
+            from .adaptive_rans import run_comparison
+
+            return run_comparison(polar, index, max_iter=budget, body=body, callback=callback,
+                                  control=control, checkpoint=checkpoint)
+
+        # A None replacement source makes every checkpoint append-only.
+        self._run_saved_rans_job(None, operation, comparison=True)
+
+    def _finish_comparison(self, results, report):
+        self._last_rans_checkpoint = None
+        self._finish()
+        # The live monitor covers both runs. Keep their individual timings.
+        for polar in results:
+            self.add_polar(polar)
+        if results:
+            self._autosave()
+            self.nb.select(self.t_table_frame)
+            self._focus_result(results[-1])
+            self.res_src.set(results[-1].label)
+            self.res_angle.set("все углы")
+            self.plot_res()
+        self.status.set(f"Локальное сгущение RANS · новых результатов — {len(results)}.")
+        if not self.__dict__.get("_closing"):
+            self._show_comparison_report(report)
+
+    def saved_comparison_report(self):
+        p, _ = self._refinement_selection()
+        report = (p.field_ctx or {}).get("refinement_experiment") if p is not None else None
+        if not report:
+            messagebox.showinfo("Отчёт о сгущении RANS", "В таблице выберите один из результатов "
+                                "сравнения с локальным сгущением.", parent=self)
+            return
+        self._show_comparison_report(report)
+
+    def _show_comparison_report(self, report):
+        from .adaptive_rans import format_report
+
+        text = format_report(report)
+        win = tk.Toplevel(self)
+        win.title("Сравнение RANS · локальное сгущение")
+        win.transient(self)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
+        box = tk.Text(frame, width=88, height=20, wrap="word", padx=8, pady=8)
+        scroll = ttk.Scrollbar(frame, command=box.yview)
+        scroll.pack(side="right", fill="y")
+        box.configure(yscrollcommand=scroll.set)
+        box.pack(fill="both", expand=True)
+        box.insert("end", text)
+        box.configure(state="disabled")
+
+        def copy_report():
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.status.set("Сравнение RANS скопировано.")
+
+        ttk.Button(buttons, text="Копировать отчёт", command=copy_report).pack(side="left")
+        ttk.Button(buttons, text="Закрыть", command=win.destroy).pack(side="right")
+        win.bind("<Escape>", lambda _: win.destroy())
+        self._center(win)
+
+    def _current_cfl_options(self):
+        options = App._cfl_step_options(self.cfl_vars)
+        mode = self.cfl_mode_v
+        options["cfl_mode"] = mode
+        if mode == "formula":
+            from .rans import cfl_formula
+
+            expr = self.cfl_formula.get()
+            cfl_formula(expr, n=0, orders=0.0, res=1.0, dres=1.0, cfl=options["cfl_start"])
+            options["cfl_formula"] = expr
+        return options
+
+    def _extend_saved_rans(self, polar, angles, limit, options=None, *, include_incomplete=False):
+        def operation(callback, control, checkpoint):
+            return core.extend_rans(polar, angles, callback, limit, control,
+                                    cfl_options=options, checkpoint=checkpoint,
+                                    include_incomplete=include_incomplete)
+
+        self._run_saved_rans_job(polar, operation)
+
+    def add_rans_angles(self):
+        """Добавить новые углы к явно выбранной поляре без повторного ввода профиля."""
+        if not self._edit_results_allowed():
+            return
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        title = "Добавить углы к расчёту RANS"
+        if p is None or p.method != "rans":
+            messagebox.showinfo(title, "Выберите расчёт RANS в таблице или в списке на вкладке «Невязки».",
+                                parent=self)
+            return
+        ctx = p.field_ctx or {}
+        mesh = ctx.get("mesh")
+        if mesh is None or not ctx.get("elements"):
+            messagebox.showinfo(title, "Для добавления углов нужна сохранённая геометрия и рабочая сетка.",
+                                parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        model = ctx.get("turb_model", "sa").upper()
+        chord = ctx.get("chord", p.chord_ref)
+        count = f"{mesh.n_cells:,}".replace(",", " ")
+        conditions = f"{p.label}\n{count} ячеек · Re {p.re:g} · M {p.mach:g} · c {chord:g} · {model}"
+        ttk.Label(frame, text=conditions, wraplength=500).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 7))
+        notes = ("Старт от ближайшей принятой точки." if core.rans_seeds(p)
+                 else "Старт с поля набегающего потока.")
+        opts = ctx.get("solver_opts") or {}
+        if opts.get("lam_xtr_table") and not ctx.get("transition_recipe"):
+            notes += " Переход берётся из сохранённой таблицы."
+        ttk.Label(frame, text=notes, wraplength=500).grid(row=1, column=0, columnspan=2, sticky="w")
+        start = min(90., max(map(float, p.alpha)) + .5)
+        values = [tk.StringVar(win, value=v) for v in (f"{start:g}", f"{start:g}", "0,5", self.rans_iter.get())]
+        labels = ("Угол от, °", "Угол до, °", "Шаг, °", "Итераций на угол")
+        for row, (label, var) in enumerate(zip(labels, values), start=2):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Entry(frame, textvariable=var, width=9).grid(row=row, column=1, sticky="e", pady=2)
+        use_current_cfl = tk.BooleanVar(win, value=False)
+        ttk.Checkbutton(frame, text="Взять текущий CFL со вкладки «Невязки»",
+                        variable=use_current_cfl).grid(row=6, column=0, columnspan=2, sticky="w", pady=5)
+
+        def apply():
+            try:
+                a0 = self._num(values[0], labels[0], -90, 90)
+                a1 = self._num(values[1], labels[1], -90, 90)
+                step = self._num(values[2], labels[2], 1e-3, 90)
+                limit = self._num(values[3], labels[3], 1, integer=True)
+                angles = core.rans_extension_angles(p, core.alpha_range(a0, a1, step))
+                if not len(angles):
+                    raise ValueError("Все заданные углы уже есть в поляре.")
+                cfl = self._current_cfl_options() if use_current_cfl.get() else None
+            except ValueError as exc:
+                messagebox.showerror(title, str(exc), parent=win)
+                return
+            win.destroy()
+            self._extend_saved_rans(p, angles, limit, cfl)
+
+        ttk.Button(frame, text="Добавить и рассчитать", command=apply).grid(row=7, column=0, sticky="w", pady=(5, 0))
+        ttk.Button(frame, text="Отмена", command=win.destroy).grid(row=7, column=1, sticky="e", pady=(5, 0))
+        win.bind("<Return>", lambda _: apply())
+        win.bind("<Escape>", lambda _: win.destroy())
+        win.grab_set()
+
     def continue_rans(self):
         """Досчитать несошедшиеся углы выбранной (или последней) поляры RANS."""
-        if self.worker and self.worker.is_alive():
+        if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
+                or (self.worker and self.worker.is_alive())):
             return
         p = self._rans_polar_for_continue()
         if p is None:
@@ -3590,6 +4516,12 @@ class App(tk.Tk):
             conv = None if ctx.get("conv") is not None else self.conv_settings()
             from .parallel import resolve_workers
             nw = resolve_workers(self.cores.get()) if self.rans_parallel.get() else 1
+            overrides = {}
+            mode = self.__dict__.get("cfl_mode_v", "grow")
+            stored_mode = (ctx.get("solver_opts") or {}).get("cfl_mode")
+            if mode == "adaptive" or (mode == "grow" and stored_mode == "adaptive"
+                                      and self.__dict__.get("_cfl_preset_selected")):
+                overrides["solver_opts"] = dict(App._cfl_step_options(self.cfl_vars), cfl_mode=mode)
         except ValueError as e:
             messagebox.showerror("Ошибка", str(e))
             return
@@ -3597,33 +4529,19 @@ class App(tk.Tk):
         has_state = states is not None and any(state is not None for state in states)
         starting_point = ("Начальное поле берётся из сохранённых решений."
                           if has_state else "Начальное поле будет построено из условий набегающего потока.")
+        if overrides:
+            cfl_label = "адаптивный" if mode == "adaptive" else "обычный"
+            starting_point += f"\nБудет применён {cfl_label} CFL."
         if not messagebox.askyesno("Досчитать",
                                    f"Продолжить «{p.label}» на сохранённой сетке ({mesh.n_cells} ячеек)?\n\n"
                                    f"Углы α = {', '.join(bad)}°. До {rit} дополнительных итераций на угол.\n"
                                    f"{starting_point}"):
             return
-        from .rans import RansControl
-        self._begin_live_res()
-        self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
-        self._reset_pause()
-        self.stop_flag.clear()
-        self.btn_run.configure(state="disabled")
-        self.btn_stop.configure(state="normal")
-        self.btn_skip.configure(state="normal")
-        self.progress["value"] = 0
-        self.status.set("Досчитываю несошедшиеся углы…")
+        def operation(callback, control, checkpoint):
+            return core.continue_rans(p, callback, rit, conv=conv, control=control, workers=nw,
+                                      checkpoint=checkpoint, **overrides)
 
-        def job():
-            try:
-                def cb(text, frac):
-                    self.q.put(("progress", text, frac))
-                    return self.stop_flag.is_set()
-                q = core.continue_rans(p, cb, rit, conv=conv, control=self._rans_ctl, workers=nw)
-                self.q.put(("resumed", q))
-            except Exception as e:  # noqa: BLE001
-                self.q.put(("error", str(e) or type(e).__name__, traceback.format_exc()))
-        self.worker = threading.Thread(target=job, daemon=True)
-        self.worker.start()
+        self._run_saved_rans_job(None, operation)
 
     def save_res_csv(self):
         D = self._res_data()
@@ -3726,14 +4644,17 @@ class App(tk.Tk):
         self.replot()
         self.plot_res()
         if focus is not None:
-            group = next((g for g, p in self._grp_polar.items() if p is focus), None)
-            if group:
-                self.table.selection_set(group)
-                self.table.see(group)
+            self._focus_result(focus)
         if keep_field and last:
             self._clear_field_display()
             self._draw_field(*last)
         self.nb.select(tab)
+
+    def _focus_result(self, polar):
+        group = next((g for g, p in self._grp_polar.items() if p is polar), None)
+        if group:
+            self.table.selection_set(group)
+            self.table.see(group)
 
     def replace_polar(self, old, new, preserve_undo=False):
         """Replace in place, retaining result order and consistent selectors."""
@@ -3764,7 +4685,7 @@ class App(tk.Tk):
 
     def _edit_results_allowed(self):
         if ((self.worker and self.worker.is_alive()) or self.btn_run.instate(["disabled"])
-                or getattr(self, "_anim_running", False)):
+                or self.__dict__.get("_closing") or getattr(self, "_anim_running", False)):
             messagebox.showinfo("Расчёты", "Редактирование доступно после завершения или остановки текущего расчёта.",
                                 parent=self)
             return False
@@ -3785,6 +4706,117 @@ class App(tk.Tk):
         selected = self._selected_results()
         return selected[0] if len(selected) == 1 else None
 
+    def show_wall_yplus(self):
+        """Статистика по сохранённым полям на всех углах одной поляры."""
+        from .wall_yplus import yplus_summary
+
+        title = "y⁺ по полю RANS"
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        if p is None or p.method != "rans":
+            messagebox.showinfo(title, "Выберите расчёт RANS в таблице, на вкладке «Невязки» "
+                                "или «Поле течения».", parent=self)
+            return
+        headers = ("α, °", "Элемент", "Граней", "Медиана", "P95", "Макс. y⁺", "x макс.", "y макс.", "Статус")
+        rows = []
+        errors = []
+        for i, angle in enumerate(p.alpha):
+            status = core.rans_point_status(p, i) or ("Принято" if p.ok[i] else "Не принято")
+            try:
+                values = yplus_summary(p, i)
+            except ValueError as exc:
+                values = []
+                errors.append(f"α = {angle:g}°. {exc}")
+            for v in values:
+                rows.append((f"{angle:g}", str(v["body"] + 1), str(v["count"]), f"{v['median']:.4g}",
+                             f"{v['p95']:.4g}", f"{v['max']:.4g}", f"{v['x']:.7g}", f"{v['y']:.7g}", status))
+            if not values:
+                rows.append((f"{angle:g}", "—", "—", "—", "—", "—", "—", "—", "Нет данных"))
+        if not any(row[1] != "—" for row in rows):
+            messagebox.showinfo(title, errors[0] if errors else "В поляре нет сохранённых полей.", parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.transient(self)
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
+        ttk.Label(frame, text=p.label, wraplength=800).grid(row=0, column=0, sticky="w")
+        info = ("y⁺ рассчитан по трению на стенке и расстоянию до центра первой ячейки. "
+                "У 95 % граней y⁺ не превышает P95. Координаты максимума даны в единицах геометрии.")
+        if errors:
+            info += f"\nНе обработано углов — {len(errors)}. {errors[0]}"
+        ttk.Label(frame, text=info, wraplength=800).grid(row=1, column=0, sticky="w", pady=6)
+        table = ttk.Treeview(frame, columns=headers, show="headings", height=min(18, len(rows)))
+        for key, width in zip(headers, (62, 76, 72, 90, 75, 86, 100, 100, 160)):
+            table.heading(key, text=key)
+            table.column(key, width=width, anchor="center")
+        for row in rows:
+            table.insert("", "end", values=row)
+        table.grid(row=2, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+        scroll.grid(row=2, column=1, sticky="ns")
+        table.configure(yscrollcommand=scroll.set)
+
+        def copy_table():
+            self.clipboard_clear()
+            self.clipboard_append("\n".join("\t".join(row) for row in (headers, *rows)))
+
+        ttk.Button(frame, text="Копировать таблицу", command=copy_table).grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Button(frame, text="Закрыть", command=win.destroy).grid(row=3, column=0, sticky="e", pady=(8, 0))
+        win.bind("<Escape>", lambda _: win.destroy())
+
+    def show_preview_mesh_diagnostics(self):
+        current = self.__dict__.get("_mesh")
+        saved = self.__dict__.get("_preview_diagnostics")
+        if not current or not saved or current[1] is not saved[0]:
+            messagebox.showinfo("Диагностика сетки", "Сначала постройте сетку.", parent=self)
+            return
+        self._mesh_diagnostics_window(*saved, "Предпросмотр сетки", cq=self._mesh_cq)
+
+    def show_result_mesh_diagnostics(self):
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        ctx = (p.field_ctx or {}) if p is not None and p.method == "rans" else {}
+        mesh = ctx.get("mesh")
+        if mesh is None:
+            messagebox.showinfo("Диагностика сетки", "Выберите расчёт RANS с сохранённой рабочей сеткой.",
+                                parent=self)
+            return
+        self._mesh_diagnostics_window(mesh, ctx.get("chord", p.chord_ref), ctx.get("re", p.re),
+                                      "Рабочая сетка расчёта: " + p.label)
+
+    def _mesh_diagnostics_window(self, mesh, chord, re, source, cq=None):
+        from .mesh_diagnostics import mesh_diagnostics
+
+        body = source + "\n\n" + mesh_diagnostics(mesh, chord, re, cq)
+        win = tk.Toplevel(self)
+        win.title("Диагностика сетки")
+        win.transient(self)
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        view = tk.Text(frame, width=88, height=28, wrap="word")
+        view.grid(row=0, column=0, sticky="nsew")
+        view.insert("1.0", body)
+        view.configure(state="disabled")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=view.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        view.configure(yscrollcommand=scroll.set)
+
+        def copy_report():
+            self.clipboard_clear()
+            self.clipboard_append(body)
+
+        ttk.Button(frame, text="Копировать отчёт", command=copy_report).grid(row=1, column=0, sticky="w")
+        win.bind("<Escape>", lambda _: win.destroy())
+
     def show_result_mesh_options(self):
         if self.nb.select() == str(self.t_res_frame):
             p = self._rans_polar_for_continue()
@@ -3804,12 +4836,21 @@ class App(tk.Tk):
         lines = [p.label, f"Генератор — {generator}", f"Число ячеек — {count}"]
         if ctx.get("chord") is not None:
             lines.append(f"Опорная хорда — {ctx['chord']:.12g}")
+        layers = self._wall_layer_info(mesh, ctx.get("chord"), show_requested=False)
+        if layers:
+            lines.append(layers)
         opts = ctx.get("mesh_opts")
         if opts:
             lines.append("")
             for key, label, _, _ in self.MESH_FIELDS:
+                if key == "bl_thickness" and opts.get("layer_count", 0):
+                    continue
                 if key in opts:
-                    lines.append(f"{label} — {opts[key]:.12g}")
+                    if key == "layer_count":
+                        value = f"{opts[key]:.12g}" if opts[key] else "авто"
+                        lines.append(f"Заданное число рядов у стенки — {value}")
+                    else:
+                        lines.append(f"{label} — {opts[key]:.12g}")
             for key, label in (("wake_refine", "Сгущение по линиям следа"),
                                ("transition_refine", "Сгущение у точки перехода")):
                 if key in opts:
@@ -3973,45 +5014,55 @@ class App(tk.Tk):
     # ------------------------------------------------- сохранение расчётов (.a2d)
     AUTOSAVE = os.path.join(os.path.expanduser("~"), "aero2d_autosave.a2d")
 
-    def _write_session(self, path, polars, done_msg, quiet=False):
-        """Запись в фоне (файл с решениями RANS — десятки МБ, несколько секунд)."""
-        snap = core._session_snapshot(polars)          # копия — здесь, в потоке окна
-        lock = self.__dict__.setdefault("_save_lock", threading.Lock())
-        revisions = self.__dict__.setdefault("_save_revisions", {})
+    def _write_session(self, path, polars, done_msg):
+        """Передать снимок в очередь одного фонового писателя."""
+        snapshot = core._session_snapshot(polars, pack_states=False)
+        lock = self.__dict__.setdefault("_save_queue_lock", threading.Lock())
+        pending = self.__dict__.setdefault("_save_pending", {})
         key = os.path.abspath(path)
-        revision = revisions[key] = revisions.get(key, 0) + 1
-        autosave = key == os.path.abspath(self.AUTOSAVE)
 
         def job():
-            if not lock.acquire(blocking=(not quiet or autosave)):
-                return                                  # автосохранение уже пишется
-            try:
-                if revisions.get(key) != revision:
-                    return
-                core.save_session(None, path, snapshot=snap)
-                self.q.put(("saved", done_msg))
-            except Exception as e:  # noqa: BLE001
-                self.q.put(("saved", f"Не удалось сохранить расчёты в {path}: {e}"))
-            finally:
-                lock.release()
-        threading.Thread(target=job, daemon=True).start()
+            while True:
+                with lock:
+                    if not pending:
+                        self.__dict__.pop("_save_writer")
+                        return
+                    target, data, message = pending.pop(next(iter(pending)))
+                try:
+                    core.save_session(None, target, snapshot=core._session_snapshot(data))
+                    if message is not None:
+                        self.q.put(("saved", message))
+                except Exception as e:  # noqa: BLE001
+                    self.q.put(("save_error", f"Не удалось сохранить расчёты в {target}: {e}"))
+
+        with lock:
+            # По каждому пути нужен только самый свежий ожидающий снимок.
+            pending[key] = (key, snapshot, done_msg)
+            if "_save_writer" not in self.__dict__:
+                # Обычный выход дожидается уже заказанных записей.
+                self._save_writer = threading.Thread(target=job, daemon=False)
+                self._save_writer.start()
+
+    def _autosave_snapshot(self, polars):
+        """Сохранить текущий снимок без правки таблицы и строки прогресса."""
+        self._write_session(self.AUTOSAVE, polars, None)
 
     def _autosave(self, allow_empty=False):
         """После каждого законченного расчёта — все расчёты сеанса в aero2d_autosave.a2d
         (в папке пользователя): если окно закрыть или программа упадёт, их можно открыть снова."""
         if self.polars or allow_empty:
             self._write_session(self.AUTOSAVE, list(self.polars),
-                                f"Расчёты автоматически сохранены: {self.AUTOSAVE}", quiet=True)
+                                f"Расчёты автоматически сохранены: {self.AUTOSAVE}")
 
     def save_session(self):
-        if not self.polars:
+        if not self._session_polars():
             messagebox.showinfo("Нет данных", "Сначала выполните расчёт.")
             return
         path = filedialog.asksaveasfilename(defaultextension=core.SESSION_EXT, initialfile="расчёты.a2d",
                                             filetypes=[("Расчёты aero2d", "*.a2d")])
         if path:
             self.status.set("Сохраняю расчёты…")
-            self._write_session(path, list(self.polars), f"Расчёты сохранены: {path}")
+            self._write_session(path, self._session_polars(), f"Расчёты сохранены: {path}")
 
     def open_session(self, path=None):
         if path is None:
@@ -4024,17 +5075,19 @@ class App(tk.Tk):
             try:
                 self.q.put(("loaded", core.load_session(path), path))
             except Exception as e:  # noqa: BLE001
-                self.q.put(("error", f"Не удалось открыть {path}: {e}", traceback.format_exc()))
+                self.q.put(("load_error", f"Не удалось открыть {path}: {e}", traceback.format_exc()))
         threading.Thread(target=job, daemon=True).start()
 
     def open_autosave(self):
         if not os.path.exists(self.AUTOSAVE):
-            messagebox.showinfo("Автосохранение", f"Автосохранения пока нет ({self.AUTOSAVE}): оно появляется "
-                                "после первого законченного расчёта.")
+            messagebox.showinfo("Автосохранение", f"Автосохранения пока нет ({self.AUTOSAVE}). Оно появляется "
+                                "после готового угла RANS или завершённого расчёта.")
             return
         self.open_session(self.AUTOSAVE)
 
     def clear(self):
+        if self.__dict__.get("_rans_job_active") and not self._edit_results_allowed():
+            return
         self.__dict__["_grp_polar"] = {}
         self._point_rows = {}
         self._result_undo = None

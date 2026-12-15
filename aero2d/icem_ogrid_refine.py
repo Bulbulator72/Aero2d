@@ -30,7 +30,7 @@ def _near_face_cells(points, tangential, normal):
     return .5*area_twice, center
 
 
-def _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit):
+def _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit, fixed_edges=()):
     """Choose whether to divide each continuous line of opposite cell edges."""
     from .rans_mesh import cell_quality
 
@@ -49,6 +49,7 @@ def _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit):
     normal = cell_edges[owner, (position+1) % 4]
     upper = np.ones(groups)
     upper[labels[normal]] = 0   # Keep the prescribed first normal height.
+    upper[labels[np.asarray(fixed_edges, dtype=int)]] = 0
 
     forbidden = set()
 
@@ -116,13 +117,20 @@ def _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit):
     return choice[labels].astype(bool), cell_count
 
 
-def refine_determinant(mesh, elements, *, target, cell_limit, time_limit=20.):
+def refine_determinant(mesh, elements, *, target, cell_limit, time_limit=20.,
+                       preserve_wall_rows=False):
     """Add only the tensor lines needed for the requested determinant."""
     cells = np.asarray(mesh.cells, dtype=int)
     edge_ids = {_key(a, b): i for i, (a, b) in enumerate(mesh.face_nodes)}
     cell_edges = np.asarray([[edge_ids[_key(a, b)] for a, b in zip(cell, np.roll(cell, -1))]
                              for cell in cells])
-    plan = _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit)
+    fixed_edges = ()
+    if preserve_wall_rows:
+        from .structured_mesh import _radial_edges
+        fixed_edges = [edge_ids[_key(a, b)] for block in mesh.structured_blocks
+                       if block['kind'] in ('closed_layer', 'corner_layer')
+                       for a, b in _radial_edges(block)]
+    plan = _refinement_counts(mesh, cell_edges, target, cell_limit, time_limit, fixed_edges)
     if plan is None:
         return None
     split, planned = plan
@@ -191,7 +199,7 @@ def refine_determinant(mesh, elements, *, target, cell_limit, time_limit=20.):
     return refined
 
 
-def repair_determinant(mesh, elements, *, target, cell_limit):
+def repair_determinant(mesh, elements, *, target, cell_limit, preserve_wall_rows=False):
     """Smooth the seed and add tensor lines only if all cell metrics permit it."""
     from .icem_quality import optimize_coordinates, physical_fixed_mask, _refresh_geometry
     from .rans_mesh import cell_quality
@@ -230,7 +238,8 @@ def repair_determinant(mesh, elements, *, target, cell_limit):
         # Subdivision in both directions cannot go beyond this bound.
         if 2*determinant/(1+determinant) < target:
             continue
-        refined = refine_determinant(mesh, elements, target=target+.0005, cell_limit=cell_limit)
+        refined = refine_determinant(mesh, elements, target=target+.0005, cell_limit=cell_limit,
+                                     preserve_wall_rows=preserve_wall_rows)
         if refined is not None:
             checked = cell_quality(refined)
             if (checked['det'].min() >= target and checked['quality'].min() >= .5

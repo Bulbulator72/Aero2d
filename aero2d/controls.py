@@ -71,10 +71,13 @@ def _join_side(xs, ys, h, deg, upper):
     # сжатая сторона: ищем пересечение неподвижной и повёрнутой обшивок
     P = np.column_stack([fx, fy])
     Q = np.column_stack([rx, ry])
+    # На тонком профиле обе пересекающиеся панели могут примыкать
+    # прямо к оси. Соединение их дугой оставило бы петлю на обшивке.
+    compressed = deg < 0 if upper else deg > 0
     for i in range(len(P) - 2, max(len(P) - 60, -1), -1):
         for j in range(0, min(len(Q) - 1, 60)):
             r = _seg_intersection(P[i], P[i + 1], Q[j], Q[j + 1])
-            if r is not None and (i < len(P) - 2 or j > 0):
+            if r is not None and (compressed or i < len(P) - 2 or j > 0):
                 pt = P[i] + r[0] * (P[i + 1] - P[i])
                 return np.concatenate([fx[:i + 1], [pt[0]], rx[j + 1:]]), \
                     np.concatenate([fy[:i + 1], [pt[1]], ry[j + 1:]])
@@ -97,7 +100,9 @@ def deflect(af: Airfoil, x_hinge: float, deflection: float, y_rel: float = 0.5) 
     y = np.concatenate([uy[::-1], ly[1:]])
     x[0] = x[-1] = 0.5 * (x[0] + x[-1])
     y[0] = y[-1] = 0.5 * (y[0] + y[-1])
-    return Airfoil(x, y, af.name + f", руль {deflection:g}°")
+    # При δ = 0 дуга вырождается, а на оси может уже быть исходный узел.
+    keep = np.r_[True, np.hypot(np.diff(x), np.diff(y)) > 1e-10]
+    return Airfoil(x[keep], y[keep], af.name + f", руль {deflection:g}°")
 
 
 def hinge_moment(x, y, cp, hinge, x_hinge, deflection, balance=0.0):

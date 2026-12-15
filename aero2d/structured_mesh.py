@@ -109,14 +109,14 @@ def _lift_layer_blocks(mesh, half_grids, patches, macro_mesh, subdivisions):
 def build_structured_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                           bl_thickness=None, far_radius=50., far_size=8., surf_ratio=1.,
                           wakes=None, wake_size=.01, slot_size=None, verbose=False,
-                          growth=.25, wake_block=1., wake_h1_growth=None, subdivisions=2):
+                          growth=.25, wake_block=1., wake_h1_growth=None, subdivisions=2, layer_count=0):
     """Build a body-fitted multiblock mesh for one or several separate elements.
 
     The initial wall height is preserved algebraically: a coarse normal cell
     holds 2*n geometrically graded cells rather than 2*n equal-height rows.
     Existing layer-thickness limits still govern the coarse construction.
     """
-    from .rans_mesh import build_mesh, STRUCTURED_GENERATION
+    from .rans_mesh import build_mesh, STRUCTURED_GENERATION, validate_wall_layer_count
     from ._structured_refine import build_macro_mesh, tensor_refine, finalize_blocks, merge_outer_blocks
     try:
         number = float(subdivisions)
@@ -126,6 +126,7 @@ def build_structured_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
             or int(number) != number or not 2 <= int(number) <= 4):
         raise ValueError('Структурированная сетка: делений внешнего блока должно быть целое число от 2 до 4')
     n = int(number)
+    layer_count = validate_wall_layer_count(layer_count, structured=True, structured_subdivisions=n)
     try:
         r = float(ratio)
     except (TypeError, ValueError, OverflowError):
@@ -153,7 +154,7 @@ def build_structured_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                       slot_size=factor*(.004*chord if slot_size is None else slot_size),
                       verbose=verbose, growth=factor*growth, cblock=True, wake_block=wake_block,
                       wake_h1_growth=((1.15 if yplus >= .99 else 0.) if wake_h1_growth is None else wake_h1_growth),
-                      _corner_repair=True, _capture_layers=True)
+                      _corner_repair=True, _capture_layers=True, layer_count=layer_count // factor)
     patches = getattr(seed, 'seed_logical_blocks', None)
     if not patches:
         raise ValueError('Структурированная сетка: не удалось построить согласованные пристеночные блоки. '
@@ -216,6 +217,8 @@ def build_structured_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
     mesh.structured_seed_fluid_area = float(seed.volume.sum())
     cf = .026*re**(-1/7)
     mesh.structured_requested_h0 = float(yplus*chord/(re*np.sqrt(cf/2)))
+    if layer_count:
+        mesh.wall_layer_counts = tuple(factor * count for count in seed.wall_layer_counts)
     # Construction maps are not part of the retained block representation.
     for attribute in ('structured_macro_node_grids','structured_macro_cell_grids',
                       'structured_edge_nodes','structured_old_to_new_cells'):

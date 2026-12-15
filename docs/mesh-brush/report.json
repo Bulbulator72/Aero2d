@@ -1,0 +1,91 @@
+{
+  "version": "2026.12.13-mesh-brush",
+  "platform": "linux",
+  "dark": false,
+  "tk": "9.0.4",
+  "profile": "naca2412_flap30.dat",
+  "chord": 1.0,
+  "re": 1000000.0,
+  "angle": 6.0,
+  "mesh_options": {
+    "near_size": 0.009,
+    "growth": 0.19,
+    "ratio": 1.23,
+    "far_radius": 20.0,
+    "far_size": 2.0,
+    "layer_count": 14
+  },
+  "automatic_wake": false,
+  "stroke": [
+    [
+      1.0,
+      -0.13
+    ],
+    [
+      1.06,
+      -0.148
+    ],
+    [
+      1.21,
+      -0.169
+    ],
+    [
+      1.35,
+      -0.175
+    ]
+  ],
+  "radius_c": 0.04,
+  "factor": 2,
+  "wake_sample": {
+    "x_range": [
+      1.05,
+      1.35
+    ],
+    "half_width_y": 0.02
+  },
+  "view": [
+    0.68,
+    1.48,
+    -0.3,
+    0.1
+  ],
+  "before": {
+    "cells": 42721,
+    "nodes": 28735,
+    "quads": 13762,
+    "det": 0.739806852877167,
+    "quality": 0.5093727900569281,
+    "angle": 26.1759875392703,
+    "vol_ratio": 4.966351206193655,
+    "nonortho": 36.79482224976481,
+    "wake_cells": 41,
+    "wake_median_sqrt_area": 0.013744710786420459
+  },
+  "no_strokes_matches_generator": true,
+  "undo_ok": true,
+  "reset_ok": true,
+  "after": {
+    "cells": 48481,
+    "nodes": 31615,
+    "quads": 13762,
+    "det": 0.739806852877167,
+    "quality": 0.5041513256291569,
+    "angle": 25.88764841743863,
+    "vol_ratio": 4.99864156842515,
+    "nonortho": 43.18726071897635,
+    "wake_cells": 145,
+    "wake_median_sqrt_area": 0.006748403353638668
+  },
+  "walls": {
+    "contours": 2,
+    "wall_edges": 923,
+    "quad_nodes": 14743,
+    "max_contour_shift": 0.0,
+    "max_node_shift": 0.0,
+    "median_first_height": 2.3528820013008094e-05,
+    "max_first_height_change": 0.0
+  },
+  "restore_ok": true,
+  "source_unchanged": true,
+  "same_scale": true
+}

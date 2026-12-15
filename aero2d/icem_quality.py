@@ -256,7 +256,7 @@ def physical_fixed_mask(mesh, *, single_sharp=False, normal_rows=2):
 
 def _refresh_geometry(mesh, coordinates):
     """Update finite-volume geometry without rebuilding face/block ownership."""
-    from scipy.spatial import cKDTree
+    from .wall_distance import segment_distances
     from .allquad import _validate_polygons
     points=coordinates[np.asarray(mesh.cells,dtype=np.int64)]
     area=_validate_polygons(points,'ICEM coordinate repair')
@@ -273,10 +273,7 @@ def _refresh_geometry(mesh, coordinates):
     mesh.face_normal=np.column_stack((tangent[:,1],-tangent[:,0]))/mesh.face_area[:,None]
     mesh.face_center=a+.5*tangent
     wf=np.asarray(mesh.face_tag)==1
-    origin=mesh.nodes[np.unique(mesh.face_nodes[wf])].mean(axis=0)
-    sub=np.linspace(0.,1.,9)
-    samples=(a[wf,None]-origin+sub[None,:,None]*tangent[wf,None]).reshape(-1,2)
-    mesh.wall_dist=cKDTree(samples).query(mesh.centroid-origin)[0]
+    mesh.wall_dist = segment_distances(mesh.centroid, a[wf], b[wf])
     if not all(np.isfinite(value).all() for value in
                (mesh.centroid,mesh.volume,mesh.face_normal,mesh.wall_dist)):
         raise ValueError('ICEM: некорректная геометрия после коррекции')

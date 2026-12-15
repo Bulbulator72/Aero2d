@@ -8,10 +8,12 @@ scipy.sparse.linalg.gmres хранит базис Крылова столбца�
 """
 from __future__ import annotations
 
+from time import perf_counter
+
 import numpy as np
 
 
-def gmres(matvec, b, prec=None, x0=None, rtol=1e-2, maxiter=60, callback=None, right=False):
+def gmres(matvec, b, prec=None, x0=None, rtol=1e-2, maxiter=60, callback=None, right=False, *, timings=None):
     """Решение A x = b. matvec(v) = A v, prec(v) ≈ A⁻¹ v. Левое предобусловливание
     (по умолчанию) минимизирует ‖M⁻¹(b − A x)‖, правое (right=True) — истинную
     невязку ‖b − A x‖ (решается A M⁻¹ y = b, x = M⁻¹ y): при плохо обусловленном M
@@ -21,9 +23,9 @@ def gmres(matvec, b, prec=None, x0=None, rtol=1e-2, maxiter=60, callback=None, r
     if right and prec is not None:
         if x0 is not None:
             r0 = b - matvec(x0)
-            y, info = gmres(lambda v: matvec(prec(v)), r0, None, None, rtol, maxiter, callback)
+            y, info = gmres(lambda v: matvec(prec(v)), r0, None, None, rtol, maxiter, callback, timings=timings)
             return x0 + prec(y), info
-        y, info = gmres(lambda v: matvec(prec(v)), b, None, None, rtol, maxiter, callback)
+        y, info = gmres(lambda v: matvec(prec(v)), b, None, None, rtol, maxiter, callback, timings=timings)
         return prec(y), info
     P = prec if prec is not None else (lambda v: v)
     n = b.shape[0]
@@ -43,12 +45,16 @@ def gmres(matvec, b, prec=None, x0=None, rtol=1e-2, maxiter=60, callback=None, r
     info = m
     for j in range(m):
         w = P(matvec(V[j]))
+        if timings is not None:
+            start = perf_counter()
         h = V[:j + 1] @ w
         w -= h @ V[:j + 1]
         h2 = V[:j + 1] @ w                      # повторная ортогонализация (CGS2)
         w -= h2 @ V[:j + 1]
         h += h2
         hn = float(np.linalg.norm(w))
+        if timings is not None:
+            timings["orthogonalization"] = timings.get("orthogonalization", 0.) + (perf_counter() - start)
         H[:j + 1, j] = h
         H[j + 1, j] = hn
         # вращения Гивенса

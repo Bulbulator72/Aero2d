@@ -11,7 +11,8 @@ import numpy as np
 def build_icem_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                     bl_thickness=None, far_radius=50., far_size=8.,
                     surf_ratio=1., wakes=None, wake_size=.01, slot_size=None,
-                    verbose=False, growth=.25, wake_block=1., wake_h1_growth=None):
+                    verbose=False, growth=.25, wake_block=1., wake_h1_growth=None,
+                    layer_count=0):
     from .rans_mesh import ICEM_GENERATION, STRUCTURED_GENERATION
     elements=list(elements)
     if not elements:
@@ -30,6 +31,8 @@ def build_icem_mesh(elements, *, chord=1., re=1e6, yplus=1., ratio=1.2,
                 far_radius=far_radius,far_size=far_size,surf_ratio=surf_ratio,
                 wake_size=wake_size,wake_block=wake_block,wake_h1_growth=wake_h1_growth,
                 verbose=verbose,slot_size=slot_size)
+    if layer_count:
+        params['layer_count'] = layer_count
     from .cblock import _closed_wall_needed
     single_sharp=False
     if len(elements)==1:

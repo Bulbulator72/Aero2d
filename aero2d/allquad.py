@@ -1,9 +1,9 @@
 """Conformal all-quadrilateral subdivision of a valid triangle/quad mesh.
 
-Every edge gets one shared midpoint. A triangle becomes three quads and a
-quad becomes four, with a vertex-average interior point. This preserves the
-piecewise-linear wall geometry and boundary labels; it is not a structured
-blocking algorithm. The caller controls seed spacing and first-layer height.
+Every edge gets one shared division point. A triangle becomes three quads
+and a quad becomes four. This preserves the piecewise-linear wall geometry
+and boundary labels. Seed layer information can be used to grade the
+division of wall-normal edges.
 """
 from __future__ import annotations
 
@@ -31,16 +31,42 @@ def _validate_polygons(points, what):
     return areas
 
 
-def subdivide_to_quads(seed, elements=None):
+def _wall_split_fractions(seed, ratio):
+    from .structured_mesh import _assign_fraction, _radial_edges
+
+    patches = getattr(seed, "seed_logical_blocks", None)
+    if not patches:
+        raise ValueError("All-quad: для заданного роста нужны исходные пристеночные блоки")
+    if not np.isfinite(ratio) or not 1.0 <= ratio < 2.0:
+        raise ValueError("All-quad: рост пристеночных рядов должен быть от 1 до 2")
+    fraction = 1.0 / (1.0 + ratio)
+    fractions = {}
+    for patch in patches:
+        for wall, outer in _radial_edges(patch):
+            _assign_fraction(fractions, wall, outer, fraction)
+
+    wall_nodes = set(seed.face_nodes[seed.face_tag == 1].ravel())
+    for cell in seed.cells:
+        if len(cell) == 3:
+            on_wall = [node for node in cell if node in wall_nodes]
+            if len(on_wall) == 1:
+                for node in cell:
+                    if node != on_wall[0]:
+                        _assign_fraction(fractions, on_wall[0], node, fraction)
+    return fractions
+
+
+def subdivide_to_quads(seed, elements=None, *, wall_ratio=None):
     """Return an independent :class:`Mesh` consisting entirely of four-node cells.
 
     The seed must be a conformal CCW mesh of convex triangles/quadrilaterals,
     with complete wall/farfield tags. Invalid input raises an error; no hybrid
     fallback is returned. The seed object and its arrays are not modified.
 
-    Number of returned cells is exactly ``3*Ntri + 4*Nquad``. Each straight
-    boundary edge is halved, including wall edges; seed first-layer spacing
-    therefore has to be selected by the generator before calling this function.
+    Number of returned cells is exactly ``3*Ntri + 4*Nquad``. Edges are
+    bisected by default. With ``wall_ratio``, directed wall-normal edges
+    from the captured layer blocks are split at ``1 / (1 + wall_ratio)``
+    from the wall side. The caller sets the corresponding seed layer heights.
     """
     from .rans_mesh import _connectivity
 
@@ -137,10 +163,29 @@ def subdivide_to_quads(seed, elements=None):
     for (a, b), entry in edges.items():
         mid = entry[1]
         midpoint_nodes[mid - len(nodes)] = nodes[a] + .5 * (nodes[b] - nodes[a])
+    fractions = {} if wall_ratio is None else _wall_split_fractions(seed, wall_ratio)
+    graded_cells = set()
+    for (a, b), fraction in fractions.items():
+        entry = edges.get((a, b))
+        if entry is None:
+            raise ValueError("All-quad: рёбра пристеночных блоков не найдены в исходной сетке")
+        midpoint_nodes[entry[1] - len(nodes)] = nodes[a] + fraction * (nodes[b] - nodes[a])
+        graded_cells.update(i for i in entry[4:] if i >= 0)
     centers = np.empty((n_cells, 2))
     for kind, indices in groups.items():
         if indices:
             centers[np.asarray(indices)] = nodes[cells_by_kind[kind]].mean(axis=1)
+    for i in graded_cells:
+        cell = seed.cells[i]
+        origin = nodes[cell[0]]
+        mids = midpoint_nodes[np.asarray(cell_midpoints[i]) - len(nodes)] - origin
+        if len(cell) == 3:
+            # The center lies inside the triangle formed by the three splits.
+            centers[i] = origin + mids.mean(axis=0)
+        else:
+            vertices = nodes[cell] - origin
+            # For two opposing graded edges the center bisects their joining line.
+            centers[i] = origin + (.5 * mids.sum(axis=0) - .25 * vertices.sum(axis=0))
     new_nodes = np.concatenate((nodes.copy(), midpoint_nodes, centers), axis=0)
     center_start = len(nodes) + len(edges)
     count = 3 * len(groups[3]) + 4 * len(groups[4])
@@ -157,29 +202,7 @@ def subdivide_to_quads(seed, elements=None):
     if np.any(np.abs(area_by_parent - areas) > np.maximum(5e-11 * areas, area_roundoff)):
         raise ValueError("All-quad: при разбиении изменилась площадь исходных ячеек")
 
-    # The legacy connector evaluates polygon moments in absolute coordinates.
-    # Re-centre its temporary geometry and finally replace cell moments with
-    # local polygon moments: tiny BL volumes must not inherit cancellation of
-    # large nearly equal products merely because the profile is translated.
-    wall_nodes = np.unique(np.asarray(list(wall), dtype=np.int64))
-    origin = new_nodes[wall_nodes].mean(axis=0)
-    result = _connectivity(new_nodes - origin, child_cells.tolist(), wall, far, elements)
-    local = child_points - child_points[:, :1, :]
-    following = np.roll(local, -1, axis=1)
-    cr = _cross(local, following)
-    result.centroid = child_points[:, 0, :] + ((local + following) * cr[..., None]).sum(axis=1) / (6 * child_areas[:, None])
-    result.volume = child_areas
-    result.nodes = new_nodes
-    pa, pb = new_nodes[result.face_nodes[:, 0]], new_nodes[result.face_nodes[:, 1]]
-    tangent = pb - pa
-    result.face_area = np.linalg.norm(tangent, axis=1)
-    result.face_center = pa + .5 * tangent
-    result.face_normal = np.column_stack((tangent[:, 1], -tangent[:, 0])) / result.face_area[:, None]
-    from scipy.spatial import cKDTree
-    wf = np.flatnonzero(result.face_tag == 1)
-    sub = np.linspace(0., 1., 9)
-    wp = (pa[wf, None, :] - origin + sub[None, :, None] * tangent[wf, None, :]).reshape(-1, 2)
-    result.wall_dist = cKDTree(wp).query(result.centroid - origin)[0]
+    result = _connectivity(new_nodes, child_cells.tolist(), wall, far, elements)
     if (not np.isfinite(result.centroid).all() or not np.isfinite(result.volume).all()
             or np.any(result.volume <= 0) or not np.isfinite(result.wall_dist).all()
             or not np.isfinite(result.face_normal).all() or np.any(result.face_area <= 0)):
@@ -190,7 +213,8 @@ def subdivide_to_quads(seed, elements=None):
             or not np.isclose(result.volume.sum(), areas.sum(), rtol=5e-11, atol=0)):
         raise ValueError("All-quad: потеряна граница или площадь расчётной области")
     result.all_quad = True
-    result.all_quad_method = "conformal_midpoint_subdivision"
+    result.all_quad_method = ("conformal_midpoint_subdivision" if wall_ratio is None
+                              else "conformal_graded_subdivision")
     result.all_quad_seed_cells = n_cells
     result.all_quad_seed_triangles = len(groups[3])
     result.all_quad_seed_quads = len(groups[4])

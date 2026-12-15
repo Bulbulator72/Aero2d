@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .icem_ogrid_exterior import CompactLayoutError
+
 
 def _corner_metrics(xy, orientation):
     p = np.stack((xy[:-1, :-1], xy[:-1, 1:],
@@ -144,7 +146,7 @@ def round_envelope(mesh, far, elements, chord, *, anchor=0.):
         if best is None or score > best:
             best, selected = score, candidate
     if selected is None:
-        raise ValueError('C-grid: скругление внешней границы складывает один из блоков')
+        raise CompactLayoutError('C-grid: скругление внешней границы складывает один из блоков')
     return selected
 
 

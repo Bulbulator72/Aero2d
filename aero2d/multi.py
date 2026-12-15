@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .geometry import Airfoil, repanel
+from .geometry import Airfoil, _coordinate_lines, repanel
 from .panel import psi_influence, panel_geometry, karman_tsien, close_trailing_edge
 
 
@@ -364,25 +364,37 @@ def split_flap(af: Airfoil, x_cut: float = 0.75, deflection: float = 20.0, gap: 
 
 def load_multi(path: str):
     """Файл с несколькими элементами: блоки координат, разделённые пустой
-    строкой, строкой с текстом или строкой «999 999» (формат MSES)."""
-    blocks, cur = [], []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            parts = ln.replace(",", " ").split()
-            vals = None
-            if len(parts) >= 2:
-                try:
-                    vals = (float(parts[0]), float(parts[1]))
-                except ValueError:
-                    vals = None
-            if vals is None or abs(vals[0]) >= 998:
-                if len(cur) >= 10:
-                    blocks.append(np.array(cur))
-                cur = []
+    строкой, строкой с текстом или парой «999 999» (MSES). Единицы и
+    взаимное положение элементов сохраняются."""
+    elements, block = [], []
+    start = None
+
+    def finish():
+        if not block:
+            return
+        index = len(elements) + 1
+        if len(block) < 10:
+            raise ValueError(f"Элемент {index}, строки {start}–{start + len(block) - 1}. "
+                             f"Получено точек {len(block)}, нужно не менее 10.")
+        x, y = np.asarray(block).T
+        elements.append(Airfoil(x, y, f"элемент {index}"))
+        block.clear()
+
+    lines = list(_coordinate_lines(path))
+    for i, (number, _, values) in enumerate(lines):
+        if values is None or values == (999., 999.):
+            finish()
+            continue
+        # У blade-файла MSES после названия могут идти границы области
+        # XINL XOUT YBOT YTOP. Отличаем от таблиц с четырьмя колонками.
+        if start is None and len(values) == 4 and values[0] < values[1] and values[2] < values[3]:
+            following = next((v for _, _, v in lines[i+1:] if v is not None), ())
+            if len(following) == 2:
                 continue
-            cur.append(vals)
-    if len(cur) >= 10:
-        blocks.append(np.array(cur))
-    if not blocks:
+        if not block:
+            start = number
+        block.append(values[:2])
+    finish()
+    if not elements:
         raise ValueError("В файле не найдено ни одного контура")
-    return [Airfoil(b[:, 0], b[:, 1], f"элемент {i + 1}") for i, b in enumerate(blocks)]
+    return elements

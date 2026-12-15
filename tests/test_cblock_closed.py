@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from aero2d.geometry import naca4, Airfoil
+from aero2d.geometry import naca4, repanel, Airfoil
 from aero2d.cblock import _closed_wall_needed, c_block
 from aero2d._cblock_closed import closed_block, _segments_cross
 from aero2d.rans_mesh import _connectivity, cell_quality
@@ -85,6 +85,26 @@ def test_failed_closed_layer_keeps_legacy_block(monkeypatch):
     assert not b.get('closed_wall')
     assert 'test unavailable clearance' in b['closed_wall_fallback']
     assert len(b['quads'])>0
+
+
+def test_blunt_lips_grade_outer_rows_without_moving_first_row(monkeypatch):
+    from aero2d import _cblock_closed
+
+    profile = repanel(naca4('0012', 100, closed_te=False), 100, keep_frame=True)
+    args = (profile.x, profile.y, 4.46e-6, 1.2, .003, .001)
+    block = closed_block(*args)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(_cblock_closed, '_blunt_lip_weights',
+                       lambda points, corners, thickness: np.zeros(len(points)))
+        original = closed_block(*args)
+
+    assert original['stats']['internal_volume_change'] > 5
+    assert block['stats']['internal_volume_change'] < 5
+    assert block['stats']['min_quality'] >= .5
+    assert block['layers'] == original['layers']
+    np.testing.assert_array_equal(block['quads'], original['quads'])
+    first_two_rings = len(block['wall']) + len(block['outline'])
+    np.testing.assert_array_equal(block['nodes'][:first_two_rings], original['nodes'][:first_two_rings])
 
 
 def test_intersection_guards_detect_crossing_contact_and_overlap():
