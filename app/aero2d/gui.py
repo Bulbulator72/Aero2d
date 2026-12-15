@@ -355,6 +355,7 @@ class App(tk.Tk):
         rm.add_command(label="Отчёт о сгущении RANS…", command=self.saved_comparison_report)
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
         rm.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
+        rm.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
         rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
         rm.add_command(label="Переименовать расчёт…", command=self.rename_result)
@@ -491,6 +492,7 @@ class App(tk.Tk):
         self.result_menu.add_command(label="Локальное сгущение RANS (эксперимент)…", command=self.refinement_dialog)
         self.result_menu.add_command(label="Отчёт о сгущении RANS…", command=self.saved_comparison_report)
         self.result_menu.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
+        self.result_menu.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
         self.result_menu.add_command(label="Переименовать расчёт…", command=self.rename_result)
         self.result_menu.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
         self.result_menu.add_command(label="Удалить расчёт…", command=self.delete_selected_results)
@@ -1425,6 +1427,8 @@ class App(tk.Tk):
 
     def _session_polars(self):
         polars = list(self.polars)
+        # A recoverable angle is separate from completed rows and original polars.
+        polars.extend(self.__dict__.get("_rans_snapshots", {}).values())
         pending = self.__dict__.get("_last_rans_checkpoint")
         if pending is None:
             return polars
@@ -1445,12 +1449,20 @@ class App(tk.Tk):
                     self.progress["value"] = msg[2]
                 elif msg[0] == "partial":
                     self.add_polar(msg[1])
+                elif msg[0] == "rans_snapshot":
+                    if msg[2] is None:
+                        self._rans_snapshots.pop(msg[1], None)
+                    else:
+                        self._rans_snapshots[msg[1]] = msg[2]
+                        self._autosave_snapshot(self._session_polars())
                 elif msg[0] == "checkpoint":
                     self._last_rans_checkpoint = (msg[1], msg[2])
                     self._autosave_snapshot(self._session_polars())
                 elif msg[0] == "comparison_done":
                     self._finish_comparison(*msg[1:])
                 elif msg[0] in ("done", "resumed"):
+                    if msg[0] == "resumed":
+                        self._retain_interrupted_angles()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[1])
@@ -1480,12 +1492,15 @@ class App(tk.Tk):
                     if self.__dict__.pop("_closing", False):
                         messagebox.showerror("Сохранение расчётов", msg[1], parent=self)
                 elif msg[0] == "replace":                  # поляра дополнена новыми углами
+                    self._retain_interrupted_angles()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self._save_rans_timing(msg[2])
                     self.replace_polar(msg[1], msg[2])
                     self._autosave()
                 elif msg[0] == "run_cancelled":
+                    if self._retain_interrupted_angles():
+                        self._autosave()
                     self._last_rans_checkpoint = None
                     self._finish()
                     self.status.set("Расчёт остановлен.")
@@ -1516,6 +1531,7 @@ class App(tk.Tk):
                 elif msg[0] == "mesh_preview":
                     self._finish_mesh_preview(*msg[1:])
                 elif msg[0] == "error":
+                    self._retain_interrupted_angles()
                     pending = self.__dict__.pop("_last_rans_checkpoint", None)
                     if pending is not None:
                         source, polars = pending
@@ -1540,7 +1556,16 @@ class App(tk.Tk):
                     return
             self.after(150, self._poll)
 
+    def _retain_interrupted_angles(self):
+        # Продолжение и расширение поляры исключают остановленный угол
+        # из слияния. Сохраняем его отдельно, не затирая исходное поле.
+        pending = self.__dict__.pop("_rans_snapshots", {})
+        for point in pending.values():
+            self.add_polar(point)
+        return bool(pending)
+
     def _finish(self):
+        self.__dict__.pop("_rans_snapshots", None)
         self._rans_job_active = False
         if self.__dict__.pop("_comparison_active", False):
             for widget in self._manual_rans_widgets:
@@ -2531,7 +2556,9 @@ class App(tk.Tk):
         from .rans_mesh import QUALITY_METRICS
         self._qm_names = {"нет (только сетка)": None}
         self._qm_names.update({v[0]: k for k, v in QUALITY_METRICS.items()})
-        ttk.Label(bar, text="   качество (как в ICEM): ").pack(side="left")
+        from .mesh_diagnostics import FACE_GUIDES
+        self._qm_names.update({v[0]: k for k, v in FACE_GUIDES.items()})
+        ttk.Label(bar, text="   качество: ").pack(side="left")
         self.mesh_qm = tk.StringVar(value="нет (только сетка)")
         cq_ = ttk.Combobox(bar, textvariable=self.mesh_qm, values=list(self._qm_names), state="readonly", width=20)
         cq_.pack(side="left")
@@ -2547,7 +2574,7 @@ class App(tk.Tk):
         ttk.Label(qp, textvariable=self.mesh_qsum2, foreground="#555").grid(row=1, column=0, columnspan=2,
                                                                           sticky="w")
         cols = ("worst", "norm", "bad", "where")
-        self.mesh_qt = ttk.Treeview(qp, columns=cols, show="tree headings", height=5, selectmode="browse")
+        self.mesh_qt = ttk.Treeview(qp, columns=cols, show="tree headings", height=7, selectmode="browse")
         self.mesh_qt.heading("#0", text="Показатель")
         self.mesh_qt.column("#0", width=180, stretch=False)
         for c, t, w in zip(cols, ("Худшее", "Норма", "Хуже нормы", "Где худшая (x; y)"),
@@ -2564,6 +2591,8 @@ class App(tk.Tk):
         self.mesh_hfig = Figure(figsize=(2.6, 1.6), dpi=100, layout="constrained")
         self.mesh_hcanvas = ThemedCanvas(self.mesh_hfig, master=qp)
         self.mesh_hcanvas.get_tk_widget().grid(row=2, column=1, rowspan=2, sticky="nsew", padx=(8, 0))
+        ttk.Button(qp, text="Диагностика сетки…", command=self.show_preview_mesh_diagnostics).grid(
+            row=4, column=0, sticky="w", pady=(3, 0))
         qp.columnconfigure(0, weight=1)
         self._mesh_qrows = {}
         self._draw_quality_hist(None)
@@ -2920,6 +2949,8 @@ class App(tk.Tk):
         self._mesh = None
         self._mesh_rejection = None
         self._mesh_cq = None
+        self._preview_diagnostics = None
+        self._mesh_face_cq = {}
         self._mesh_qrows = {}
         self.mesh_qt.delete(*self.mesh_qt.get_children())
         self.mesh_qsum.set("Постройте сетку для текущих параметров.")
@@ -3014,8 +3045,11 @@ class App(tk.Tk):
             brush.bind_grid(None if rejection else m, re, chord)
         self._mesh = (sig, m)
         self._mesh_rejection = rejection
+        self._preview_diagnostics = (m, chord, re)
         q = quality(m)
         self._mesh_cq = cell_quality(m)
+        from .mesh_diagnostics import face_quality_rows
+        advisory, self._mesh_face_cq = face_quality_rows(m)
         wall = m.face_tag == 1
         wc = m.face_cells[wall, 0]
         dn = np.einsum("ij,ij->i", m.face_center[wall] - m.centroid[wc], m.face_normal[wall])
@@ -3033,18 +3067,21 @@ class App(tk.Tk):
         rows = quality_summary(m, self._mesh_cq, singular=self._mesh_singular_points(m, te))
         fmt = lambda r: (f"{r['worst']:.0f}" if r["key"] == "vol_ratio" else f"{r['worst']:.1f}°"
                          if r["key"] in ("angle", "nonortho") else f"{r['worst']:.3f}")
-        mark = {"ok": "✓", "warn": "!", "bad": "✗"}
+        mark = {"ok": "✓", "warn": "!", "bad": "✗", "na": "–"}
         self.mesh_qt.delete(*self.mesh_qt.get_children())
         self._mesh_qrows = {}
-        for r in rows:
-            where = f"{r['xy'][0]:.3f}; {r['xy'][1]:.3f}" + (" (ЗК)" if r["note"] else "")
+        for r in rows + advisory:
+            where = (f"{r['xy'][0]:.5g}; {r['xy'][1]:.5g}" + (" (ЗК)" if r["note"] else "")
+                     if r["xy"] is not None else "—")
+            shown = fmt(r) if r["worst"] is not None else "—"
+            count = f"{r['n_bad']:,}".replace(",", " ") if r["worst"] is not None else "—"
             iid = self.mesh_qt.insert("", "end", text=f"{mark[r['status']]}  {r['name']}", tags=(r["status"],),
-                                      values=(fmt(r), r["norm"], f"{r['n_bad']:,}".replace(",", " "), where))
+                                      values=(shown, r["norm"], count, where))
             self._mesh_qrows[iid] = r
         worst = {"ok": 0, "warn": 1, "bad": 2}
         st = max(worst[r["status_rest"]] for r in rows)
         only_singular = any(r["status"] != r["status_rest"] for r in rows)
-        verdict = ["сетка годится", "есть замечания", "есть плохие ячейки"][st]
+        verdict = ["базовые показатели в норме", "есть замечания", "есть плохие ячейки"][st]
         if rejection:
             st = 2
             verdict = "сетка не прошла проверку. Расчёт отключён"
@@ -3097,7 +3134,8 @@ class App(tk.Tk):
             self.status.set(f"Сетка построена. Ячеек {q['cells']:,}. {readiness}".replace(",", " "))
         # сразу показать самый плохой показатель (без особых точек): где проблема — видно без щелчка
         if st > 0:
-            iid = max(self._mesh_qrows, key=lambda k: worst[self._mesh_qrows[k]["status_rest"]])
+            iid = max((k for k, r in self._mesh_qrows.items() if "status_rest" in r),
+                      key=lambda k: worst[self._mesh_qrows[k]["status_rest"]])
             self.mesh_qm.set(self._mesh_qrows[iid]["name"])
         self._sync_quality_row()
         self.draw_mesh()
@@ -3108,7 +3146,8 @@ class App(tk.Tk):
         if not sel or sel[0] not in self._mesh_qrows:
             return
         r = self._mesh_qrows[sel[0]]
-        self.mesh_qhint.set(f"{r['name']}: {r['hint']}." + (" ЗК — вершина острой задней кромки: там худшая "
+        note = " Справочно. Для каждой ячейки показано худшее значение по её граням." if r["key"] in self._mesh_face_cq else ""
+        self.mesh_qhint.set(f"{r['name']}: {r['hint']}.{note}" + (" ЗК — вершина острой задней кромки: там худшая "
                             "ячейка неизбежна (веер слоя сходится в точку)." if r["note"] else ""))
         if self.mesh_qm.get() != r["name"]:
             self.mesh_qm.set(r["name"])
@@ -3124,6 +3163,7 @@ class App(tk.Tk):
                 self._draw_quality_hist(r["key"])
                 return
         self.mesh_qt.selection_remove(*self.mesh_qt.selection())
+        self.mesh_qhint.set("Щёлкните строку — сетка раскрасится этим показателем.")
         self._draw_quality_hist(None)
 
     def _draw_quality_hist(self, key):
@@ -3139,10 +3179,28 @@ class App(tk.Tk):
                     transform=ax.transAxes)
             self.mesh_hcanvas.draw_idle()
             return
-        v = cq[key]
-        current = getattr(self, "_mesh", None)
-        good, ok, higher = quality_norms(current[1] if current else None)[key]
-        if key in ("det", "quality"):
+        from .mesh_diagnostics import FACE_GUIDES
+        if key in FACE_GUIDES:
+            name, good, higher, _ = FACE_GUIDES[key]
+            v = self._mesh_face_cq[key].compressed()
+            if not len(v):
+                ax.set_axis_off()
+                ax.text(.5, .5, "нет подходящих граней", ha="center", va="center", transform=ax.transAxes)
+                self.mesh_hcanvas.draw_idle()
+                return
+        else:
+            name = QUALITY_METRICS[key][0]
+            v = cq[key]
+            current = getattr(self, "_mesh", None)
+            good, _, higher = quality_norms(current[1] if current else None)[key]
+        if key == "face_offset":
+            # Keep a visible overflow bin rather than letting an outlier hide the bulk.
+            bins = np.r_[np.linspace(0.0, 1.5, 13), 1.625]
+            bins[bins == good] = np.nextafter(good + 1e-10, np.inf)
+            ax.set_xticks([0., .5, 1., 1.5], ["0", "0,5", "1", "≥1,5"])
+        elif key == "face_balance":
+            bins = np.unique(np.r_[np.linspace(0, .5, 11), good])
+        elif key in ("det", "quality"):
             bins = np.linspace(0.0, 1.0, 11)
         elif key == "vol_ratio":
             bins = np.geomspace(1.0, max(10.0, float(v.max()) * 1.01), 12)
@@ -3157,7 +3215,7 @@ class App(tk.Tk):
                color=np.where(good_bin[nz], "#7fb88a", "#e0907f"), edgecolor="white", linewidth=0.5)
         ax.set_xlim(e[0], e[-1])
         ax.axvline(good, color="#333", lw=1, ls="--")
-        ax.set_title(QUALITY_METRICS[key][0], fontsize=8)
+        ax.set_title(name, fontsize=8)
         ax.tick_params(labelsize=7)
         ax.set_ylabel("ячеек", fontsize=7)
         self.mesh_hcanvas.draw_idle()
@@ -3199,7 +3257,27 @@ class App(tk.Tk):
             if box is None:
                 region, box = next((name, limit) for name, limit in REGIONS.items() if limit is not None)
         full = box is None
-        if key and cq is not None:
+        from .mesh_diagnostics import FACE_GUIDES
+        diagnostic = self.__dict__.get("_mesh_face_cq", {})
+        if key in diagnostic:
+            name, _, higher, _ = FACE_GUIDES[key]
+            v = diagnostic[key]
+            pc = PolyCollection(polys, array=v, cmap="RdYlGn" if higher else "RdYlGn_r",
+                                norm=mpl_colors.Normalize(0, .5 if higher else 1),
+                                edgecolor="#1a1a1a", lw=(0.15 if full else 0.45))
+            ax.add_collection(pc)
+            fig.colorbar(pc, ax=ax, shrink=0.8, label=name, extend="neither" if higher else "max")
+            good = ~np.ma.getmaskarray(v)
+            if box is not None:
+                cx, cy = m.centroid.T
+                good &= (cx >= box[0]) & (cx <= box[1]) & (cy >= box[2]) & (cy <= box[3])
+            ids = np.flatnonzero(good)
+            worst = ids[np.argsort(v.data[ids] if higher else -v.data[ids])[:10]]
+            if len(worst):
+                ax.plot(m.centroid[worst, 0], m.centroid[worst, 1], "o", mfc="none", mec="#0050ff", ms=9,
+                        mew=1.4, zorder=5, label="10 худших ячеек в области")
+                ax.legend(fontsize=7, loc="upper right")
+        elif key and cq is not None:
             from .rans_mesh import QUALITY_METRICS
             v = cq[key]
             if key in ("det", "quality"):
@@ -3924,6 +4002,20 @@ class App(tk.Tk):
                 details.append(f"Cl={stage['cl']:.6g}, Cd={stage['cd']:.6g}")
             details.append(stage.get("status", "этап продолжается"))
             lines.append(" · ".join(details))
+            costs = stage.get("costs")
+            if costs:
+                orth = costs["orthogonalization"]
+                orth_text = f"{orth:.3f} с" if orth is not None else "нет данных (SciPy)"
+                lines.append(f"  Якобиан {costs['assembly']:.3f} с · факторизация ILU {costs['factor']:.3f} с"
+                             f" ({costs['factorizations']} раз) · ход предобусловливателя {costs['apply']:.3f} с"
+                             f" · Jv с проверками {costs['matvec']:.3f} с · ортогонализация {orth_text}")
+                lines.append(f"  Принято шагов {stage['accepted_steps']} · GMRES {costs['gmres_steps']} шагов"
+                             f" · повторов {costs['retries']} ({costs['retry_steps']} шагов)"
+                             f" · отказов ILU {costs['ilu_failures']}, GMRES {costs['gmres_failures']}"
+                             f" · недопустимых поправок {costs['invalid_updates']} · отмен {costs['cancellations']}"
+                             f" · откатов {stage['rollbacks']}")
+                if stage.get("final_rn") is not None and stage.get("r_fs", 0.) > 0:
+                    lines.append(f"  Итоговая R/Rfs = {stage['final_rn'] / stage['r_fs']:.6g}")
             for window in stage.get("linear_windows", ()):
                 label = "Начало этапа" if window["position"] == "early" else "Недавний отрезок"
                 orders = ", ".join(map(str, window["orders"]))
@@ -4097,6 +4189,8 @@ class App(tk.Tk):
 
         self._begin_live_res()
         self._rans_ctl = RansControl(monitor=lambda d: self.q.put(("iter", d)), timing=True)
+        self._rans_snapshots = {}
+        self._rans_ctl.snapshot = lambda alpha, point: self.q.put(("rans_snapshot", alpha, point))
         self._reset_pause()
         self._last_rans_checkpoint = None
         self._rans_job_active = True
@@ -4109,6 +4203,7 @@ class App(tk.Tk):
         self.btn_skip.configure(state="disabled" if comparison else "normal")
         self.progress["value"] = 0
         if comparison:
+            self._rans_ctl.snapshot = None
             self._comparison_active = True
             for widget in self._manual_rans_widgets:
                 widget.state(["disabled"])
@@ -4672,6 +4767,54 @@ class App(tk.Tk):
 
         ttk.Button(frame, text="Копировать таблицу", command=copy_table).grid(row=3, column=0, sticky="w", pady=(8, 0))
         ttk.Button(frame, text="Закрыть", command=win.destroy).grid(row=3, column=0, sticky="e", pady=(8, 0))
+        win.bind("<Escape>", lambda _: win.destroy())
+
+    def show_preview_mesh_diagnostics(self):
+        current = self.__dict__.get("_mesh")
+        saved = self.__dict__.get("_preview_diagnostics")
+        if not current or not saved or current[1] is not saved[0]:
+            messagebox.showinfo("Диагностика сетки", "Сначала постройте сетку.", parent=self)
+            return
+        self._mesh_diagnostics_window(*saved, "Предпросмотр сетки", cq=self._mesh_cq)
+
+    def show_result_mesh_diagnostics(self):
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        ctx = (p.field_ctx or {}) if p is not None and p.method == "rans" else {}
+        mesh = ctx.get("mesh")
+        if mesh is None:
+            messagebox.showinfo("Диагностика сетки", "Выберите расчёт RANS с сохранённой рабочей сеткой.",
+                                parent=self)
+            return
+        self._mesh_diagnostics_window(mesh, ctx.get("chord", p.chord_ref), ctx.get("re", p.re),
+                                      "Рабочая сетка расчёта: " + p.label)
+
+    def _mesh_diagnostics_window(self, mesh, chord, re, source, cq=None):
+        from .mesh_diagnostics import mesh_diagnostics
+
+        body = source + "\n\n" + mesh_diagnostics(mesh, chord, re, cq)
+        win = tk.Toplevel(self)
+        win.title("Диагностика сетки")
+        win.transient(self)
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill="both", expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        view = tk.Text(frame, width=88, height=28, wrap="word")
+        view.grid(row=0, column=0, sticky="nsew")
+        view.insert("1.0", body)
+        view.configure(state="disabled")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=view.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        view.configure(yscrollcommand=scroll.set)
+
+        def copy_report():
+            self.clipboard_clear()
+            self.clipboard_append(body)
+
+        ttk.Button(frame, text="Копировать отчёт", command=copy_report).grid(row=1, column=0, sticky="w")
         win.bind("<Escape>", lambda _: win.destroy())
 
     def show_result_mesh_options(self):

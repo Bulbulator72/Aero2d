@@ -729,7 +729,7 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
             if e_i == 0 and el.get("gam") is not None:
                 xtr_u, xtr_l = _rans_xtr(np.asarray(e.x), j[o], el["x"][o], el["gam"][o], chord)
         data = np.concatenate(xx), np.concatenate(cc), xtr_u, xtr_l
-        if checkpoint is not None:
+        if checkpoint is not None and not r.history.get("recovery"):
             saved_wall_data[index] = data
         return data
 
@@ -839,10 +839,24 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
                                     history=[angle_history(r) for r in res],
                                     **transition_recipe))
 
+    recovery = getattr(control, "snapshot", None)
+    pending = set()
+
+    def save_snapshot(i, result):
+        point = polar_from_results([i], [result])
+        point.label += f" · снимок α={result.alpha:g}° · итерация {result.iterations}"
+        pending.add(i)
+        recovery(result.alpha, point)
+
     def save_point(i, result):
+        if i in pending:
+            pending.remove(i)
+            recovery(result.alpha, None)
         checkpoint(polar_from_results([i], [result]))
 
     delivery = {"checkpoint": save_point} if checkpoint is not None else {}
+    if recovery is not None and checkpoint is not None and refine_hook is None:
+        delivery["snapshot"] = save_snapshot
     if refine_hook is not None:
         delivery["refine_hook"] = refine_hook
     res, mesh = rans_polar(elements, alphas, re, mach=mach, chord=chord, callback=cb, max_iter=max_iter,

@@ -50,7 +50,9 @@ goto failed
 if not "%ERRORLEVEL%"=="0" goto failed
 
 :launch
-"%PY%" -I -B -X utf8 app\run.py
+set "MODE="
+if /I "%~1"=="--check" set "MODE=--check"
+"%PY%" -I -B -X utf8 app\run.py %MODE%
 if not "%ERRORLEVEL%"=="0" goto failed
 popd
 exit /b 0
@@ -83,5 +85,5 @@ echo Проверьте комплект. Распакуйте ZIP целико�
 :failed
 echo.
 echo Запуск остановлен. Сохраните сообщение об ошибке выше.
-pause
+if /I not "%~1"=="--check" pause
 exit /b 1
