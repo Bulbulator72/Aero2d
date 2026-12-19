@@ -1,0 +1,156 @@
+"""OCCT adapter. All returned BReps, lengths and sewing tolerances are SI."""
+from dataclasses import dataclass
+from math import isfinite
+from pathlib import Path
+
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Tool
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid,
+                                BRepBuilderAPI_Sewing, BRepBuilderAPI_Transform)
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepGProp import BRepGProp
+from OCP.BRepLib import BRepLib
+from OCP.GProp import GProp_GProps
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.STEPControl import STEPControl_AsIs, STEPControl_Reader, STEPControl_Writer
+from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
+from OCP.TColStd import TColStd_SequenceOfAsciiString as Seq
+from OCP.TopAbs import (TopAbs_SOLID, TopAbs_SHELL, TopAbs_FACE, TopAbs_EDGE,
+                        TopAbs_VERTEX, TopAbs_SHAPE)
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS
+from OCP.TopTools import TopTools_HSequenceOfShape, TopTools_IndexedMapOfShape
+from OCP.gp import gp_Trsf, gp_Pnt
+
+MAX_SEW = 1e-4
+
+
+def parts(shape, kind, avoid=TopAbs_SHAPE):
+    it = TopExp_Explorer(shape, kind, avoid)
+    while it.More():
+        yield it.Current()
+        it.Next()
+
+
+def bounds(shape):
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
+    return box.Get()
+
+
+def measure(shape, volume=False):
+    props = GProp_GProps()
+    fn = BRepGProp.VolumeProperties_s if volume else BRepGProp.SurfaceProperties_s
+    fn(shape, props)
+    return props.Mass()
+
+
+@dataclass(frozen=True)
+class Document:
+    source: Path
+    unit: str
+    bodies: tuple
+
+
+def load(path):
+    path = Path(path).resolve()
+    if path.suffix.lower() not in (".step", ".stp") or not path.is_file():
+        raise ValueError("Выберите файл .step или .stp")
+    reader = STEPControl_Reader()
+    if reader.ReadFile(str(path)) != IFSelect_RetDone:
+        raise ValueError("OCCT не смог прочитать STEP")
+    units = Seq()
+    reader.FileUnits(units, Seq(), Seq())
+    names = {units.Value(i+1).ToCString().lower() for i in range(units.Length())}
+    if len(names) != 1 or not names <= {"millimetre", "metre", "centimetre", "inch"}:
+        raise ValueError(f"Неизвестные или смешанные единицы STEP {names}")
+    reader.SetSystemLengthUnit(1000.)  # one working unit = 1000 mm
+    if not reader.TransferRoots():
+        raise ValueError("Нет читаемой геометрии STEP")
+    shape = reader.OneShape()
+    bodies = (*parts(shape, TopAbs_SOLID), *parts(shape, TopAbs_SHELL, TopAbs_SOLID))
+    if not bodies or list(parts(shape, TopAbs_FACE, TopAbs_SHELL)):
+        raise ValueError("Требуются тела или оболочки без отдельных свободных граней")
+    return Document(path, names.pop(), bodies)
+
+
+def boundaries(shape):
+    edges = TopTools_IndexedMapOfShape()
+    counts = {}
+    for edge in parts(shape, TopAbs_EDGE):
+        if not BRep_Tool.Degenerated_s(TopoDS.Edge_s(edge)):
+            key = edges.Add(edge)
+            counts[key] = counts.get(key, 0) + 1
+    free = TopTools_HSequenceOfShape()
+    vertices = TopTools_IndexedMapOfShape()
+    degree = {}
+    for key, n in counts.items():
+        if n == 1:
+            edge = edges.FindKey(key)
+            free.Append(edge)
+            for vertex in parts(edge, TopAbs_VERTEX):
+                i = vertices.Add(vertex)
+                degree[i] = degree.get(i, 0) + 1
+    if any(n > 2 for n in counts.values()) or any(n != 2 for n in degree.values()):
+        return free.Length(), []
+    wires = TopTools_HSequenceOfShape()
+    if free.Length():
+        ShapeAnalysis_FreeBounds.ConnectEdgesToWires_s(free, 1e-7, True, wires)
+    return free.Length(), [TopoDS.Wire_s(wires.Value(i+1)) for i in range(wires.Length())]
+
+
+def solid(shape):
+    if boundaries(shape)[0] or not BRepCheck_Analyzer(shape).IsValid():
+        raise ValueError("Открытые кромки или недопустимая топология")
+    if shape.ShapeType() == TopAbs_SHELL:
+        shape = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shape)).Solid()
+    if shape.ShapeType() != TopAbs_SOLID:
+        raise ValueError("Выберите одно замкнутое тело")
+    body = TopoDS.Solid_s(shape)
+    if not BRepLib.OrientClosedSolid_s(body) or not BRepCheck_Analyzer(body).IsValid() or not measure(body, True) > 0:
+        raise ValueError("Невалидное тело или неположительный объём")
+    return body
+
+
+def patch(shape, index):
+    loops = boundaries(shape)[1]
+    if not 0 <= index < len(loops):
+        raise ValueError("Нет однозначного замкнутого контура")
+    wire = loops[index]
+    face = BRepBuilderAPI_MakeFace(wire, True)
+    if not wire.Closed() or not face.IsDone() or not BRepCheck_Analyzer(face.Face()).IsValid():
+        raise ValueError("Нужен простой плоский контур")
+    return face.Face()
+
+
+def sew(shape, tolerance, hole=None):
+    if not isfinite(tolerance) or not 1e-7 <= tolerance <= MAX_SEW:
+        raise ValueError("Допуск сшивки от 0,0001 до 0,1 мм")
+    if shape.ShapeType() != TopAbs_SHELL:
+        raise ValueError("Сшивка работает для одной выбранной оболочки")
+    op = BRepBuilderAPI_Sewing(tolerance)
+    op.SetMaxTolerance(tolerance)
+    op.SetLocalTolerancesMode(False)
+    op.Add(shape)
+    if hole is not None:
+        op.Add(patch(shape, hole))
+    op.Perform()
+    result = op.SewedShape()
+    if result.IsNull() or result.ShapeType() != TopAbs_SHELL or op.NbDeletedFaces():
+        raise ValueError("Не удалось сохранить одну оболочку и все грани")
+    if not boundaries(result)[0]:
+        return solid(result)
+    return result
+
+
+def export(shape, path, source):
+    path = Path(path)
+    if path.suffix.lower() not in (".step", ".stp") or path.exists() or path.resolve() == Path(source).resolve():
+        raise ValueError("Задайте новое имя STEP для копии")
+    tr = gp_Trsf()
+    tr.SetScale(gp_Pnt(), 1000.)  # STEP writer takes millimetres
+    writer = STEPControl_Writer()
+    if (writer.Transfer(BRepBuilderAPI_Transform(shape, tr, True).Shape(), STEPControl_AsIs) != IFSelect_RetDone
+            or writer.Write(str(path)) != IFSelect_RetDone):
+        raise ValueError("Ошибка экспорта STEP")
