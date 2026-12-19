@@ -4,7 +4,7 @@ import math
 
 
 def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first=.0008, growth=1.2,
-             leading=1., trailing=1., tip=1., wake=0., length=1., width=.06, match=0):
+             leading=1., trailing=1., tip=1., wake=0., length=1., width=.06, match=0, cylinder=0):
     import numpy as np
     import gmsh as g
     g.initialize([], readConfigFiles=False)
@@ -18,6 +18,14 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
         occ.synchronize()
         x,y,z,X,Y,Z = m.getBoundingBox(*wing)
         c = X-x
+        if cylinder:
+            # Cylinder and wake settings in the UI are physical metres.
+            radius = margin
+            clearance = radius - .5*math.hypot(X-x,Y-y)
+            if clearance<=0 or (wake and length>radius-.5*c):
+                raise ValueError("Увеличьте радиус цилиндра для крыла и следа")
+            margin = downstream/c
+            downstream = clearance/c
         if layers:
             if __package__:
                 from .wing_layers import levels, hybrid
@@ -43,10 +51,14 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
             raise ValueError("Нужна одна плоская корневая грань на Z=0")
         box = (x-margin*c,y-margin*c,0,X+downstream*c,Y+margin*c,Z+margin*c)
         lengths = [box[i+3]-box[i] for i in range(3)]
-        outer = occ.addBox(*box[:3], *lengths)
+        if cylinder:
+            height = Z+margin*c
+            outer = occ.addCylinder((X+x)/2,(Y+y)/2,0,0,0,height,radius)
+        else:
+            outer = occ.addBox(*box[:3], *lengths)
         air, _ = occ.cut([(3,outer)], [wing])
         occ.synchronize()
-        if len(air)!=1 or not 0 < occ.getMass(*air[0]) < math.prod(lengths):
+        if len(air)!=1 or not 0 < occ.getMass(*air[0]) < (math.pi*radius**2*height if cylinder else math.prod(lengths)):
             raise ValueError("Ошибка вычитания тела из области воздуха")
         m.addPhysicalGroup(3, [air[0][1]], name="air")
         groups = dict(wing=[], symmetryRoot=[], farfield=[])
@@ -54,6 +66,9 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
             b = m.getBoundingBox(*surf)
             planes = [i for i in range(6) if max(abs(b[j]-box[i]) for j in (i%3,i%3+3)) < eps]
             name = "symmetryRoot" if 2 in planes else "farfield" if planes else "wing"
+            if cylinder:
+                name = ("symmetryRoot" if abs(b[5])<eps else "farfield"
+                        if abs(b[2]-height)<eps or b[5]>Z+eps else "wing")
             groups[name].append(surf[1])
         sym, = groups["symmetryRoot"]
         if len(occ.getCurveLoops(sym)[0]) != 2:
@@ -75,7 +90,7 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
             g.option.setNumber("Mesh."+k,v)
         if local:
             rows = np.load("stations.npy")
-            callback = size_function(rows,near,leading,trailing,tip,wake,length*c,width*c,1/transition)
+            callback = size_function(rows,near,leading,trailing,tip,wake,length if cylinder else length*c,width if cylinder else width*c,1/transition)
             m.mesh.setSizeCallback(callback)
         m.mesh.generate(3)
         types, tags, conn = m.mesh.getElements(3)

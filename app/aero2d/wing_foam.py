@@ -136,10 +136,10 @@ def check(case, profile):
 
 def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transition=3., report=print,
              *, layers=0, first=.0008, growth=1.2, leading=1., trailing=1., tip=1.,
-             wake=0., length=1., width=.06, match=False):
+             wake=0., length=1., width=.06, match=False, cylinder=False):
     from .wing_refine import validate as validate_targets, stations, matched_size
     local = validate_targets(leading,trailing,tip,wake,length,width,match)
-    if wake and length>downstream:
+    if wake and not cylinder and length>downstream:
         raise ValueError("Длина сгущения следа больше отступа за крылом")
     from .wing_layers import levels
     heights = levels(layers, first, growth)
@@ -162,7 +162,7 @@ def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transiti
         report(f"Шаг у крыла после согласования с призмами {matched_size(near,heights):.5g} м")
     report("Gmsh")
     args = (near, far, margin, downstream, transition, layers, first, growth,
-            leading, trailing, tip, wake, length, width, int(match))
+            leading, trailing, tip, wake, length, width, int(match), int(cylinder))
     execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), *map(str,args)])
     return case
 
@@ -176,7 +176,7 @@ def convert(case, profile="", report=print):
     report("gmshToFoam")
     import numpy as np
     with np.load(case/"preview.npz") as data:
-        args = ("-keepOrientation","air.msh") if "prisms" in data else ("air.msh",)
+        args = ("-keepOrientation","air.msh") if "prisms" in data and len(data["prisms"]) else ("air.msh",)
     invoke(case, "gmshToFoam", profile, args)
     patches(case, True)
     report(str(check(case, profile)))
@@ -241,3 +241,14 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print):
         except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
             report(f"Не удалось получить y⁺ · {exc}")
     return row
+
+
+def import_mesh(source,parent,report=print):
+    if not str(Path(parent).resolve()).isascii() or any(c.isspace() for c in str(Path(parent).resolve())):
+        raise ValueError("Для OpenFOAM выберите путь латиницей без пробелов")
+    case = Path(tempfile.mkdtemp(prefix="wing_",dir=parent)).resolve()
+    report(str(case))
+    shutil.copytree(TEMPLATE,case,dirs_exist_ok=True)
+    shutil.copyfile(source,case/"air.msh")
+    execute(case,"gmsh",[sys.executable,str(Path(__file__).with_name("wing_import.py"))])
+    return case

@@ -1,5 +1,8 @@
 """Interactive half-wing workspace. Only the Tk thread touches widgets."""
 import json
+import shutil
+from .gui_wing_quality import QualityPanel, LIMITS
+from .wing_view import SYM,DOMAIN
 import os
 from pathlib import Path
 from queue import Queue, Empty
@@ -143,26 +146,37 @@ class WingWindow(tk.Toplevel):
         button(line,"Закрыть отверстие…",self.preview,lambda:self.loop.current()>=0)
         button(row(geo),"Экспорт копии STEP…",self.export,lambda:self.shape is not None)
         button(row(geo),"Перейти к сетке  →",lambda:self.tab(1),lambda:self.ready,True)
+        heading(grid,"Файлы сетки · Gmsh 2.2")
+        line = row(grid)
+        button(line,"Импорт…",self.import_grid)
+        button(line,"Экспорт…",self.export_grid,lambda:self.folder is not None)
+        button(line,"К генератору",self.invalidate,lambda:self.imported)
+        self.imported = False
+        self.source = note(grid,"Генератор Aero2D · 3D")
+        self.generator = tk.Frame(grid,bg=PANEL)
+        self.generator.pack(fill="x")
+        grid = self.generator
+        self.grid_inputs = len(self.inputs)
         heading(grid,"Размеры ячеек")
         entry(grid,"У поверхности, м","near","0.06")
         entry(grid,"Вдали от крыла, м","far","1")
-        entry(grid,"Конец перехода, дальних шагов","transition","3")
+        entry(grid,"Переход, × дальний шаг","transition","3")
         heading(grid,"Призматический слой")
         entry(grid,"Число рядов  (0 — отключить)","layers","10")
         entry(grid,"Первый ряд, мм","first","0.8")
-        entry(grid,"Рост высоты рядов","growth","1.2")
+        entry(grid,"Рост ряда, раз","growth","1.2")
         self.thickness = note(grid,"")
         heading(grid,"Локальное сгущение")
         line = row(grid)
-        button(line,"Сгустить",lambda:self.refinement(True))
-        button(line,"Сбросить",lambda:self.refinement(False))
-        note(grid,"Коэффициент от 1 до 4 делит шаг у крыла. При 1 сгущение отключено.")
-        entry(grid,"Передняя кромка, ×","leading","1")
-        entry(grid,"Задняя кромка, ×","trailing","1")
-        entry(grid,"Законцовка, ×","tip","1")
+        button(line,"Сгустить",lambda:self.refinement(True),lambda:not self.imported)
+        button(line,"Сбросить",lambda:self.refinement(False),lambda:not self.imported)
+        note(grid,"Делители без единиц. При 2 шаг вдвое меньше, при 1 без сгущения.")
+        entry(grid,"Передняя кромка, раз","leading","1")
+        entry(grid,"Задняя кромка, раз","trailing","1")
+        entry(grid,"Законцовка, раз","tip","1")
         entry(grid,"Шаг в следе, м  (0 — выкл.)","wake","0")
-        entry(grid,"Длина следа, ΔX","length","1")
-        entry(grid,"Полуширина следа, ΔX","width","0.06")
+        entry(grid,"Длина следа, м","length","1")
+        entry(grid,"Полуширина следа, м","width","0.06")
         self.values["match"] = tk.StringVar(self,value="0")
         check = tk.Checkbutton(grid,text="Согласовать шаг с призмами",variable=self.values["match"],
                               anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
@@ -171,16 +185,20 @@ class WingWindow(tk.Toplevel):
         self.inputs.append(check)
         self.targets = note(grid,"")
         self.update_layer()
-        heading(grid,"Расчётная область")
-        entry(grid,"Спереди и по бокам, ΔX","margin","4")
-        entry(grid,"За крылом, ΔX","downstream","8")
-        note(grid,"ΔX — длина модели вдоль X.")
-        button(row(grid),"Построить сетку…",self.build,lambda:self.ready,True)
+        heading(grid,"Цилиндр · ось Z")
+        entry(grid,"Радиус, м","margin","5")
+        entry(grid,"За законцовкой, м","downstream","4")
+        note(grid,"Основание — плоскость симметрии Z = 0. Высота равна полуразмаху плюс отступ.")
+        self.grid_inputs = self.inputs[self.grid_inputs:]
+        self.defaults = {k:v.get() for k,v in self.values.items() if k!="tol"}
+        button(row(grid),"Параметры по умолчанию",self.reset_grid,lambda:not self.imported)
+        button(row(grid),"Построить сетку…",self.build,lambda:self.ready and not self.imported,True)
+        grid = self.generator.master
         heading(grid,"Качество сетки")
         self.quality = note(grid,"После построения здесь появятся показатели Gmsh и проверки OpenFOAM.")
         line = row(grid)
         button(line,"К слою",self.focus_layer,lambda:self.view.mesh is not None and len(self.view.mesh.heights)>0)
-        button(line,"Худшая по SICN",self.worst,lambda:self.view.mesh is not None)
+        button(line,"Худшая ячейка",self.worst,lambda:self.view.mesh is not None)
         button(row(grid),"Проверка и расчёт  →",lambda:self.tab(2),lambda:self.folder is not None)
         heading(solver,"Условия расчёта")
         entry(solver,"Угол атаки, °","angle","4")
@@ -209,13 +227,14 @@ class WingWindow(tk.Toplevel):
         bar = tk.Frame(main,bg=PANEL,padx=6,pady=6)
         bar.pack(fill="x")
         self.modes = {}
-        for mode in (MODEL,WALL,SLICE):
+        for mode in (MODEL,WALL,SYM,SLICE,DOMAIN):
             btn = action(bar,mode,lambda mode=mode:self.switch(mode))
             btn.pack(side="left",padx=2)
             self.modes[mode]=btn
         action(bar,"Вписать",lambda:self.view.fit()).pack(side="right",padx=2)
         self.domain = action(bar,"Вся область",lambda:self.view.fit(True))
         self.domain.pack(side="right",padx=2)
+        self.table = QualityPanel(main,self.metric_changed,self.worst)
         self.strip = tk.Frame(main,bg=PANEL,padx=10)
         label(self.strip,"Z, % полуразмаха").pack(side="left")
         # Scale commands may arrive after an idle callback on Windows. A variable
@@ -258,6 +277,11 @@ class WingWindow(tk.Toplevel):
             self.on_close()
 
     def tab(self,i):
+        if hasattr(self,"table"):
+            if i==1 and self.view.mesh is not None:
+                self.table.pack(before=self.view,fill="x",pady=3)
+            else:
+                self.table.pack_forget()
         self.scroller.yview_moveto(0)
         for j,(btn,panel) in enumerate(zip(self.tabs,self.panels)):
             btn.configure(bg=ACCENT if i==j else FIELD,fg=BASE if i==j else TEXT)
@@ -324,7 +348,42 @@ class WingWindow(tk.Toplevel):
         except (ValueError,ZeroDivisionError):
             self.targets.configure(text="Проверьте шаг и коэффициенты")
 
+    def reset_grid(self):
+        for key,value in self.defaults.items():
+            self.values[key].set(value)
+
+    def import_grid(self):
+        source = filedialog.askopenfilename(parent=self,title="Aero2D 3D · Gmsh ASCII 2.2 · метры",filetypes=[("Gmsh","*.msh")])
+        if source:
+            root = filedialog.askdirectory(parent=self,title="Папка нового кейса OpenFOAM")
+            if root:
+                self.mesh(root,Path(source))
+
+    def export_grid(self):
+        path = filedialog.asksaveasfilename(parent=self,defaultextension=".msh",filetypes=[("Gmsh ASCII 2.2","*.msh")])
+        if path:
+            source = self.folder/"air.msh"
+            self.run(lambda:shutil.copyfile(source,path),lambda p:self.write("Сетка сохранена · "+str(p)))
+
+    def metric_changed(self,key):
+        mesh = self.view.mesh
+        if mesh is None or key==mesh.metric:
+            return
+        mesh.select_metric(key)
+        self.view.fit()
+        self.view.cut = []
+        if self.view.mode==SLICE:
+            self.view.slice_at(self.view.z)
+        elif self.view.mode==MODEL:
+            self.switch(WALL)
+
     def invalidate(self,*_):
+        if self.imported:
+            self.view.set_model(self.previous_model)
+            self.generator.pack(after=self.source,fill="x")
+            self.imported = False
+        self.source.configure(text="Генератор Aero2D · 3D")
+        self.table.load(None)
         self.folder = None
         self.view.mesh = None
         self.view.marker = None
@@ -338,12 +397,16 @@ class WingWindow(tk.Toplevel):
             self.strip.pack(before=self.view,fill="x")
             if not self.view.cut:
                 self.station.set(50)
-            self.tip.configure(text="Перетаскивание — сдвиг   ·   Колесо — масштаб   ·   SICN ближе к 1 — лучше")
+            self.tip.configure(text="Перетаскивание — сдвиг   ·   Колесо — масштаб   ·   Цвет по выбранной строке таблицы")
         else:
             self.strip.pack_forget()
             self.tip.configure(text="ЛКМ — вращение   ·   ПКМ — сдвиг   ·   Колесо — масштаб   ·   Двойной щелчок — вписать")
+        if mode==SYM:
+            self.tip.configure(text="Плоскость симметрии Z = 0 м   ·   Сдвиг мышью   ·   Колесо — масштаб")
+        if mode==DOMAIN:
+            self.tip.configure(text="Внешняя сетка   ·   Бирюзовый — симметрия   ·   Жёлтый — крыло")
         self.view.show(mode)
-        self.domain.configure(state="normal" if mode==SLICE else "disabled")
+        self.domain.configure(state="normal" if mode in (SLICE,SYM) else "disabled")
         for key,btn in self.modes.items():
             btn.configure(bg=FIELD if key!=mode else "#265366",fg=TEXT if key!=mode else ACCENT,
                           state="normal" if key==MODEL or self.view.mesh is not None else "disabled")
@@ -365,10 +428,13 @@ class WingWindow(tk.Toplevel):
         x = xy[:,0].max()
         chord = np.ptp(mesh.wall[:,:,0])
         y = xy[xy[:,0]>=x-.002*chord,1]
-        length = self.number("length") if self.number("wake") else 1.
+        length = self.number("length")/chord if not self.imported and self.number("wake") else 1.
         self.view.fit()
         self.view.anchor = np.array([x+(.5*length-.1)*chord,(y.min()+y.max())/2,self.view.z])
         self.view.zoom = 1/(length+.4)
+        if self.imported:
+            self.write("Сечение за крылом")
+            return
         self.write("След вдоль +X   ·   "+("заданный шаг "+self.values["wake"].get()+" м" if self.number("wake") else "сгущение отключено"))
 
     def focus_layer(self):
@@ -388,6 +454,9 @@ class WingWindow(tk.Toplevel):
     def worst(self):
         self.switch(SLICE)
         mesh = self.view.mesh
+        values = mesh.metrics[mesh.metric]
+        i = values.argmin() if LIMITS[mesh.metric][0]>=0 else values.argmax()
+        mesh.worst,mesh.worst_prism = mesh.centers[i],i>=len(mesh.cells)
         p = mesh.worst
         self.slider.configure(to=max(float(self.slider["to"]),100*p[2]/mesh.span+.1))
         self.slider.set(100*p[2]/mesh.span)
@@ -399,7 +468,7 @@ class WingWindow(tk.Toplevel):
             self.view.fit()
             self.view.marker = mesh.worst
             self.view.zoom = 25. if mesh.worst_prism else 5.
-            self.write(f"Худшая ячейка   ·   SICN {mesh.q.min():.4f}   ·   XYZ " +
+            self.write(f"Худшая   ·   {mesh.metric} {mesh.metrics[mesh.metric].min() if LIMITS[mesh.metric][0]>=0 else mesh.metrics[mesh.metric].max():.4g}   ·   XYZ " +
                        "  ".join(f"{n:.5g}" for n in mesh.worst))
 
     def refresh(self):
@@ -407,7 +476,7 @@ class WingWindow(tk.Toplevel):
             on = not self.busy and enabled()
             widget.configure(state="normal" if on else "disabled",bg=ACCENT if primary and on else FIELD)
         for field in self.inputs:
-            field.configure(state="disabled" if self.busy else "normal")
+            field.configure(state="disabled" if self.busy or (self.imported and field in self.grid_inputs) else "normal")
         for combo in (self.body,self.loop):
             combo.configure(state="disabled" if self.busy else "readonly")
 
@@ -469,6 +538,7 @@ class WingWindow(tk.Toplevel):
             self.load(path)
 
     def load(self,path):
+        self.invalidate()
         self.view.set_model(None)
         self.info.configure(text="")
         self.filename.configure(text=Path(path).name)
@@ -501,6 +571,7 @@ class WingWindow(tk.Toplevel):
         self.inspect()
 
     def inspect(self):
+        self.invalidate()
         self.ready = False
         self.view.set_model(None)
         self.loop.set("")
@@ -565,7 +636,13 @@ class WingWindow(tk.Toplevel):
         if root:
             self.mesh(root)
 
-    def mesh(self,root):
+    def mesh(self,root,source=None):
+        if source is not None:
+            def read():
+                case = foam.import_mesh(source,root,self.report)
+                return case, Volume(case/"preview.npz")
+            self.run(read,lambda result:self.grid_ready(result,source))
+            return
         self.invalidate()
         try:
             layers = self.layer_args()
@@ -576,28 +653,38 @@ class WingWindow(tk.Toplevel):
             return
 
         def generate():
-            case = foam.generate(self.shape,root,*sizes,report=self.report,**layers)
+            case = foam.generate(self.shape,root,*sizes,report=self.report,cylinder=True,**layers)
             return case, Volume(case/"preview.npz")
 
-        def ready(result):
-            self.folder, self.view.mesh = result
-            mesh = self.view.mesh
-            self.slider.configure(to=round(100*mesh.points[:,2].max()/mesh.span,1)-.1)
-            n = len(mesh.cells)
-            lines = [f"Ячеек {len(mesh.q):,}   ·   узлов {len(mesh.points):,}",
-                     f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
-            if len(mesh.prisms):
-                lines += [f"Стык Vmax/Vmin   медиана {np.median(mesh.jump):.3g}   макс. {mesh.jump.max():.3g}",
-                          f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
-                          f"Первый ряд по нормали, мм\nмин. {mesh.first.min()*1000:.3g}   ·   медиана {np.median(mesh.first)*1000:.3g}   ·   макс. {mesh.first.max()*1000:.3g}"]
-            lines += [f"Мин. объём   {mesh.volumes.min():.4g} м³"]
-            self.metrics = "\n".join(lines).replace(",", " ")
-            self.quality.configure(text=self.metrics)
-            self.write(self.metrics)
-            self.switch(WALL)
-            self.tab(1)
-            self.check_mesh()
-        self.run(generate,ready)
+        self.run(generate,self.grid_ready)
+
+    def grid_ready(self,result,source=None):
+        if source is not None:
+            self.invalidate()
+            self.previous_model = self.view.model
+            self.imported = True
+            self.generator.pack_forget()
+            self.source.configure(text="Импорт · "+source.name)
+            self.view.set_model(result[1].wall)
+        self.table.load(result[1])
+        self.folder, self.view.mesh = result
+        mesh = self.view.mesh
+        self.slider.configure(to=round(100*mesh.points[:,2].max()/mesh.span,1)-.1)
+        n = len(mesh.cells)
+        lines = [f"Ячеек {len(mesh.q):,}   ·   узлов {len(mesh.points):,}",
+                 f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
+        if len(mesh.prisms):
+            lines += [f"Стык Vmax/Vmin   медиана {np.median(mesh.jump):.3g}   макс. {mesh.jump.max():.3g}",
+                      f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
+                      f"Первый ряд по нормали, мм\nмин. {mesh.first.min()*1000:.3g}   ·   медиана {np.median(mesh.first)*1000:.3g}   ·   макс. {mesh.first.max()*1000:.3g}"]
+        lines += [f"Мин. объём   {mesh.volumes.min():.4g} м³"]
+        self.metrics = "\n".join(lines).replace(",", " ")
+        self.quality.configure(text=self.metrics)
+        self.write(self.metrics)
+        self.switch(WALL)
+        self.tab(1)
+        self.check_mesh()
+
 
     def check_mesh(self):
         profile = self.values["profile"].get()
