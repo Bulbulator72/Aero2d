@@ -1,0 +1,15 @@
+FoamFile
+{
+ version 2.0;
+ format ascii;
+ class volScalarField;
+ object nut;
+}
+dimensions [0 2 -1 0 0 0 0];
+internalField uniform 1e-07;
+boundaryField
+{
+ wing { type nutLowReWallFunction; value uniform 0; }
+ farfield { type calculated; value uniform 0; }
+ symmetryRoot { type symmetryPlane; }
+}

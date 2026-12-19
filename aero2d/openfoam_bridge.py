@@ -139,7 +139,7 @@ def apply_stable_start(case):
     apply_numerics(case, "stable_start")
 
 
-_APPLICATIONS = ("checkMesh", "simpleFoam", "pimpleFoam", "decomposePar", "reconstructPar")
+_APPLICATIONS = ("gmshToFoam", "checkMesh", "simpleFoam", "pimpleFoam", "decomposePar", "reconstructPar")
 MPI_LAYOUTS = {1: (1, 1, 1), 2: (2, 1, 1), 4: (2, 2, 1),
                8: (4, 2, 1), 16: (4, 4, 1)}
 
@@ -496,13 +496,15 @@ relaxationFactors { fields { p 0.3; } equations { U 0.65; k 0.5; omega 0.5; } }"
 
 
 _SHELL = r"""
+# OpenFOAM setup interprets positional arguments as configuration options.
+load_foam_profile() { source "$rc"; }
 if [[ -n "$1" ]]; then
     [[ -r "$1" ]] || { echo "Cannot read OpenFOAM bashrc: $1" >&2; exit 3; }
-    source "$1" || exit 3
+    rc="$1"; load_foam_profile || exit 3
 elif ! command -v simpleFoam >/dev/null; then
     shopt -s nullglob
     for rc in /opt/openfoam*/etc/bashrc /usr/lib/openfoam/*/etc/bashrc /usr/share/openfoam/etc/bashrc; do
-        source "$rc" >/dev/null && command -v simpleFoam >/dev/null && break
+        load_foam_profile >/dev/null && command -v simpleFoam >/dev/null && break
     done
 fi
 shift

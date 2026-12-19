@@ -154,3 +154,9 @@ def export(shape, path, source):
     if (writer.Transfer(BRepBuilderAPI_Transform(shape, tr, True).Shape(), STEPControl_AsIs) != IFSelect_RetDone
             or writer.Write(str(path)) != IFSelect_RetDone):
         raise ValueError("Ошибка экспорта STEP")
+
+
+def write_brep(shape, path):
+    from OCP.BRepTools import BRepTools
+    if not BRepTools.Write_s(solid(shape), str(path)):
+        raise ValueError("Не удалось записать BREP")
