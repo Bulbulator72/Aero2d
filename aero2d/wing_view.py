@@ -5,6 +5,9 @@ import tkinter as tk
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
+from .wing_quality import scaled
+
+SYM,DOMAIN = "Симметрия", "Область"
 BG = "#101e2d"
 TEXT = "#dbeafa"
 MUTED = "#97adbf"
@@ -26,7 +29,8 @@ class Volume:
 
         with np.load(path) as data:
             self.points, self.cells = data["points"], data["cells"]
-            self.wall = self.points[data["wall"]]
+            self.skin_ids = data["wall"]
+            self.wall = self.points[self.skin_ids]
             self.prisms = data["prisms"] if "prisms" in data else np.empty((0,6),int)
             self.heights = data["heights"] if "heights" in data else np.empty(0)
             self.q, self.volumes = data["quality"], data["volumes"]
@@ -51,6 +55,8 @@ class Volume:
             if not np.all(self.first>0):
                 raise ValueError("Неверное направление призм у стенки")
         self.span = self.wall[:,:,2].max()
+        from .wing_quality import measure
+        measure(self)
         self.grid = vtkUnstructuredGrid()
         points = vtkPoints()
         points.SetData(numpy_to_vtk(self.points, deep=True))
@@ -89,6 +95,11 @@ class Volume:
         u,v = u[hit],v[hit]
         y = u[:,1]+(v[:,1]-u[:,1])*(x-u[:,0])/(v[:,0]-u[:,0])
         return np.array([x,y.max()+.5*self.heights[-1],z])
+
+    def select_metric(self,key):
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+        self.metric = key
+        self.grid.GetCellData().SetScalars(numpy_to_vtk(self.metrics[key],deep=True))
 
     def section(self, z):
         return cut_plane(self.grid,z)
@@ -156,14 +167,14 @@ class View(tk.Canvas):
 
     def start(self,e):
         self.cursor = (e.x,e.y)
-        self.orbit = e.num == 1 and self.mode != SLICE
+        self.orbit = e.num == 1 and self.mode not in (SLICE,SYM)
 
     def drag(self,e):
         if not hasattr(self,"cursor"):
             return
         dx,dy = e.x-self.cursor[0], e.y-self.cursor[1]
         self.cursor = (e.x,e.y)
-        if self.orbit and self.mode != SLICE:
+        if self.orbit and self.mode not in (SLICE,SYM):
             self.yaw += dx*.45
             self.pitch = np.clip(self.pitch+dy*.45,-90,90)
         else:
@@ -183,14 +194,14 @@ class View(tk.Canvas):
     def fit(self, whole=False):
         self.zoom = 1.
         self.pan[:] = 0
-        self.whole = whole and self.mode == SLICE
+        self.whole = self.mode==DOMAIN or (whole and self.mode in (SLICE,SYM))
         self.anchor = self.marker = None
         self.schedule()
 
     def show(self,mode):
         if mode!=MODEL and self.mesh is None:
             return
-        reset = (self.mode==SLICE) != (mode==SLICE)
+        reset = (self.mode in (SLICE,SYM)) != (mode in (SLICE,SYM)) or DOMAIN in (mode,self.mode) or SYM in (mode,self.mode)
         self.mode = mode
         if reset:
             self.fit()
@@ -231,7 +242,7 @@ class View(tk.Canvas):
                              font=("Segoe UI",15,"bold"))
             self.create_text(w/2,h/2+21,text="Корень на Z = 0   ·   Размах вдоль +Z   ·   Хорда вдоль X",fill=MUTED)
             return
-        section = self.mode==SLICE
+        section = self.mode in (SLICE,SYM)
         R = rotation(0,0) if section else rotation(self.yaw,self.pitch)
         ref = self.mesh.points if self.whole else self.model.reshape(-1,3)
         xy = ref @ R[:,:2]
@@ -270,9 +281,21 @@ class View(tk.Canvas):
         self.create_text(w-24,h-42,text=f"{spacing:g} м",anchor="e",fill=TEXT)
 
     def draw_scene(self,pen,R,mid,center,scale,w,h):
-        if self.mode==SLICE:
-            for polys,q in self.cut:
-                self.paint(pen,polys,colors(q),R,mid,center,scale,w,h,True)
+        if self.mode==DOMAIN:
+            for faces,_ in self.mesh.boundary["symmetryRoot"]:
+                self.paint(pen,faces,np.tile([49,132,150],(len(faces),1)),R,mid,center,scale,w,h,True)
+            for faces,_ in self.mesh.boundary["farfield"]:
+                for poly in ((faces@R[:,:2]-mid)*scale+center)*2:
+                    pen.polygon(poly.ravel().tolist(),outline="#58778d")
+            self.paint(pen,self.mesh.wall,np.tile([255,191,82],(len(self.mesh.wall),1)),R,mid,center,scale,w,h,False)
+        elif self.mode in (WALL,SLICE,SYM):
+            if self.mode==SLICE:
+                groups = self.cut
+            else:
+                key = "wing" if self.mode==WALL else "symmetryRoot"
+                groups = [(p,self.mesh.metrics[self.mesh.metric][i]) for p,i in self.mesh.boundary[key]]
+            for polys,q in groups:
+                self.paint(pen,polys,colors(scaled(self.mesh.metric,q)),R,mid,center,scale,w,h,True)
         else:
             faces = self.model if self.mode==MODEL else self.mesh.wall
             normals = np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0])
@@ -285,13 +308,19 @@ class View(tk.Canvas):
             self.paint(pen,faces,shade.astype(np.uint8),R,mid,center,scale,w,h,self.mode==WALL)
 
     def legend(self):
-        if self.mode==SLICE:
-            self.create_rectangle(7,7,231,78,fill=BG,outline="#385169")
-            self.create_text(16,16,text=f"Z = {self.z:.5g} м    ·    SICN",anchor="nw",fill=TEXT)
+        if self.mode==DOMAIN:
+            self.create_text(16,16,text="Бирюзовый — симметрия Z = 0   ·   Жёлтый — крыло",anchor="nw",fill=TEXT)
+        elif self.mode in (WALL,SYM,SLICE):
+            key = self.mesh.metric
+            title = ("Z = 0 м" if self.mode==SYM else f"Z = {self.z:.4g} м" if self.mode==SLICE else "Крыло")
+            self.create_rectangle(7,7,277,78,fill=BG,outline="#385169")
+            self.create_text(16,16,text=f"{title}   ·   {key}",anchor="nw",fill=TEXT)
             for i,rgb in enumerate(colors(np.linspace(0,1,100))):
-                self.create_rectangle(16+2*i,42,18+2*i,51,fill="#%02x%02x%02x"%tuple(rgb),outline="")
-            for x,label in ((16,"0"),(116,"0,5"),(216,"1")):
-                self.create_text(x,63,text=label,fill=TEXT)
+                self.create_rectangle(32+2*i,42,34+2*i,51,fill="#%02x%02x%02x"%tuple(rgb),outline="")
+            labels = {"Volume change":["≥10","3,16","1"],"Non-orthogonality, °":["90","45","0"],
+                      "Min angle, °":["0","30","≥60"]}.get(key,["0","0,5","1"])
+            for i,label in enumerate(labels):
+                self.create_text(32+i*100,63,text=label,fill=TEXT)
 
     @staticmethod
     def paint(pen,faces,rgb,R,mid,center,scale,w,h,edges):

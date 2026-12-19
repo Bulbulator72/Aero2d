@@ -12,7 +12,7 @@ def check(app_dir):
     from aero2d import gui, wing_start
     from aero2d.gui_wing import WingWindow
     from aero2d.gui_wing_results import ResultsWindow, PRESSURE, SPEED, STREAM, YPLUS
-    from aero2d.wing_view import MODEL, WALL, SLICE
+    from aero2d.wing_view import MODEL, WALL, SLICE, DOMAIN, SYM
     assert Path(gui.__file__).resolve().parent == app_dir.resolve()/"aero2d"
     real = wing_start.chooser
     errors, visited = [], []
@@ -73,6 +73,12 @@ def check(app_dir):
                 assert mesh is not None,win.log.get("1.0","end")[-900:]
                 assert len(mesh.q)>len(win.original.q) and len(mesh.heights)==10
                 print("Local refinement",len(mesh.q),"volume jump",mesh.jump.max(),flush=True)
+                win.metric_changed("Volume change")
+                for mode in (DOMAIN,SYM):
+                    win.switch(mode)
+                    win.view.draw()
+                    assert win.view.mode==mode
+                win.metric_changed("SICN")
                 assert mesh.jump.max() < win.original.jump.max()
                 win.switch(SLICE)
                 win.focus_wake()
