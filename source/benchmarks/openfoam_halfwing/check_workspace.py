@@ -11,6 +11,7 @@ def check(app_dir):
     sys.path.insert(0,str(app_dir.resolve()))
     from aero2d import gui, wing_start
     from aero2d.gui_wing import WingWindow
+    from aero2d.gui_wing_results import ResultsWindow, PRESSURE, SPEED, STREAM, YPLUS
     from aero2d.wing_view import MODEL, WALL, SLICE
     assert Path(gui.__file__).resolve().parent == app_dir.resolve()/"aero2d"
     real = wing_start.chooser
@@ -67,7 +68,7 @@ def check(app_dir):
                 win.refinement(True)
                 assert win.view.mesh is None
                 win.mesh(work)
-            else:
+            elif n==3:
                 mesh = win.view.mesh
                 assert mesh is not None,win.log.get("1.0","end")[-900:]
                 assert len(mesh.q)>len(win.original.q) and len(mesh.heights)==10
@@ -83,6 +84,26 @@ def check(app_dir):
                 win.values["layers"].set("0")
                 assert "Только тетраэдры" in win.thickness["text"]
                 assert win.view.mesh is None and win.view.mode == MODEL
+                win.show_results(win.demo_file)
+            else:
+                result, = [w for w in win.winfo_children() if isinstance(w,ResultsWindow)]
+                result.update_idletasks()
+                data = result.view.mesh
+                assert len(data.speed)==121956 and data.step==40
+                for field in (PRESSURE,SPEED,STREAM,YPLUS):
+                    result.tabs[field].invoke()
+                    result.update_idletasks()
+                    result.view.draw()
+                    assert result.view.field==field and result.view.image
+                    if field==SPEED:
+                        result.slide(75.)
+                        assert abs(result.view.z-1.5)<1.e-6 and len(result.view.cut)>0
+                    elif field==STREAM:
+                        assert len(data.lines)>1000 and data.arrows.any()
+                    else:
+                        assert result.view.probe(*result.view.center()) is not None
+                print("Fields OK",len(data.pressure),len(data.speed),len(data.lines),data.yplus.min(),data.yplus.max(),flush=True)
+                result.destroy()
                 win.close()
                 root.update_idletasks()
                 cards[0].event_generate("<Button-1>",x=60,y=60)

@@ -91,34 +91,39 @@ class Volume:
         return np.array([x,y.max()+.5*self.heights[-1],z])
 
     def section(self, z):
-        from vtkmodules.vtkCommonDataModel import vtkPlane
-        from vtkmodules.vtkFiltersCore import vtkCutter
-        from vtkmodules.util.numpy_support import vtk_to_numpy
+        return cut_plane(self.grid,z)
 
-        plane = vtkPlane()
-        plane.SetNormal(0,0,1)
-        plane.SetOrigin(0,0,z)
-        cut = vtkCutter()
-        cut.SetInputData(self.grid)
-        cut.SetCutFunction(plane)
-        cut.GenerateTrianglesOff()
-        cut.Update()
-        result = cut.GetOutput()
-        if not result.GetNumberOfCells():
-            return []
-        points = vtk_to_numpy(result.GetPoints().GetData())
-        faces = result.GetPolys()
-        indices = vtk_to_numpy(faces.GetConnectivityArray())
-        offsets = vtk_to_numpy(faces.GetOffsetsArray())
-        quality = vtk_to_numpy(result.GetCellData().GetScalars())
-        groups = []
-        for n in (3,4,5):
-            ids = np.flatnonzero(np.diff(offsets)==n)
-            if n==5 and not len(ids):
-                continue
-            vertices = indices[offsets[ids,None] + np.arange(n)]
-            groups.append((points[vertices], quality[ids]))
-        return groups
+
+def cut_plane(grid,z,scalar=None):
+    from vtkmodules.vtkCommonDataModel import vtkPlane
+    from vtkmodules.vtkFiltersCore import vtkCutter
+    from vtkmodules.util.numpy_support import vtk_to_numpy
+
+    plane = vtkPlane()
+    plane.SetNormal(0,0,1)
+    plane.SetOrigin(0,0,z)
+    cut = vtkCutter()
+    cut.SetInputData(grid)
+    cut.SetCutFunction(plane)
+    cut.GenerateTrianglesOff()
+    cut.Update()
+    result = cut.GetOutput()
+    if not result.GetNumberOfCells():
+        return []
+    points = vtk_to_numpy(result.GetPoints().GetData())
+    faces = result.GetPolys()
+    indices = vtk_to_numpy(faces.GetConnectivityArray())
+    offsets = vtk_to_numpy(faces.GetOffsetsArray())
+    data = result.GetCellData()
+    quality = vtk_to_numpy(data.GetArray(scalar) if scalar else data.GetScalars())
+    groups = []
+    for n in (3,4,5):
+        ids = np.flatnonzero(np.diff(offsets)==n)
+        if n==5 and not len(ids):
+            continue
+        vertices = indices[offsets[ids,None] + np.arange(n)]
+        groups.append((points[vertices], quality[ids]))
+    return groups
 
 
 def rotation(yaw, pitch):
@@ -246,7 +251,26 @@ class View(tk.Canvas):
         for axis,size in enumerate((w,h)):
             for tick in np.arange(((center-mid*scale)*2)[axis]%step,2*size,step):
                 pen.line((tick,0,tick,2*h) if not axis else (0,tick,2*w,tick),fill="#1c2d40")
+        self.draw_scene(pen,R,mid,center,scale,w,h)
+        self.image = ImageTk.PhotoImage(image.resize((w,h),Image.Resampling.LANCZOS),master=self)
+        self.create_image(0,0,image=self.image,anchor="nw")
+        if self.marker is not None:
+            self.create_oval(center[0]-10,center[1]-10,center[0]+10,center[1]+10,outline="white",width=2)
+        self.legend()
         if section:
+            self.create_rectangle(7,h-107,106,h-6,fill=BG,outline="#385169")
+            self.create_rectangle(w-40-spacing*scale,h-58,w-9,h-13,fill=BG,outline="#385169")
+        for axis,color,name in zip(R,("#ff8585","#70e2ae","#78baff"),"XYZ"):
+            if section and name=="Z":
+                continue
+            start = np.array([54,h-53])
+            self.create_line(*start,*(start+axis[:2]*33),fill=color,width=2,arrow="last")
+            self.create_text(*(start+axis[:2]*44),text=name,fill=color)
+        self.create_line(w-24-spacing*scale,h-28,w-24,h-28,fill=TEXT,width=2)
+        self.create_text(w-24,h-42,text=f"{spacing:g} м",anchor="e",fill=TEXT)
+
+    def draw_scene(self,pen,R,mid,center,scale,w,h):
+        if self.mode==SLICE:
             for polys,q in self.cut:
                 self.paint(pen,polys,colors(q),R,mid,center,scale,w,h,True)
         else:
@@ -259,28 +283,15 @@ class View(tk.Canvas):
             light = np.abs(normals @ R @ np.array([-.31,-.64,.70]))
             shade = (.48+.52*light[:,None])*[134,212,246]
             self.paint(pen,faces,shade.astype(np.uint8),R,mid,center,scale,w,h,self.mode==WALL)
-        self.image = ImageTk.PhotoImage(image.resize((w,h),Image.Resampling.LANCZOS),master=self)
-        self.create_image(0,0,image=self.image,anchor="nw")
-        if self.marker is not None:
-            self.create_oval(center[0]-10,center[1]-10,center[0]+10,center[1]+10,outline="white",width=2)
-        if section:
+
+    def legend(self):
+        if self.mode==SLICE:
             self.create_rectangle(7,7,231,78,fill=BG,outline="#385169")
             self.create_text(16,16,text=f"Z = {self.z:.5g} м    ·    SICN",anchor="nw",fill=TEXT)
             for i,rgb in enumerate(colors(np.linspace(0,1,100))):
                 self.create_rectangle(16+2*i,42,18+2*i,51,fill="#%02x%02x%02x"%tuple(rgb),outline="")
             for x,label in ((16,"0"),(116,"0,5"),(216,"1")):
                 self.create_text(x,63,text=label,fill=TEXT)
-        if section:
-            self.create_rectangle(7,h-107,106,h-6,fill=BG,outline="#385169")
-            self.create_rectangle(w-40-spacing*scale,h-58,w-9,h-13,fill=BG,outline="#385169")
-        for axis,color,name in zip(R,("#ff8585","#70e2ae","#78baff"),"XYZ"):
-            if section and name=="Z":
-                continue
-            start = np.array([54,h-53])
-            self.create_line(*start,*(start+axis[:2]*33),fill=color,width=2,arrow="last")
-            self.create_text(*(start+axis[:2]*44),text=name,fill=color)
-        self.create_line(w-24-spacing*scale,h-28,w-24,h-28,fill=TEXT,width=2)
-        self.create_text(w-24,h-42,text=f"{spacing:g} м",anchor="e",fill=TEXT)
 
     @staticmethod
     def paint(pen,faces,rgb,R,mid,center,scale,w,h,edges):

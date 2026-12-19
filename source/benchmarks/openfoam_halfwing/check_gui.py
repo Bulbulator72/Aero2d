@@ -50,6 +50,11 @@ def check(root):
             assert win.view.anchor is not None
             win.solve()
             wait()
+            from aero2d.gui_wing_results import ResultsWindow
+            view, = [w for w in win.winfo_children() if isinstance(w,ResultsWindow)]
+            assert view.view.mesh.step==40 and len(view.view.mesh.speed)==len(win.view.mesh.q)
+            assert view.view.mesh.yplus is not None
+            view.destroy()
             assert (case/"wing.foam").exists()
             assert "y⁺ крыла" in win.result["text"]
             assert "Cl =" in win.log.get("1.0","end")

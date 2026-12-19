@@ -55,6 +55,9 @@ class WingWindow(tk.Toplevel):
         label(top,"   /   3D   Полукрыло",TEXT,13,True).pack(side="left")
         label(top,"    OpenFOAM v2312   ·   Эксперимент",MUTED).pack(side="left")
         action(top,"Закрыть 3D",self.close).pack(side="right")
+        btn = action(top,"Открыть поле .foam…",self.choose_results)
+        btn.pack(side="right",padx=8)
+        self.buttons.append((btn,lambda:True,False))
         sidebar = tk.Frame(self,bg=PANEL,width=353)
         sidebar.pack(side="left",fill="y",padx=(12,0),pady=(0,10))
         sidebar.pack_propagate(False)
@@ -119,6 +122,9 @@ class WingWindow(tk.Toplevel):
             example = Path(__file__).resolve().parents[2]/"source/benchmarks/openfoam_halfwing/wing_mm.step"
         if example.exists():
             button(row(geo),"Загрузить пример полукрыла",lambda:self.load(example))
+            self.demo_file = example.parent/"result/fields40.zip"
+            if self.demo_file.is_file():
+                button(row(geo),"Посмотреть готовый расчёт 3D",lambda:self.show_results(self.demo_file))
         self.filename = note(geo,"X по хорде  ·  Y вверх  ·  Z по размаху\nКорень на Z = 0, крыло в +Z")
         line = row(geo)
         label(line,"Тело / оболочка").pack(side="left")
@@ -635,6 +641,30 @@ class WingWindow(tk.Toplevel):
                 self.after_idle(lambda:self.scroller.yview_moveto(1))
         self.run(verify,finish)
 
+    def choose_results(self):
+        path = filedialog.askopenfilename(parent=self,title="Открыть результат Aero2D",
+                                           filetypes=[("OpenFOAM","*.foam")])
+        if path:
+            self.show_results(Path(path))
+
+    def show_results(self,path):
+        self.write(f"Чтение полей · {path.name}")
+        def read():
+            from .wing_results import Results
+            if path==getattr(self,"demo_file",None):
+                from tempfile import TemporaryDirectory
+                from zipfile import ZipFile
+                with TemporaryDirectory() as work, ZipFile(path) as archive:
+                    archive.extractall(work)
+                    return Results(Path(work)/"halfwing/wing.foam")
+            return Results(path)
+        def display(data):
+            from .gui_wing_results import ResultsWindow
+            ResultsWindow(self,data)
+            self.write(f"Поле течения · {data.name} · шаг {data.step:g}" +
+                       (" · нет поля yPlus" if data.yplus is None else ""))
+        self.run(read,display)
+
     def solve(self):
         try:
             args = [self.number(k) for k in ("angle","chord","area")]
@@ -649,4 +679,5 @@ class WingWindow(tk.Toplevel):
             path = case/"log.simpleFoam"
             self.write(str(path)+"\n"+path.read_text(errors="replace")[-2100:])
             self.write(f"Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g} · ParaView — {case/'wing.foam'}")
+            self.show_results(case/"wing.foam")
         self.run(lambda: foam.solve(case,profile,*args,report=self.report),done)
