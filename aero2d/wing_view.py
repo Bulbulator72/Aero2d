@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from .wing_quality import scaled
 
+TIP = "Торец"
 SYM,DOMAIN = "Симметрия", "Область"
 BG = "#101e2d"
 TEXT = "#dbeafa"
@@ -106,14 +107,18 @@ class Volume:
         return cut_plane(self.grid,z)
 
 
-def cut_plane(grid,z,scalar=None):
+def cut_plane(grid,z,scalar=None,*,along_x=False):
     from vtkmodules.vtkCommonDataModel import vtkPlane
     from vtkmodules.vtkFiltersCore import vtkCutter
     from vtkmodules.util.numpy_support import vtk_to_numpy
 
     plane = vtkPlane()
-    plane.SetNormal(0,0,1)
-    plane.SetOrigin(0,0,z)
+    if along_x:
+        plane.SetNormal(1,0,0)
+        plane.SetOrigin(z,0,0)
+    else:
+        plane.SetNormal(0,0,1)
+        plane.SetOrigin(0,0,z)
     cut = vtkCutter()
     cut.SetInputData(grid)
     cut.SetCutFunction(plane)
@@ -168,14 +173,14 @@ class View(tk.Canvas):
 
     def start(self,e):
         self.cursor = (e.x,e.y)
-        self.orbit = e.num == 1 and self.mode not in (SLICE,SYM)
+        self.orbit = e.num == 1 and self.mode not in (SLICE,SYM,TIP)
 
     def drag(self,e):
         if not hasattr(self,"cursor"):
             return
         dx,dy = e.x-self.cursor[0], e.y-self.cursor[1]
         self.cursor = (e.x,e.y)
-        if self.orbit and self.mode not in (SLICE,SYM):
+        if self.orbit and self.mode not in (SLICE,SYM,TIP):
             self.yaw += dx*.45
             self.pitch = np.clip(self.pitch+dy*.45,-90,90)
         else:
@@ -195,14 +200,14 @@ class View(tk.Canvas):
     def fit(self, whole=False):
         self.zoom = 1.
         self.pan[:] = 0
-        self.whole = self.mode==DOMAIN or (whole and self.mode in (SLICE,SYM))
+        self.whole = self.mode==DOMAIN or (whole and self.mode in (SLICE,SYM,TIP))
         self.anchor = self.marker = None
         self.schedule()
 
     def show(self,mode):
         if mode!=MODEL and self.mesh is None:
             return
-        reset = (self.mode in (SLICE,SYM)) != (mode in (SLICE,SYM)) or DOMAIN in (mode,self.mode) or SYM in (mode,self.mode)
+        reset = (self.mode in (SLICE,SYM,TIP)) != (mode in (SLICE,SYM,TIP)) or DOMAIN in (mode,self.mode) or SYM in (mode,self.mode) or TIP in (mode,self.mode)
         self.mode = mode
         if reset:
             self.fit()
@@ -243,8 +248,8 @@ class View(tk.Canvas):
                              font=("Segoe UI",15,"bold"))
             self.create_text(w/2,h/2+21,text="Корень на Z = 0   ·   Размах вдоль +Z   ·   Хорда вдоль X",fill=MUTED)
             return
-        section = self.mode in (SLICE,SYM)
-        R = rotation(0,0) if section else rotation(self.yaw,self.pitch)
+        section = self.mode in (SLICE,SYM,TIP)
+        R = rotation(90 if self.mode==TIP else 0,0) if section else rotation(self.yaw,self.pitch)
         ref = self.mesh.points if self.whole else self.model.reshape(-1,3)
         xy = ref @ R[:,:2]
         mid = (xy.min(0)+xy.max(0))/2
@@ -273,7 +278,7 @@ class View(tk.Canvas):
             self.create_rectangle(7,h-107,106,h-6,fill=BG,outline="#385169")
             self.create_rectangle(w-40-spacing*scale,h-58,w-9,h-13,fill=BG,outline="#385169")
         for axis,color,name in zip(R,("#ff8585","#70e2ae","#78baff"),"XYZ"):
-            if section and name=="Z":
+            if section and name==("X" if self.mode==TIP else "Z"):
                 continue
             start = np.array([54,h-53])
             self.create_line(*start,*(start+axis[:2]*33),fill=color,width=2,arrow="last")
@@ -289,8 +294,8 @@ class View(tk.Canvas):
                 for poly in ((faces@R[:,:2]-mid)*scale+center)*2:
                     pen.polygon(poly.ravel().tolist(),outline="#58778d")
             self.paint(pen,self.mesh.wall,np.tile([255,191,82],(len(self.mesh.wall),1)),R,mid,center,scale,w,h,False)
-        elif self.mode in (WALL,SLICE,SYM):
-            if self.mode==SLICE:
+        elif self.mode in (WALL,SLICE,SYM,TIP):
+            if self.mode in (SLICE,TIP):
                 groups = self.cut
             else:
                 key = "wing" if self.mode==WALL else "symmetryRoot"
@@ -311,9 +316,9 @@ class View(tk.Canvas):
     def legend(self):
         if self.mode==DOMAIN:
             self.create_text(16,16,text="Бирюзовый — симметрия Z = 0   ·   Жёлтый — крыло",anchor="nw",fill=TEXT)
-        elif self.mode in (WALL,SYM,SLICE):
+        elif self.mode in (WALL,SYM,SLICE,TIP):
             key = self.mesh.metric
-            title = ("Z = 0 м" if self.mode==SYM else f"Z = {self.z:.4g} м" if self.mode==SLICE else "Крыло")
+            title = ("X = 0,5 м" if self.mode==TIP else "Z = 0 м" if self.mode==SYM else f"Z = {self.z:.4g} м" if self.mode==SLICE else "Крыло")
             self.create_rectangle(7,7,277,78,fill=BG,outline="#385169")
             self.create_text(16,16,text=f"{title}   ·   {key}",anchor="nw",fill=TEXT)
             for i,rgb in enumerate(colors(np.linspace(0,1,100))):
