@@ -89,11 +89,13 @@ def check(case, profile):
     return counts
 
 
-def build(shape, parent, near=.06, far=1., profile="", report=print):
+def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transition=3., report=print):
     from .wing_cad import solid, write_brep
     body = solid(shape)
     if not 0 < near <= far < math.inf:
         raise ValueError("Нужно 0 < шаг у крыла ≤ дальний шаг в метрах")
+    if not (0 < margin < math.inf and 0 < downstream < math.inf and 1 < transition < math.inf):
+        raise ValueError("Отступы должны быть положительными, ширина перехода больше одного дальнего шага")
     if not str(Path(parent).resolve()).isascii() or any(c.isspace() for c in str(Path(parent).resolve())):
         raise ValueError("Для OpenFOAM выберите путь латиницей без пробелов")
     case = Path(tempfile.mkdtemp(prefix="wing_", dir=parent)).resolve()
@@ -101,12 +103,25 @@ def build(shape, parent, near=.06, far=1., profile="", report=print):
     shutil.copytree(TEMPLATE, case, dirs_exist_ok=True)
     write_brep(body, case/"wing.brep")
     report("Gmsh")
-    execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), str(near), str(far)])
+    execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), *map(str, (near, far, margin, downstream, transition))])
+    return case
+
+
+def convert(case, profile="", report=print):
+    if (case/"constant/polyMesh/boundary").exists():
+        # A previous conversion may have finished even if checkMesh was unavailable.
+        patches(case, True)
+        report(str(check(case, profile)))
+        return case
     report("gmshToFoam")
     invoke(case, "gmshToFoam", profile, ("air.msh",))
     patches(case, True)
     report(str(check(case, profile)))
     return case
+
+
+def build(shape, parent, near=.06, far=1., profile="", report=print):
+    return convert(generate(shape, parent, near, far, report=report), profile, report)
 
 
 def verify_field(path, count, components):

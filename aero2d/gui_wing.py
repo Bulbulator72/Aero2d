@@ -1,109 +1,310 @@
-"""Experimental single-angle half-wing dialog. Only the Tk thread touches widgets."""
+"""Interactive half-wing workspace. Only the Tk thread touches widgets."""
 import json
 import os
 from pathlib import Path
 from queue import Queue, Empty
+import re
 from threading import Thread
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog
 from tkinter.scrolledtext import ScrolledText
 
+import numpy as np
 from . import wing_foam as foam
+from .wing_view import View, Volume, MODEL, WALL, SLICE, TEXT, MUTED
+
+BASE, PANEL, FIELD, ACCENT = "#0b1725","#18293b","#23394e","#63d9c6"
+
+
+def label(parent,text="",color=TEXT,size=10,bold=False,**kw):
+    return tk.Label(parent,text=text,fg=color,bg=parent["bg"],anchor="w",justify="left",
+                    font=("Segoe UI",size,"bold" if bold else "normal"),**kw)
+
+
+def action(parent,text,command,primary=False):
+    return tk.Button(parent,text=text,command=command,bg=ACCENT if primary else FIELD,
+                     fg=BASE if primary else TEXT,activebackground="#84e6da",activeforeground=BASE,
+                     disabledforeground="#708798",cursor="hand2", relief="flat",bd=0,padx=10,pady=6,
+                     font=("Segoe UI",10,"bold" if primary else "normal"))
 
 
 class WingWindow(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
-        self.title("3D — OpenFOAM (эксперимент)")
+        self.title("Aero2D   ·   3D — OpenFOAM (эксперимент)")
+        self.geometry(f"{min(1400,self.winfo_screenwidth()-30)}x{min(870,self.winfo_screenheight()-90)}+10+15")
+        self.minsize(920,620)
+        self.configure(bg=BASE)
         self.protocol("WM_DELETE_WINDOW", self.close)
+        self.on_close = None
         self.events = Queue()
         self.busy = False
-        self.doc = self.shape = self.case = None
+        self.doc = self.shape = self.case = self.folder = None
         self.ready = False
         self.values = {}
         self.buttons = []
         self.inputs = []
-        frame = ttk.Frame(self, padding=10)
-        frame.pack(fill="both", expand=True)
+        self.progress = ttk.Progressbar(self,mode="indeterminate")
+        self.progress.pack(side="bottom",fill="x")
+        top = tk.Frame(self,bg=BASE,padx=15,pady=10)
+        top.pack(fill="x")
+        label(top,"Aero2D",ACCENT,15,True).pack(side="left")
+        label(top,"   /   3D   Полукрыло",TEXT,13,True).pack(side="left")
+        label(top,"    OpenFOAM v2312   ·   Эксперимент",MUTED).pack(side="left")
+        action(top,"Закрыть 3D",self.close).pack(side="right")
+        sidebar = tk.Frame(self,bg=PANEL,width=353)
+        sidebar.pack(side="left",fill="y",padx=(12,0),pady=(0,10))
+        sidebar.pack_propagate(False)
+        tabs = tk.Frame(sidebar,bg=PANEL)
+        tabs.pack(fill="x")
+        scroll = ttk.Scrollbar(sidebar,orient="vertical")
+        self.scroller = tk.Canvas(sidebar,highlightthickness=0,bg=PANEL,width=320,
+                                  yscrollcommand=scroll.set)
+        scroll.configure(command=self.scroller.yview)
+        scroll.pack(side="right",fill="y")
+        self.scroller.pack(side="left",expand=True,fill="both")
+        inside = tk.Frame(self.scroller,bg=PANEL)
+        page = self.scroller.create_window((0,0),window=inside,anchor="nw")
+        self.scroller.bind("<Configure>",lambda e:self.scroller.itemconfigure(page,width=e.width))
+        inside.bind("<Configure>",lambda e:self.scroller.configure(scrollregion=(0,0,e.width,e.height)))
+        def wheel(e):
+            if str(e.widget).startswith(str(inside)) and not isinstance(e.widget,ttk.Combobox):
+                self.scroller.yview_scroll(-1 if e.delta>0 or e.num==4 else 1,"units")
+        for event in ("<MouseWheel>","<Button-4>","<Button-5>"):
+            self.bind(event,wheel)
+        self.tabs = []
+        self.panels = []
+        for i,name in enumerate(("Геометрия","Сетка","Расчёт")):
+            btn = action(tabs,f"{i+1}  {name}",lambda i=i:self.tab(i))
+            btn.pack(side="left",expand=True,fill="x")
+            self.tabs.append(btn)
+            self.panels.append(tk.Frame(inside,bg=PANEL,padx=13,pady=9))
+        geo,grid,solver = self.panels
 
-        def row():
-            line = ttk.Frame(frame)
-            line.pack(fill="x", pady=3)
+        def row(parent):
+            line = tk.Frame(parent,bg=PANEL)
+            line.pack(fill="x",pady=3)
             return line
 
-        def button(line, label, action, enabled=lambda: True):
-            widget = ttk.Button(line, text=label, command=action)
-            widget.pack(side="left", padx=3)
-            self.buttons.append((widget,enabled))
+        def button(line, text, callback, enabled=lambda: True, primary=False):
+            widget = action(line,text,callback,primary)
+            widget.pack(side="left",fill="x",expand=True,padx=1)
+            self.buttons.append((widget,enabled,primary))
 
-        def entry(line, label, key, initial, width=8):
-            ttk.Label(line, text=label).pack(side="left",padx=4)
+        def entry(parent, text, key, initial):
+            line = row(parent)
+            label(line,text).pack(side="left")
             var = self.values[key] = tk.StringVar(self, value=initial)
-            field = ttk.Entry(line,textvariable=var,width=width)
-            field.pack(side="left", fill="x", expand=width>20)
+            field = tk.Entry(line,textvariable=var,width=9 if text else 25,bg=FIELD,fg=TEXT,
+                             insertbackground=TEXT,relief="flat",font=("Segoe UI",11))
+            field.pack(side="right",fill="x",expand=not text,ipady=3)
             self.inputs.append(field)
+            return line
 
-        ttk.Label(row(), text="Полукрыло   ·   X по хорде, Y вверх, Z по размаху   ·   Корень на Z = 0, крыло в +Z").pack(side="left")
-        line = row()
-        button(line, "1. Открыть STEP", self.open_file)
-        ttk.Label(line,text="Тело / оболочка").pack(side="left", padx=5)
-        self.body = ttk.Combobox(line, width=6, state="readonly")
-        self.body.pack(side="left")
+        def heading(parent,text):
+            label(parent,text,ACCENT,11,True).pack(fill="x",pady=(9,4))
+
+        def note(parent,text):
+            item = label(parent,text,MUTED,9,wraplength=310)
+            item.pack(fill="x",pady=3)
+            return item
+
+        heading(geo,"Геометрия полукрыла")
+        button(row(geo),"Открыть STEP…",self.open_file,primary=True)
+        example = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_mm.step"
+        if not example.exists():
+            example = Path(__file__).resolve().parents[2]/"source/benchmarks/openfoam_halfwing/wing_mm.step"
+        if example.exists():
+            button(row(geo),"Загрузить пример полукрыла",lambda:self.load(example))
+        self.filename = note(geo,"X по хорде  ·  Y вверх  ·  Z по размаху\nКорень на Z = 0, крыло в +Z")
+        line = row(geo)
+        label(line,"Тело / оболочка").pack(side="left")
+        self.body = ttk.Combobox(line,width=7,state="readonly")
+        self.body.pack(side="right")
         self.body.bind("<<ComboboxSelected>>", lambda _: self.select())
-        button(line, "2. Проверить / исправить", self.inspect, lambda: self.shape is not None)
-        button(line, "Экспорт копии STEP", self.export, lambda: self.shape is not None)
-        line = row()
-        entry(line,"Допуск, мм (≤ 0,1)", "tol", ".01")
-        button(line,"Сшить",self.sew,lambda: self.shape is not None and not self.ready)
-        ttk.Label(line,text="Контур").pack(side="left", padx=4)
-        self.loop = ttk.Combobox(line,width=5,state="readonly")
-        self.loop.pack(side="left")
-        button(line, "Закрыть выбранное отверстие…", self.preview, lambda: self.loop.current()>=0)
-        line = row()
-        entry(line,"У крыла, м","near",".06")
-        entry(line,"Вдали, м","far","1")
-        button(line,"3. Построить сетку",self.build,lambda: self.ready)
-        line = row()
-        entry(line,"α, °","angle","4")
-        entry(line,"Хорда, м","chord","1")
-        entry(line,"Площадь полукрыла, м²","area","2")
-        button(line,"4. Рассчитать",self.solve,lambda: self.case is not None)
-        ttk.Label(row(),text="simpleFoam · SST · 40 итераций · 1 процесс · U∞ = 1 м/с · ν = 10⁻⁶ м²/с · Грубая сетка для проверки запуска").pack(side="left")
+        self.info = note(geo,"")
+        heading(geo,"Проверка и ремонт")
+        entry(geo,"Допуск сшивки, мм  (≤ 0,1)", "tol", ".01")
+        line = row(geo)
+        button(line,"Проверить",self.inspect,lambda:self.shape is not None)
+        button(line,"Сшить",self.sew,lambda:self.shape is not None and not self.ready)
+        line = row(geo)
+        self.loop = ttk.Combobox(line,width=4,state="readonly")
+        self.loop.pack(side="left",padx=(0,6))
+        button(line,"Закрыть отверстие…",self.preview,lambda:self.loop.current()>=0)
+        button(row(geo),"Экспорт копии STEP…",self.export,lambda:self.shape is not None)
+        button(row(geo),"Перейти к сетке  →",lambda:self.tab(1),lambda:self.ready,True)
+        heading(grid,"Размеры ячеек")
+        entry(grid,"У поверхности, м","near","0.06")
+        entry(grid,"Вдали от крыла, м","far","1")
+        entry(grid,"Конец перехода, дальних шагов","transition","3")
+        heading(grid,"Расчётная область")
+        entry(grid,"Спереди и по бокам, ΔX","margin","4")
+        entry(grid,"За крылом, ΔX","downstream","8")
+        note(grid,"ΔX — длина модели вдоль X. Линейные тетраэдры без пристеночных призм.")
+        button(row(grid),"Построить сетку…",self.build,lambda:self.ready,True)
+        heading(grid,"Качество тетраэдров")
+        self.quality = note(grid,"После построения здесь появятся показатели Gmsh и проверки OpenFOAM.")
+        button(row(grid),"Показать худшую по SICN",self.worst,lambda:self.view.mesh is not None)
+        button(row(grid),"Проверка и расчёт  →",lambda:self.tab(2),lambda:self.folder is not None)
+        heading(solver,"Условия расчёта")
+        entry(solver,"Угол атаки, °","angle","4")
+        entry(solver,"Опорная хорда, м","chord","1")
+        entry(solver,"Площадь полукрыла, м²","area","2")
+        note(solver,"simpleFoam  ·  SST  ·  40 итераций  ·  1 процесс\nU∞ = 1 м/с  ·  ν = 10⁻⁶ м²/с\nПробный запуск без проверки сходимости.")
+        heading(solver,"OpenFOAM v2312")
         path = os.getenv("WING_FOAM","")
         if os.name == "nt" and not path:
             try:
                 path = json.loads(Path(app.SETTINGS).with_name("openfoam_windows.json").read_text(encoding="utf-8"))["mingw"]
             except (OSError,ValueError,KeyError):
                 pass
-        line = row()
-        entry(line,"OpenFOAM v2312 · "+("OpenFOAM-MSYS2.bat" if os.name=="nt" else "etc/bashrc"),"profile",path,42)
+        note(solver,"OpenFOAM-MSYS2.bat" if os.name=="nt" else "Путь к etc/bashrc или поиск в системе")
+        entry(solver,"","profile",path)
+        line = row(solver)
         button(line,"Обзор…",self.profile)
-        self.log = ScrolledText(frame,width=90,height=17,wrap="word",state="disabled")
-        self.log.pack(fill="both",expand=True,pady=5)
-        self.progress = ttk.Progressbar(frame,mode="indeterminate")
-        self.progress.pack(fill="x")
-        for key in ("profile","near","far"):
+        button(line,"Проверить сетку",self.check_mesh,lambda:self.folder is not None and not (self.folder/"log.simpleFoam").exists())
+        self.check_text = note(solver,"Сначала постройте сетку.")
+        button(row(solver),"Рассчитать",self.solve,lambda:self.case is not None,True)
+        self.result = label(solver,"",ACCENT,12,True,wraplength=310)
+        self.result.pack(fill="x",pady=8)
+        self.tab(0)
+        main = tk.Frame(self,bg=BASE)
+        main.pack(fill="both",expand=True,padx=12,pady=(0,10))
+        bar = tk.Frame(main,bg=PANEL,padx=6,pady=6)
+        bar.pack(fill="x")
+        self.modes = {}
+        for mode in (MODEL,WALL,SLICE):
+            btn = action(bar,mode,lambda mode=mode:self.switch(mode))
+            btn.pack(side="left",padx=2)
+            self.modes[mode]=btn
+        action(bar,"Вписать",lambda:self.view.fit()).pack(side="right",padx=2)
+        self.domain = action(bar,"Вся область",lambda:self.view.fit(True))
+        self.domain.pack(side="right",padx=2)
+        self.strip = tk.Frame(main,bg=PANEL,padx=10)
+        label(self.strip,"Z, % полуразмаха").pack(side="left")
+        self.slider = tk.Scale(self.strip,orient="horizontal",command=self.slide,bg=PANEL,fg=TEXT,
+                               troughcolor=FIELD,highlightthickness=0,from_=.1,to=99.9,resolution=.1)
+        self.slider.pack(side="left",fill="x",expand=True)
+        self.log = ScrolledText(main,width=50,height=9,wrap="word",state="disabled",
+                                bg="#0f1b28",fg=TEXT,relief="flat",font=("Consolas",10))
+        bottom = tk.Frame(main,bg=PANEL,padx=8,pady=5)
+        bottom.pack(side="bottom",fill="x")
+        action(bottom,"Журнал",self.toggle_log).pack(side="right")
+        self.status = label(bottom,"Готово к открытию STEP",ACCENT)
+        self.status.pack(fill="x",expand=True,side="left")
+        self.tip = label(main,"",MUTED,9)
+        self.tip.pack(side="bottom",fill="x",pady=5)
+        self.view = View(main)
+        self.view.pack(fill="both",expand=True)
+        for key in ("near","far","margin","downstream","transition"):
             self.values[key].trace_add("write",self.invalidate)
+        self.values["profile"].trace_add("write",self.reset_check)
+        for key in ("angle","chord","area"):
+            self.values[key].trace_add("write",lambda *_:self.result.configure(text=""))
+        self.switch(MODEL)
         self.refresh()
-        self.after(100,self.poll)
+        self.poll_id = self.after(80,self.poll)
 
     def close(self):
-        if not self.busy:
-            self.destroy()
+        if self.busy:
+            self.write("Дождитесь окончания операции")
+            return
+        self.destroy()
+        if self.on_close:
+            self.on_close()
 
-    def invalidate(self,*_):
+    def tab(self,i):
+        self.scroller.yview_moveto(0)
+        for j,(btn,panel) in enumerate(zip(self.tabs,self.panels)):
+            btn.configure(bg=ACCENT if i==j else FIELD,fg=BASE if i==j else TEXT)
+            if i==j:
+                panel.pack(fill="both",expand=True)
+            else:
+                panel.pack_forget()
+
+    def destroy(self):
+        if hasattr(self,"poll_id"):
+            self.after_cancel(self.poll_id)
+        super().destroy()
+
+    def toggle_log(self):
+        if self.log.winfo_manager():
+            self.log.pack_forget()
+        else:
+            self.log.pack(side="bottom",fill="x",before=self.tip)
+            self.log.see("end")
+
+    def reset_check(self,*_):
         self.case = None
+        self.result.configure(text="")
+        if self.folder:
+            self.quality.configure(text=self.metrics+"\nТребуется проверка OpenFOAM")
+        self.check_text.configure(text="Проверьте сетку в OpenFOAM." if self.folder else "Сначала постройте сетку.")
         self.refresh()
 
+    def invalidate(self,*_):
+        self.folder = None
+        self.view.mesh = None
+        self.view.marker = None
+        self.view.cut = []
+        self.quality.configure(text="Сетка не построена или параметры изменились.")
+        self.switch(MODEL)
+        self.reset_check()
+
+    def switch(self,mode):
+        if mode==SLICE:
+            self.strip.pack(before=self.view,fill="x")
+            if not self.view.cut:
+                self.slider.set(50)
+                self.slide(50)
+            self.tip.configure(text="Перетаскивание — сдвиг   ·   Колесо — масштаб   ·   SICN ближе к 1 — лучше")
+        else:
+            self.strip.pack_forget()
+            self.tip.configure(text="ЛКМ — вращение   ·   ПКМ — сдвиг   ·   Колесо — масштаб   ·   Двойной щелчок — вписать")
+        self.view.show(mode)
+        self.domain.configure(state="normal" if mode==SLICE else "disabled")
+        for key,btn in self.modes.items():
+            btn.configure(bg=FIELD if key!=mode else "#265366",fg=TEXT if key!=mode else ACCENT,
+                          state="normal" if key==MODEL or self.view.mesh is not None else "disabled")
+
+    def slide(self,value):
+        if self.view.mesh is not None and self.strip.winfo_manager():
+            if self.view.marker is not None:
+                self.view.fit()
+            self.view.slice_at(float(value)*self.view.mesh.span/100)
+
+    def worst(self):
+        self.switch(SLICE)
+        mesh = self.view.mesh
+        p = mesh.worst
+        self.slider.configure(to=max(float(self.slider["to"]),100*p[2]/mesh.span+.1))
+        self.slider.set(100*p[2]/mesh.span)
+        self.after_idle(lambda:self.focus_worst(mesh))
+
+    def focus_worst(self,mesh):
+        if self.view.mesh is mesh and self.view.mode==SLICE:
+            self.view.slice_at(mesh.worst[2])
+            self.view.fit()
+            self.view.marker = mesh.worst
+            self.view.zoom = 5.
+            self.write(f"Худшая ячейка   ·   SICN {mesh.q.min():.4f}   ·   XYZ " +
+                       "  ".join(f"{n:.5g}" for n in mesh.worst))
+
     def refresh(self):
-        for widget, enabled in self.buttons:
-            widget.configure(state="normal" if not self.busy and enabled() else "disabled")
+        for widget, enabled, primary in self.buttons:
+            on = not self.busy and enabled()
+            widget.configure(state="normal" if on else "disabled",bg=ACCENT if primary and on else FIELD)
         for field in self.inputs:
             field.configure(state="disabled" if self.busy else "normal")
         for combo in (self.body,self.loop):
             combo.configure(state="disabled" if self.busy else "readonly")
 
     def write(self,text):
+        self.status.configure(text=str(text).split("\n")[0][:85],
+                              fg="#ff9d8e" if str(text).startswith("Ошибка") else ACCENT)
+        if str(text).startswith("Ошибка") and not self.log.winfo_manager():
+            self.toggle_log()
         self.log.configure(state="normal")
         self.log.insert("end",str(text)+"\n")
         self.log.see("end")
@@ -137,12 +338,14 @@ class WingWindow(tk.Toplevel):
                     continue
                 self.busy = False
                 self.progress.stop()
-                callback(value)
-                self.refresh()
+                try:
+                    callback(value)
+                finally:
+                    self.refresh()
         except Empty:
             pass
         finally:
-            self.after(100,self.poll)
+            self.poll_id = self.after(100,self.poll)
 
     def profile(self):
         name = filedialog.askopenfilename(parent=self)
@@ -155,6 +358,9 @@ class WingWindow(tk.Toplevel):
             self.load(path)
 
     def load(self,path):
+        self.view.set_model(None)
+        self.info.configure(text="")
+        self.filename.configure(text=Path(path).name)
         self.doc = self.shape = None
         self.ready = False
         self.invalidate()
@@ -173,6 +379,7 @@ class WingWindow(tk.Toplevel):
             self.cad,self.doc = result
             count = len(self.doc.bodies)
             self.write(f"{path} · {self.doc.unit} · тел и оболочек {count}")
+            self.filename.configure(text=f"{self.doc.source.name} · {self.doc.unit} · тел / оболочек {count}")
             self.body.configure(values=list(range(1,count+1)))
             self.body.current(0)
             self.select()
@@ -184,13 +391,17 @@ class WingWindow(tk.Toplevel):
 
     def inspect(self):
         self.ready = False
+        self.view.set_model(None)
         self.loop.set("")
         self.loop.configure(values=())
         self.invalidate()
-        self.run(lambda: self.cad.diagnose(self.shape), self.inspected)
+        self.run(lambda: (*self.cad.diagnose(self.shape), self.cad.surface(self.shape)), self.inspected)
 
     def inspected(self,result):
-        text,count,self.ready = result
+        text,count,self.ready,triangles = result
+        self.view.set_model(triangles)
+        self.view.closed = self.ready
+        self.info.configure(text=text)
         self.write(f"Элемент {self.body.get()} · {text}")
         self.loop.configure(values=list(range(1,count+1)))
         if count:
@@ -246,15 +457,60 @@ class WingWindow(tk.Toplevel):
     def mesh(self,root):
         self.invalidate()
         try:
-            near, far = self.number("near"), self.number("far")
+            sizes = [self.number(k) for k in ("near","far","margin","downstream","transition")]
         except ValueError:
-            self.write("Введите размеры ячеек в метрах")
+            self.write("Ошибка · введите числовые параметры сетки")
             return
+
+        def generate():
+            case = foam.generate(self.shape,root,*sizes,report=self.report)
+            return case, Volume(case/"preview.npz")
+
+        def ready(result):
+            self.folder, self.view.mesh = result
+            mesh = self.view.mesh
+            self.slider.configure(to=round(100*mesh.points[:,2].max()/mesh.span,1)-.1)
+            self.metrics = (f"Тетраэдров   {len(mesh.q):,}     Узлов   {len(mesh.points):,}\n"
+                            f"SICN   мин. {mesh.q.min():.3f}     сред. {mesh.q.mean():.3f}\n"
+                            f"Мин. объём   {mesh.volumes.min():.4g} м³").replace(",", " ")
+            self.quality.configure(text=self.metrics)
+            self.write(self.metrics)
+            self.switch(WALL)
+            self.tab(1)
+            self.check_mesh()
+        self.run(generate,ready)
+
+    def check_mesh(self):
         profile = self.values["profile"].get()
-        def ready(case):
-            self.case = case
-            self.write((case/"log.checkMesh").read_text(errors="replace")[-850:])
-        self.run(lambda: foam.build(self.shape,root,near,far,profile,self.report),ready)
+        folder = self.folder
+        self.reset_check()
+        self.check_text.configure(text="Проверка OpenFOAM…")
+        self.quality.configure(text=self.metrics+"\nПроверка OpenFOAM…")
+        def verify():
+            try:
+                foam.convert(folder,profile,self.report)
+                return True, (folder/"log.checkMesh").read_text(errors="replace")
+            except Exception as exc:
+                return False,str(exc)
+
+        def finish(result):
+            passed,log = result
+            if passed:
+                self.case = folder
+                def metric(pattern):
+                    m = re.search(pattern,log)
+                    return f"{float(m[1]):.3g}" if m else "—"
+                summary = ("checkMesh   ✓   1 область воздуха\nНеортогональность, макс.   "
+                           +metric(r"non-orthogonality Max:\s+([0-9.eE+-]+)")+"°\nПерекос, макс.   "
+                           +metric(r"Max skewness = ([0-9.eE+-]+)"))
+                self.write(log[-950:])
+                self.write("Сетка прошла checkMesh   ·   Расчёт доступен")
+            else:
+                summary = "Нет допуска checkMesh. См. журнал.\nПуть к OpenFOAM на вкладке «Расчёт»."
+                self.write("Ошибка · "+log)
+            self.quality.configure(text=self.metrics+"\n"+summary)
+            self.check_text.configure(text=summary)
+        self.run(verify,finish)
 
     def solve(self):
         try:
@@ -265,6 +521,7 @@ class WingWindow(tk.Toplevel):
         profile = self.values["profile"].get()
         case,self.case = self.case,None
         def done(row):
+            self.result.configure(text=f"Cl = {row['Cl']:.6g}   Cd = {row['Cd']:.6g}")
             path = case/"log.simpleFoam"
             self.write(str(path)+"\n"+path.read_text(errors="replace")[-2100:])
             self.write(f"Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g} · ParaView — {case/'wing.foam'}")

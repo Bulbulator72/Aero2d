@@ -1,0 +1,90 @@
+"""Exercise both startup routes, a real STEP and mesh preview without OpenFOAM."""
+import argparse
+from pathlib import Path
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def check(app_dir):
+    sys.path.insert(0,str(app_dir.resolve()))
+    from aero2d import gui, wing_start
+    from aero2d.gui_wing import WingWindow
+    from aero2d.wing_view import MODEL, WALL, SLICE
+    assert Path(gui.__file__).resolve().parent == app_dir.resolve()/"aero2d"
+    real = wing_start.chooser
+    errors, visited = [], []
+
+    def step(root, app2d, app3d):
+        real(root,app2d,app3d)
+        def fail(exc, value, tb):
+            errors.append(value)
+            root.quit()
+        root.report_callback_exception = fail
+        def enter():
+            root.update_idletasks()
+            cards = root.winfo_children()[0].winfo_children()[2].winfo_children()
+            cards[1].event_generate("<Button-1>",x=60,y=60)
+            win, = [w for w in root.winfo_children() if isinstance(w,WingWindow)]
+            assert root.state()=="withdrawn"
+            win.load(ROOT/"benchmarks/openfoam_halfwing/wing_mm.step")
+            root.after(100,wait,win,0,cards)
+        def wait(win,n,cards):
+            if win.busy:
+                root.after(100,wait,win,n,cards)
+                return
+            if n==0:
+                assert win.ready and len(win.view.model)>0 and win.view.mode==MODEL
+                visited.append("STEP")
+                win.view.draw()
+                win.values["profile"].set("missing-OpenFOAM")
+                win.mesh(work)
+            elif n==1:
+                assert win.view.mode==WALL and win.case is None
+                assert len(win.view.mesh.q)>0 and "SICN" in win.quality["text"]
+                win.view.draw()
+                visited.append("Gmsh")
+                win.switch(SLICE)
+                win.view.draw()
+                assert len(win.view.cut)>0
+                win.worst()
+            else:
+                q = min(v.min() for _,v in win.view.cut if len(v))
+                assert win.view.marker is not None and q == win.view.mesh.q.min()
+                visited.append("VTK")
+                win.values["far"].set("2")
+                assert win.view.mesh is None and win.view.mode == MODEL
+                win.close()
+                root.update_idletasks()
+                cards[0].event_generate("<Button-1>",x=60,y=60)
+                return
+            root.after(150,wait,win,n+1,cards)
+        root.after(100,enter)
+        root.after(120000,root.quit)
+
+    class TestApp(gui.App):
+        def mainloop(self):
+            self.update_idletasks()
+            assert self.mesh_brush
+            visited.append("2D")
+            self.destroy()
+
+    with tempfile.TemporaryDirectory(dir=".") as work:
+        TestApp.SETTINGS = str(Path(work)/"settings.json")
+        TestApp.AUTOSAVE = str(Path(work)/"autosave.a2d")
+        wing_start.chooser = step
+        try:
+            wing_start.launch(TestApp)
+        finally:
+            wing_start.chooser = real
+    if errors:
+        raise errors[0]
+    assert visited==["STEP","Gmsh","VTK","2D"], visited
+    print("Workspace OK",visited)
+
+
+if __name__=="__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--app",type=Path,default=ROOT)
+    check(parser.parse_args().app)
