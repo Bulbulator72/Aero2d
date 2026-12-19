@@ -52,7 +52,7 @@ def check(app_dir):
                 win.view.draw()
                 assert len(win.view.cut)>0
                 win.worst()
-            else:
+            elif n==2:
                 q = min(v.min() for _,v in win.view.cut if len(v))
                 print("Worst cell",win.view.marker,"Z",win.view.z,"q",q,"min",win.view.mesh.q.min(),flush=True)
                 assert win.view.marker is not None
@@ -63,6 +63,23 @@ def check(app_dir):
                 win.focus_layer()
                 win.view.draw()
                 assert win.view.anchor is not None and win.view.zoom>1
+                win.original = win.view.mesh
+                win.refinement(True)
+                assert win.view.mesh is None
+                win.mesh(work)
+            else:
+                mesh = win.view.mesh
+                assert mesh is not None,win.log.get("1.0","end")[-900:]
+                assert len(mesh.q)>len(win.original.q) and len(mesh.heights)==10
+                print("Local refinement",len(mesh.q),"volume jump",mesh.jump.max(),flush=True)
+                assert mesh.jump.max() < win.original.jump.max()
+                win.switch(SLICE)
+                win.focus_wake()
+                win.view.draw()
+                assert win.view.anchor[0]>1
+                win.refinement(False)
+                assert win.number("leading")==1 and win.number("wake")==0 and not win.number("match")
+                assert win.view.mesh is None and win.case is None
                 win.values["layers"].set("0")
                 assert "Только тетраэдры" in win.thickness["text"]
                 assert win.view.mesh is None and win.view.mode == MODEL
