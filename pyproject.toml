@@ -18,7 +18,7 @@ rans = ["gmsh>=4.11"]
 packages = ["aero2d"]
 
 [tool.setuptools.package-data]
-aero2d = ["data/airfoils/*.dat", "data/native/*"]
+aero2d = ["data/airfoils/*.dat", "data/native/*", "openfoam_plugins/*.dll"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

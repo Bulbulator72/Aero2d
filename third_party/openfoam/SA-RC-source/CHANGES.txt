@@ -1,0 +1,9 @@
+Source: Michael Alletto, https://gitlab.com/mAlletto/spalartallmarasrc, revision f9a17a5e.
+Reference: https://doi.org/10.51560/ofj.v3.97
+Aero2D changes: guard missing MRF object, name curvature flux phiRC for explicit
+div scheme, evaluate fr1 once per correction and suppress auxiliary debug writes.
+The Win64 build also links a libstdc++ allocator compatibility helper. It links
+against the OpenCFD v2312 MinGW DP Int32 libraries, not BlueCFD or Foundation.
+Cross-compile-reference.sh records the exact compile invocation; adjust the
+include paths to a matching v2312 source tree with lnInclude and SDK paths.
+The library and its source files derived from OpenFOAM are GPL-3.0-or-later.

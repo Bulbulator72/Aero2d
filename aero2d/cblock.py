@@ -29,6 +29,7 @@ class BlockError(RuntimeError):
 WAKE_H1_GROWTH = 0.0          # >1 — рост первой ячейки у разреза следа на столбец (если не задан
                               # явно; build_mesh задаёт его по y⁺, см. rans_mesh.build_mesh)
 WAKE_AR_MAX = 0.0             # >0 — наибольшее отношение ширины столбца следа к первой ячейке
+CORNER_FAN_TURN = 60.0        # signed positive turn on a CCW wall: convex into the fluid
 
 
 def _node_tangents(x, y, closed=True, corner_deg=20.0):
@@ -337,7 +338,7 @@ def _wall_layers(h0, ratio, thickness, layer_count):
 
 
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
-            smooth=None, wake_h1_growth=None, corner_repair=False, *, layer_count=0):
+            smooth=None, wake_h1_growth=None, corner_repair=False, *, layer_count=0, corner_fan=False):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у кромки над разрезом — вогнутый угол)."""
     xx, yy = np.asarray(x, float), np.asarray(y, float)
@@ -352,7 +353,36 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
             block["closed_wall_fallback"] = closed_error
         return block
 
-    if _closed_wall_needed(xx, yy):
+    closed = _closed_wall_needed(xx, yy)
+    if corner_fan:
+        p = np.column_stack([xx, yy])
+        edges = np.roll(p, -1, axis=0) - p
+        prev = np.roll(edges, 1, axis=0)
+        turns = np.arctan2(prev[:, 0]*edges[:, 1] - prev[:, 1]*edges[:, 0],
+                           np.einsum('ij,ij->i', prev, edges))
+        eligible = turns > np.radians(CORNER_FAN_TURN)
+        if not closed:
+            # A lone sharp trailing edge keeps its original C-cut.
+            eligible[int(np.argmax(xx))] = False
+        if eligible.any():
+            from ._cblock_closed import closed_block
+            for robust, step, width in ((False, 30., 1.3), (False, 45., 2.),
+                                        (True, 30., 1.3), (True, 45., 2.)):
+                try:
+                    block = closed_block(xx, yy, h0, ratio, t, smin, obstacles,
+                                         fan_turn=CORNER_FAN_TURN, fan_step=step, fan_first_width=width,
+                                         robust=robust, layer_count=layer_count)
+                    break
+                except (ValueError, RuntimeError) as exc:
+                    last_error = exc
+            else:
+                raise BlockError(f"Веер у выпуклого угла не построен: {last_error}") from last_error
+            block["requested_corner_fans"] = block["stats"]["fan_corners"]
+            if not block["requested_corner_fans"]:
+                raise BlockError("Веер у выпуклого угла не построен: угол исчез при разбиении.")
+            return block
+
+    if closed:
         # Finite/concave trailing ends have no single sharp wake origin. Keep
         # their complete wall, including the cove, rather than straightening it
         # or extruding a sharp C-cut from one of its lips.
@@ -722,7 +752,8 @@ def _crosses(A, B):
 
 def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes, wake_size, smin, growth,
                       wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None, corner_repair=False,
-                      capture_layers=False, wake_band=None, upper_zone=None, *, layer_count=0):
+                      capture_layers=False, wake_band=None, upper_zone=None, *, layer_count=0,
+                      corner_fan=False):
     # wake_len — длина блока следа в хордах (0 — без блока следа, только короткий разрез)
     """Сетка: С-блоки у элементов + треугольники gmsh снаружи (см. описание модуля)."""
     import gmsh
@@ -739,7 +770,7 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
             obst = np.concatenate([p for k, p in enumerate(polys) if k != i]) if len(elements) > 1 else []
             blocks.append(c_block(e.x, e.y, h0, ratio, t, smin, scale[i] * wake_len * chord, obst,
                                   wake_size * chord, fd, wake_h1_growth=wake_h1_growth,
-                                  corner_repair=corner_repair, layer_count=layer_count))
+                                  corner_repair=corner_repair, layer_count=layer_count, corner_fan=corner_fan))
         # контуры блоков не должны пересекаться: блок следа, задевший соседа, — короче
         outl = [b["nodes"][b["outline"]] for b in blocks]
         clash = set()
@@ -878,6 +909,8 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
                                  if b.get("closed_wall_fallback")}
     mesh.corner_repair_blocks = [i for i,b in enumerate(blocks) if b.get("corner_repaired")]
     mesh.corner_repair_stats = {i: b["stats"] for i,b in enumerate(blocks) if b.get("corner_repaired")}
+    if corner_fan:
+        mesh.corner_fan_counts = tuple(int(b.get("requested_corner_fans", 0)) for b in blocks)
     if capture_layers:
         from ._structured_layers import capture_layer_blocks
         captured=[]

@@ -14,7 +14,7 @@ INSTALL = APP / "install"
 ENV = APP / "env"
 PYTHON = ENV / "Scripts" / "python.exe"
 READY = ENV / ".ready"
-HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Aero2D"
+HOME = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Aero2D_OpenFOAM_Preview"
 DATA = HOME / "UserData"
 VC_SHA256 = "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
 COMMIT = "__COMMIT__"
@@ -62,7 +62,7 @@ def open_app(check=False):
     from aero2d import gui, __version__
     if Path(gui.__file__).resolve() != APP / "aero2d" / "gui.py":
         raise RuntimeError("Загружена другая копия Aero2D.")
-    gui.App.AUTOSAVE = str(DATA / "aero2d_autosave.a2d")
+    gui.App.AUTOSAVE = str(DATA / "aero2d_local_ilu_autosave.a2d")
     gui.App.SETTINGS = str(DATA / ".aero2d_gui.json")
     print(f"Aero2D {__version__} ({COMMIT[:10]})  |  {gui.App.AUTOSAVE}", flush=True)
     if not check:
@@ -82,6 +82,23 @@ def open_app(check=False):
         window.update_idletasks()
         if not hasattr(window, "mesh_brush"):
             raise RuntimeError("В окне отсутствует кисть сгущения.")
+        if not hasattr(window, "profile_points"):
+            raise RuntimeError("В окне отсутствует редактор точек контура.")
+        # Import/export now share a packed row in a separate file panel.
+        # A packed widget has no grid row; compare layout only within its parent.
+        import_button = window.mesh_import_button
+        export_button = window.mesh_export_button
+        points_toolbar = window.profile_points.toolbar
+        if (import_button.master != export_button.master
+                or import_button.master == points_toolbar.master
+                or any(not widget.winfo_manager()
+                       for widget in (import_button, export_button, points_toolbar))):
+            raise RuntimeError("Нарушена компоновка кнопок сетки и редактора точек контура.")
+        if window.solver_settings()["initialization"] != "freestream":
+            raise RuntimeError("Нарушена настройка инициализации по умолчанию.")
+        window.rans_initialization.set("Потенциальная")
+        if window.solver_settings()["initialization"] != "potential":
+            raise RuntimeError("Переключатель инициализации не отвечает.")
     finally:
         window.destroy()
     if "rtol" not in signature(gmres).parameters:

@@ -47,7 +47,7 @@ def build(cache, output, fetch=False):
     data = git("-c", "core.autocrlf=false", "archive", "--format=zip", revision, "aero2d", "packaging/windows")
     with zipfile.ZipFile(BytesIO(data)) as archive:
         files = {"app/"+n: archive.read(n) for n in archive.namelist()
-                 if re.fullmatch(r"aero2d/[^/]+\.py|aero2d/data/airfoils/[^/]+\.dat|aero2d/data/native/aero2d_cpu\.dll", n)}
+                 if re.fullmatch(r"aero2d/[^/]+\.py|aero2d/data/airfoils/[^/]+\.dat|aero2d/data/native/aero2d_cpu(?:_parallel)?\.dll|aero2d/openfoam_plugins/[^/]+\.dll", n)}
         template = archive.read("packaging/windows/run.py.in").decode()
         launcher = archive.read("packaging/windows/Aero2D.bat").decode()
         runtime = json.loads(archive.read("packaging/windows/runtime.json"))

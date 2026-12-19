@@ -576,6 +576,7 @@ class RansSolver:
         # шаг по псевдовремени и защита от развала
         self.cfl_start = 5.0           # CFL первой итерации
         self.cfl_limit = 1e6           # наибольший CFL
+        self.initialization = "freestream"   # альтернативное поле скорости: potential
         self.first_order = 30          # итераций первым порядком при старте с нуля
         self.rollback_factor = 100.0   # невязка выросла во столько раз от наименьшей — откат
         # False — без автоматической защиты: ни отката к лучшему состоянию при росте невязки, ни
@@ -610,6 +611,8 @@ class RansSolver:
         self.prec = "ilu"
         self.prec_fill = 3
         self.native_ilu = False       # необязательное CPU-ядро ILU в float64
+        self.local_ilu = False        # локальные ILU с перекрытием; только по явному выбору
+        self.native_ilu_threads = 1   # потоки внутри ILU одного угла, не число углов
         self.prec_reuse = 1
         self.right_prec = False        # True: правое предобусловливание GMRES (точнее линейные решения, но на практике медленнее)
         self.fd_matvec = False         # True: матрица-вектор разностью (в ~3 раза быстрее JVP, но неточно на изломах ограничителя)
@@ -1735,6 +1738,14 @@ class RansSolver:
         alpha0 — угол, при котором получено начальное поле Q0: скорость вдали от
         тел поворачивается на α − α0 (у стенок — меньше), иначе внешнее поле
         «узнаёт» о новом угле только через десятки итераций."""
+        from contextlib import ExitStack
+        with ExitStack() as cleanup:
+            return self._solve(alpha, Q0, max_iter, tol, cfl0, cfl_max, first_order_iters,
+                               verbose, callback, gmres_tol, gmres_iter, conv, control, alpha0,
+                               cleanup=cleanup)
+
+    def _solve(self, alpha, Q0=None, max_iter=300, tol=1e-7, cfl0=None, cfl_max=None, first_order_iters=None,
+              verbose=False, callback=None, gmres_tol=None, gmres_iter=60, conv=None, control=None, alpha0=None, *, cleanup):
         crit = conv or self.conv
         gmres_tol = self.gmres_tol if gmres_tol is None else gmres_tol
         if self.lam_xtr_table:
@@ -1821,9 +1832,22 @@ class RansSolver:
         winf_j = jnp.asarray(winf)
         self.alpha_rad = np.radians(alpha)
         if Q0 is None:
-            # у стенки — затухание скорости (мягкий старт)
+            # Только для холодного старта. Не подставляем Q0: разгон первым порядком
+            # и другие правила холодного пуска должны действовать и для потенциала.
+            w0 = np.tile(winf, (self.nc, 1))
+            if self.initialization == "potential":
+                from .rans_initialization import potential_direction_velocity
+                _stage(control, alpha, "этап: потенциальная инициализация")
+                try:
+                    w0[:, 1:3] = potential_direction_velocity(self.m, np.asarray(winf[1:3]))
+                except ValueError as exc:
+                    raise ValueError(f"Потенциальная инициализация: {exc}. "
+                                     "Проверьте сетку или выберите «Набегающий поток».") from exc
+            elif self.initialization != "freestream":
+                raise ValueError(f"Неизвестная инициализация: {self.initialization}")
+            # То же затухание у стенки, что и у прежнего начального поля.
             f = np.clip(self.wall_d / (0.02 * self.chord), 0, 1)[:, None]
-            w0 = np.tile(winf, (self.nc, 1)); w0[:, 1:3] *= f
+            w0[:, 1:3] *= f
             Q = np.asarray(self.cons(jnp.asarray(w0)))
         else:
             Q = self._convert_state(np.array(Q0, float), winf)
@@ -1833,27 +1857,50 @@ class RansSolver:
         F_ = self._fns()
         res1, jvp1, phi_fn = F_["res1"], F_["jvp1"], F_["phi"]
         phi = None                                    # «замороженный» ограничитель (при застое невязки)
-        from .bilu import block_ilu_type
+        from .bilu import block_ilu_type, validate_native_ilu_threads
         native_requested = bool(self.native_ilu) and self.prec == "ilu"
-        ilu_type = block_ilu_type(nv, native=(native_requested and jax.config.jax_enable_x64
-                                             and jax.default_backend() == "cpu"))
-        use_native = getattr(ilu_type, "native", False)
-        if (not hasattr(self, "_bilu") or self._bilu.fill != int(self.prec_fill) or self._bilu.k != nv
-                or getattr(self._bilu, "native", False) != use_native):
+        cpu64 = jax.config.jax_enable_x64 and jax.default_backend() == "cpu"
+        threads = validate_native_ilu_threads(self.native_ilu_threads) if native_requested else 1
+        if threads > 1 and not cpu64:
+            raise ValueError("Несколько потоков нативного ILU поддерживаются только на CPU в FP64.")
+        if self.local_ilu:
+            if not (native_requested and cpu64 and threads >= 2 and not self.prec_wall_lines):
+                raise ValueError("Локальный ILU требует нативный ILU (CPU, FP64), от 2 потоков, без пристеночной ILU-поправки.")
+            from .domain_ilu_experiment import DomainILU
             r_, c_ = self._jac1_pattern()
-            self._bilu = ilu_type(self.nc, r_, c_, k=nv, fill=int(self.prec_fill))
+            self.__dict__.pop("_bilu", None)
             self._tri = None
-        if self.jax_trisolve and not use_native:
-            if getattr(self, "_tri", None) is None:
-                from .bilu import JaxTriSolve
-                self._tri = JaxTriSolve(self._bilu)
+            factorizer = DomainILU(self.m.centroid, r_, c_, nv, int(self.prec_fill), threads, overlap=1)
+            cleanup.callback(factorizer.close)
+            ilu_backend, effective_threads = "experimental-domain-ILU", threads
         else:
-            self._tri = None
-        ilu_backend = ("lu" if self.prec == "lu" else "native-float64" if use_native
-                       else "jax" if self._tri is not None else "numpy")
+            if threads > 1:
+                from .bilu import NativeBlockILU
+                ilu_type = NativeBlockILU
+            else:
+                ilu_type = block_ilu_type(nv, native=(native_requested and cpu64))
+            use_native = getattr(ilu_type, "native", False)
+            if (not hasattr(self, "_bilu") or self._bilu.fill != int(self.prec_fill) or self._bilu.k != nv
+                    or getattr(self._bilu, "native", False) != use_native
+                    or getattr(self._bilu, "threads", 1) != threads):
+                r_, c_ = self._jac1_pattern()
+                opts = dict(threads=threads) if use_native else {}
+                self._bilu = ilu_type(self.nc, r_, c_, k=nv, fill=int(self.prec_fill), **opts)
+                self._tri = None
+            if self.jax_trisolve and not use_native:
+                if getattr(self, "_tri", None) is None:
+                    from .bilu import JaxTriSolve
+                    self._tri = JaxTriSolve(self._bilu)
+            else:
+                self._tri = None
+            ilu_backend = ("lu" if self.prec == "lu" else "native-float64" if use_native
+                           else "jax" if self._tri is not None else "numpy")
+            schedule = getattr(self._bilu, "parallel_schedule", None)
+            effective_threads = schedule[0] if schedule else 1
+            factorizer = self._tri if self._tri is not None else self._bilu
         if timing_meta is not None:
-            timing_meta.update(ilu_backend=ilu_backend, native_requested=native_requested)
-        factorizer = self._tri if self._tri is not None else self._bilu
+            timing_meta.update(ilu_backend=ilu_backend, native_requested=native_requested,
+                               native_ilu_threads=effective_threads, native_ilu_threads_requested=threads)
         if self.prec_wall_lines and self.prec == "ilu":
             from .wall_lines import WallLineCorrection
             factorizer = WallLineCorrection(factorizer, self.m, self._jac1_pattern(), nv, use_native)
@@ -2406,7 +2453,8 @@ class RansSolver:
                     except np.linalg.LinAlgError:
                         singular = True
                     else:
-                        singular = not np.all(np.isfinite(ilu.invU))
+                        singular = (not getattr(ilu, "checked_inverse", False)
+                                    and not np.all(np.isfinite(ilu.invU)))
                     if timing_meta is not None:
                         costs["factor"] += perf_counter() - started
                         costs["ilu_failures"] += int(singular)
@@ -2600,6 +2648,7 @@ class RansSolver:
         H["events"] = events
         H["structured_kernel"] = self.structured_kernel
         H["ilu_backend"] = ilu_backend
+        H["native_ilu_threads"] = effective_threads
         # Номера наблюдений принятых обновлений, в том числе до возможного отката.
         H["accepted_it"] = np.asarray(accepted_it, dtype=np.int64)
         H.update(window.summary())
@@ -2978,6 +3027,8 @@ def mesh_for(elements, alpha, re, chord=1.0, fine=False, opts=None):
               upper_refine_height=o.upper_refine_height, upper_refine_size=o.upper_refine_size)
     if o.layer_count:
         kw["layer_count"] = o.layer_count
+    if getattr(o, "corner_fan", False):
+        kw["corner_fan"] = True
     if getattr(o, "all_quad", False):
         kw["all_quad"] = True
     if getattr(o, "structured", False):
@@ -3435,6 +3486,10 @@ def rans_polar(elements, alphas, re, mach=0.15, chord=1.0, xref=None, mesh=None,
     if getattr(mesh, "ogrid", False) and not getattr(mesh, "ogrid_quality_passed", False):
         raise ValueError("O-grid: сетка не прошла проверку качества, расчёт не запущен")
     alphas = np.asarray(alphas, float)
+    if (workers > 1 and len(alphas) > 1 and (solver_opts or {}).get("native_ilu")
+            and (solver_opts or {}).get("native_ilu_threads", 1) > 1):
+        raise ValueError("Потоки нативного ILU предназначены для одного угла. "
+                         "Выключите «Считать углы параллельно» или выберите один поток ILU.")
     seeds = [(float(a), np.asarray(Q)) for a, Q in (seeds or []) if Q is not None]
     init = dict(init or {})
     if refine_hook is not None and (len(alphas) != 1 or init.get(0) is None or seeds or mesh is None):
