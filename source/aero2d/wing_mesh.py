@@ -3,7 +3,8 @@ import sys
 import math
 
 
-def generate(near, far):
+def generate(near, far, margin=4., downstream=8., transition=3.):
+    import numpy as np
     import gmsh as g
     g.initialize([], readConfigFiles=False)
     try:
@@ -23,7 +24,7 @@ def generate(near, far):
                 if m.getType(*s) == "Plane" and abs(m.getBoundingBox(*s)[5]) < eps]
         if len(root) != 1:
             raise ValueError("Нужна одна плоская корневая грань на Z=0")
-        box = (x-4*c,y-4*c,0,X+8*c,Y+4*c,Z+4*c)
+        box = (x-margin*c,y-margin*c,0,X+downstream*c,Y+margin*c,Z+margin*c)
         lengths = [box[i+3]-box[i] for i in range(3)]
         outer = occ.addBox(*box[:3], *lengths)
         air, _ = occ.cut([(3,outer)], [wing])
@@ -49,17 +50,28 @@ def generate(near, far):
         field.setNumbers(dist, "FacesList", groups["wing"])
         field.setNumber(dist, "Sampling", 60)
         size = field.add("Threshold")
-        for k,v in dict(InField=dist, SizeMin=near, SizeMax=far, DistMin=near, DistMax=3*far).items():
+        for k,v in dict(InField=dist, SizeMin=near, SizeMax=far, DistMin=near, DistMax=transition*far).items():
             field.setNumber(size,k,v)
         field.setAsBackgroundMesh(size)
         for k,v in dict(MeshSizeExtendFromBoundary=0, MeshSizeFromPoints=0, MeshSizeFromCurvature=0,
                         ElementOrder=1, MshFileVersion=2.2, Binary=0, Optimize=1).items():
             g.option.setNumber("Mesh."+k,v)
         m.mesh.generate(3)
-        types, tags, _ = m.mesh.getElements(3)
+        types, tags, conn = m.mesh.getElements(3)
         if list(types)!=[4] or not len(tags[0]) or not (m.mesh.getElementQualities(tags[0],"minDetJac")>0).all():
             raise ValueError("Нужны линейные тетраэдры с положительным объёмом")
         g.write("air.msh")
+        # Save the actual volume connectivity, not a second display mesh.
+        ids, coords, _ = m.mesh.getNodes()
+        order = np.argsort(ids)
+        ordered = ids[order]
+        def index(values):
+            return np.searchsorted(ordered, values).astype(np.int32)
+        wall = np.concatenate([m.mesh.getElementsByType(2, t)[1] for t in groups["wing"]])
+        np.savez("preview.npz", points=coords.reshape(-1,3)[order],
+                 wall=index(wall).reshape(-1,3), cells=index(conn[0]).reshape(-1,4),
+                 quality=m.mesh.getElementQualities(tags[0], "minSICN"),
+                 volumes=m.mesh.getElementQualities(tags[0], "volume"))
     finally:
         g.finalize()
 

@@ -1,0 +1,242 @@
+"""Orthographic wing view. CPU rasterization keeps Tk independent of OpenGL drivers."""
+import math
+import tkinter as tk
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageTk
+
+BG = "#101e2d"
+TEXT = "#dbeafa"
+MUTED = "#97adbf"
+SCALE = np.array([[223,68,76],[249,155,64],[245,216,98],[77,202,166],[25,153,146]])
+MODEL, WALL, SLICE = "Модель", "Поверхность", "Сечение"
+
+
+def colors(q):
+    return np.stack([np.interp(q, np.linspace(0,1,len(SCALE)), channel)
+                     for channel in SCALE.T], axis=-1).astype(np.uint8)
+
+
+class Volume:
+    """Keep element quality attached to its original tetrahedron across cuts."""
+    def __init__(self, path):
+        from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA
+
+        with np.load(path) as data:
+            self.points, self.cells = data["points"], data["cells"]
+            self.wall = self.points[data["wall"]]
+            self.q, self.volumes = data["quality"], data["volumes"]
+        if (not np.isfinite(self.q).all() or not np.isfinite(self.volumes).all()
+                or self.volumes.min() <= 0 or len(self.q) != len(self.cells)):
+            raise ValueError("Неверные данные тетраэдров")
+        self.worst = self.points[self.cells[self.q.argmin()]].mean(axis=0)
+        self.span = self.wall[:,:,2].max()
+        self.grid = vtkUnstructuredGrid()
+        points = vtkPoints()
+        points.SetData(numpy_to_vtk(self.points, deep=True))
+        self.grid.SetPoints(points)
+        cells = vtkCellArray()
+        cells.SetData(4, numpy_to_vtkIdTypeArray(self.cells.ravel().astype(np.int64), deep=True))
+        self.grid.SetCells(VTK_TETRA, cells)
+        self.grid.GetCellData().SetScalars(numpy_to_vtk(self.q, deep=True))
+
+    def section(self, z):
+        from vtkmodules.vtkCommonDataModel import vtkPlane
+        from vtkmodules.vtkFiltersCore import vtkCutter
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        plane = vtkPlane()
+        plane.SetNormal(0,0,1)
+        plane.SetOrigin(0,0,z)
+        cut = vtkCutter()
+        cut.SetInputData(self.grid)
+        cut.SetCutFunction(plane)
+        cut.GenerateTrianglesOff()
+        cut.Update()
+        result = cut.GetOutput()
+        if not result.GetNumberOfCells():
+            return []
+        points = vtk_to_numpy(result.GetPoints().GetData())
+        faces = result.GetPolys()
+        indices = vtk_to_numpy(faces.GetConnectivityArray())
+        offsets = vtk_to_numpy(faces.GetOffsetsArray())
+        quality = vtk_to_numpy(result.GetCellData().GetScalars())
+        groups = []
+        for n in (3,4):
+            ids = np.flatnonzero(np.diff(offsets)==n)
+            vertices = indices[offsets[ids,None] + np.arange(n)]
+            groups.append((points[vertices], quality[ids]))
+        return groups
+
+
+def rotation(yaw, pitch):
+    a,b = map(math.radians, (yaw,pitch))
+    right = np.array([math.cos(a),0,math.sin(a)])
+    front = np.array([-math.sin(a)*math.cos(b),math.sin(b),math.cos(a)*math.cos(b)])
+    return np.array([right,np.cross(right,front),front]).T
+
+
+class View(tk.Canvas):
+    def __init__(self, parent):
+        super().__init__(parent, bg=BG, highlightthickness=0, width=500,height=400)
+        self.model = self.mesh = self.pending = self.image = None
+        self.mode = MODEL
+        self.whole = False
+        self.zoom = 1.
+        self.pan = np.zeros(2)
+        self.yaw, self.pitch = 122, 29
+        self.z = 0.
+        self.cut = []
+        self.marker = None
+        self.bind("<Configure>", self.schedule)
+        for n in (1,2,3):
+            self.bind(f"<ButtonPress-{n}>",self.start)
+            self.bind(f"<B{n}-Motion>",self.drag)
+        self.bind("<MouseWheel>",self.wheel)
+        self.bind("<Button-4>",self.wheel)
+        self.bind("<Button-5>",self.wheel)
+        self.bind("<Double-Button-1>",lambda e:self.fit())
+
+    def start(self,e):
+        self.cursor = (e.x,e.y)
+        self.orbit = e.num == 1 and self.mode != SLICE
+
+    def drag(self,e):
+        if not hasattr(self,"cursor"):
+            return
+        dx,dy = e.x-self.cursor[0], e.y-self.cursor[1]
+        self.cursor = (e.x,e.y)
+        if self.orbit and self.mode != SLICE:
+            self.yaw += dx*.45
+            self.pitch = np.clip(self.pitch+dy*.45,-90,90)
+        else:
+            self.pan += [dx,dy]
+        self.schedule()
+
+    def wheel(self,e):
+        zoom = np.clip(self.zoom * (1.2 if e.num==4 or e.delta>0 else 1/1.2),.02,120)
+        mouse = np.array([e.x,e.y])-self.center()
+        self.pan = mouse+(self.pan-mouse)*zoom/self.zoom
+        self.zoom = zoom
+        self.schedule()
+
+    def center(self):
+        return np.array([self.winfo_width(),self.winfo_height()])*.5
+
+    def fit(self, whole=False):
+        self.zoom = 1.
+        self.pan[:] = 0
+        self.whole = whole and self.mode == SLICE
+        self.marker = None
+        self.schedule()
+
+    def show(self,mode):
+        if mode!=MODEL and self.mesh is None:
+            return
+        reset = (self.mode==SLICE) != (mode==SLICE)
+        self.mode = mode
+        if reset:
+            self.fit()
+        self.schedule()
+
+    def set_model(self,triangles):
+        self.model = triangles
+        self.closed = False
+        self.mesh = None
+        self.cut = []
+        self.mode = MODEL
+        self.yaw, self.pitch = 122,29
+        self.fit()
+
+    def slice_at(self,z):
+        self.z = z
+        self.cut = self.mesh.section(z)
+        self.marker = None
+        self.show(SLICE)
+
+    def schedule(self,event=None):
+        if self.pending is None:
+            self.pending = self.after(16,self.draw)
+
+    def destroy(self):
+        if self.pending is not None:
+            self.after_cancel(self.pending)
+        super().destroy()
+
+    def draw(self):
+        self.pending = None
+        self.delete("all")
+        w,h = self.winfo_width(),self.winfo_height()
+        if min(w,h)<10:
+            return
+        if self.model is None:
+            self.create_text(w/2,h/2-14,text="Откройте полукрыло в формате STEP",fill=TEXT,
+                             font=("Segoe UI",15,"bold"))
+            self.create_text(w/2,h/2+21,text="Корень на Z = 0   ·   Размах вдоль +Z   ·   Хорда вдоль X",fill=MUTED)
+            return
+        section = self.mode==SLICE
+        R = rotation(0,0) if section else rotation(self.yaw,self.pitch)
+        ref = self.mesh.points if self.whole else self.model.reshape(-1,3)
+        xy = ref @ R[:,:2]
+        mid = (xy.min(0)+xy.max(0))/2
+        scale = np.min([w*.86,h*.76]/np.maximum(np.ptp(xy,axis=0),1e-10))*self.zoom
+        if self.marker is not None:
+            mid = self.marker @ R[:,:2]
+        center = self.center()+self.pan
+        image = Image.new("RGB",(2*w,2*h),BG)
+        pen = ImageDraw.Draw(image)
+        spacing = 10**math.ceil(math.log10(42/scale))
+        if spacing*scale > 180:
+            spacing /= 4
+        step = spacing*scale*2
+        for axis,size in enumerate((w,h)):
+            for tick in np.arange(((center-mid*scale)*2)[axis]%step,2*size,step):
+                pen.line((tick,0,tick,2*h) if not axis else (0,tick,2*w,tick),fill="#1c2d40")
+        if section:
+            for polys,q in self.cut:
+                self.paint(pen,polys,colors(q),R,mid,center,scale,w,h,True)
+        else:
+            faces = self.model if self.mode==MODEL else self.mesh.wall
+            normals = np.cross(faces[:,1]-faces[:,0],faces[:,2]-faces[:,0])
+            normals /= np.maximum(np.linalg.norm(normals,axis=1)[:,None],1e-20)
+            if self.mode==MODEL and self.closed:
+                front = normals @ R[:,2] > 0
+                faces,normals = faces[front],normals[front]
+            light = np.abs(normals @ R @ np.array([-.31,-.64,.70]))
+            shade = (.48+.52*light[:,None])*[134,212,246]
+            self.paint(pen,faces,shade.astype(np.uint8),R,mid,center,scale,w,h,self.mode==WALL)
+        self.image = ImageTk.PhotoImage(image.resize((w,h),Image.Resampling.LANCZOS),master=self)
+        self.create_image(0,0,image=self.image,anchor="nw")
+        if self.marker is not None:
+            self.create_oval(center[0]-10,center[1]-10,center[0]+10,center[1]+10,outline="white",width=2)
+        if section:
+            self.create_rectangle(7,7,231,78,fill=BG,outline="#385169")
+            self.create_text(16,16,text=f"Z = {self.z:.5g} м    ·    SICN",anchor="nw",fill=TEXT)
+            for i,rgb in enumerate(colors(np.linspace(0,1,100))):
+                self.create_rectangle(16+2*i,42,18+2*i,51,fill="#%02x%02x%02x"%tuple(rgb),outline="")
+            for x,label in ((16,"0"),(116,"0,5"),(216,"1")):
+                self.create_text(x,63,text=label,fill=TEXT)
+        if section:
+            self.create_rectangle(7,h-107,106,h-6,fill=BG,outline="#385169")
+            self.create_rectangle(w-40-spacing*scale,h-58,w-9,h-13,fill=BG,outline="#385169")
+        for axis,color,name in zip(R,("#ff8585","#70e2ae","#78baff"),"XYZ"):
+            if section and name=="Z":
+                continue
+            start = np.array([54,h-53])
+            self.create_line(*start,*(start+axis[:2]*33),fill=color,width=2,arrow="last")
+            self.create_text(*(start+axis[:2]*44),text=name,fill=color)
+        self.create_line(w-24-spacing*scale,h-28,w-24,h-28,fill=TEXT,width=2)
+        self.create_text(w-24,h-42,text=f"{spacing:g} м",anchor="e",fill=TEXT)
+
+    @staticmethod
+    def paint(pen,faces,rgb,R,mid,center,scale,w,h,edges):
+        projected = faces @ R
+        xy = ((projected[:,:,:2]-mid)*scale+center)*2
+        visible = ((xy.max(1)>=0)&(xy.min(1)<[2*w,2*h])).all(1)
+        ids = np.flatnonzero(visible)
+        ids = ids[np.argsort(projected[ids,:,2].mean(1))]
+        for i in ids:
+            color = tuple(rgb[i])
+            pen.polygon(xy[i].ravel().tolist(),fill=color,outline="#142638" if edges else color,width=1)

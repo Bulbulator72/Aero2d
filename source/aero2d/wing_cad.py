@@ -199,3 +199,29 @@ def diagnose(shape):
         ready = False
     return (f"X × Y × Z = {size} м · открытых кромок {count} · контуров {len(loops)}\n{status}",
             len(loops), ready)
+
+
+def surface(shape):
+    """Tessellate a private copy for viewing, including the actual face locations."""
+    import numpy as np
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    copy = BRepBuilderAPI_Copy(shape).Shape()
+    box = np.array(bounds(copy)).reshape(2, 3)
+    mesh = BRepMesh_IncrementalMesh(copy, max(np.ptp(box, axis=0)) * .0004, False, .13)
+    if not mesh.IsDone():
+        raise ValueError("OCCT не смог построить поверхность для просмотра")
+    faces = []
+    for f in parts(copy, TopAbs_FACE):
+        loc = TopLoc_Location()
+        tri = BRep_Tool.Triangulation_s(TopoDS.Face_s(f), loc)
+        if tri is None:
+            raise ValueError("Не удалось отобразить одну из граней STEP")
+        tr = loc.Transformation()
+        points = np.array([tri.Node(i+1).Transformed(tr).Coord() for i in range(tri.NbNodes())])
+        ids = np.array([tri.Triangle(i+1).Get() for i in range(tri.NbTriangles())]) - 1
+        faces.append(points[ids[:, ::-1] if f.Orientation() == TopAbs_REVERSED else ids])
+    return np.concatenate(faces)

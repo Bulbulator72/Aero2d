@@ -5591,7 +5591,8 @@ class App(tk.Tk):
 
 
 def main():
-    App().mainloop()
+    from .wing_start import launch
+    launch(App)
 
 
 if __name__ == "__main__":
