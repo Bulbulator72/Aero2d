@@ -90,6 +90,20 @@ def check(app_dir):
                 win.values["layers"].set("0")
                 assert "Только тетраэдры" in win.thickness["text"]
                 assert win.view.mesh is None and win.view.mode == MODEL
+                from unittest.mock import patch
+                with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work):
+                    win.demo_cblock()
+            elif n==4:
+                mesh = win.view.mesh
+                assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
+                assert win.view.mode==SYM and len(mesh.cells)>0 and len(mesh.prisms)>0
+                assert len(mesh.boundary["wing"])==2 and mesh.volumes.min()>0
+                win.view.draw()
+                win.switch(SLICE)
+                win.view.draw()
+                assert win.view.cut
+                print("C-block OK",len(mesh.cells),len(mesh.prisms),flush=True)
+                win.invalidate()
                 win.show_results(win.demo_file)
             else:
                 result, = [w for w in win.winfo_children() if isinstance(w,ResultsWindow)]

@@ -1,0 +1,142 @@
+"""Experimental straight half-wing. Run in its own process (Gmsh owns global state)."""
+from pathlib import Path
+import numpy as np
+
+
+def section():
+    from .cblock import build_cblock_mesh
+    from .geometry import naca4
+    return build_cblock_mesh([naca4("0012",60)],1.,.002,1.3,.047,5.,1.,
+                             [],.035,.035,.42,flow_alpha=0.,layer_count=8)
+
+
+def tip(g, mesh):
+    """Mesh the exposed flat tip with exactly the same boundary nodes."""
+    g.model.add("tip")
+    geo = g.model.geo
+    wall = mesh.face_nodes[mesh.face_tag==1]
+    ids = np.unique(wall)
+    tags = {i:geo.addPoint(*mesh.nodes[i],0,.022) for i in ids}
+    curves = [geo.addLine(tags[b],tags[a]) for a,b in wall]
+    geo.addPlaneSurface([geo.addCurveLoop(curves,reorient=True)])
+    geo.synchronize()
+    m = g.model.mesh
+    for c in curves:
+        m.setTransfiniteCurve(c,2)
+    m.generate(2)
+    mapping = {int(m.getNodes(0,t)[0][0]):int(i) for i,t in tags.items()}
+    new,xyz,_ = m.getNodes(2)
+    mapping.update({int(tag):len(mesh.nodes)+i for i,tag in enumerate(new)})
+    faces = np.array([mapping[int(t)] for t in m.getElementsByType(2)[1]]).reshape(-1,3)
+    return xyz.reshape(-1,3)[:,:2],faces
+
+
+def planes(span, clearance, count):
+    # Refine on both sides of the tip, then expand into the air above it.
+    if not (span>0 and clearance>0 and count>=2):
+        raise ValueError("Invalid spanwise subdivision")
+    inside = span*(1-np.linspace(1,0,count+1)**1.5)
+    dz = inside[-1]-inside[-2]
+    n = max(1,int(np.ceil(np.log1p(.32*clearance/dz)/np.log(1.32))))
+    outside = np.cumsum(1.32**np.arange(n))
+    return np.r_[inside,span+clearance*outside/outside[-1]]
+
+
+def sweep(mesh, extra, cap, z, count):
+    n = len(mesh.nodes)
+    all_xy = np.vstack((mesh.nodes,extra))
+    points, elements = [], []
+    def add(group,kind,ids):
+        elements.append((group,kind,ids))
+    offset = 0
+    for i,level in enumerate(z):
+        xy = mesh.nodes if i<count else all_xy
+        points.append(np.column_stack((xy,np.full(len(xy),level))))
+        top = offset+len(xy)
+        for size in (3,4):
+            face = np.asarray([c for c in mesh.cells if len(c)==size])
+            if i>=count and size==3:
+                face = np.vstack((face,cap))
+            if i==0:
+                add(2,size-1,face[:,::-1])
+            if i==len(z)-1:
+                add(3,size-1,face+offset)
+            else:
+                add(4,6 if size==3 else 5,np.hstack((face+offset,face+top)))
+        if i==count:
+            add(1,2,cap[:,::-1]+offset)
+        if i<len(z)-1:
+            for tag in ([1,2] if i<count else [2]):
+                edge = mesh.face_nodes[mesh.face_tag==tag]
+                add(1 if tag==1 else 3,3,np.hstack((edge+offset,edge[:,::-1]+top)))
+        offset = top
+    return np.vstack(points),elements
+
+
+def generate(parent, count=12):
+    import gmsh as g
+    import tempfile
+    import shutil
+    from .wing_foam import TEMPLATE
+    mesh = section()
+    z = planes(2.,4.,count)
+    g.initialize([],readConfigFiles=False)
+    try:
+        g.option.setNumber("General.Terminal",0)
+        g.option.setNumber("General.NumThreads",1)
+        extra,cap = tip(g,mesh)
+        points,blocks = sweep(mesh,extra,cap,z,count)
+        g.clear()
+        g.model.add("wing")
+        m = g.model.mesh
+        for tag,name in enumerate(("wing","symmetryRoot","farfield","air"),1):
+            dim = 3 if tag==4 else 2
+            g.model.addDiscreteEntity(dim,tag)
+            g.model.addPhysicalGroup(dim,[tag],tag,name)
+        m.addNodes(3,4,np.arange(1,len(points)+1),points.ravel())
+        sizes = {}
+        for tag,kind in sorted(set((t,k) for t,k,_ in blocks)):
+            ids = np.vstack([v for t,k,v in blocks if t==tag and k==kind])
+            sizes[tag,kind] = len(ids)
+            m.addElementsByType(tag,kind,[],ids.ravel()+1)
+        qualities,volumes = [],[]
+        for kind in (5,6):
+            tags = m.getElementsByType(kind)[0]
+            qualities.append(m.getElementQualities(tags,"minSICN"))
+            volumes.append(m.getElementQualities(tags,"volume"))
+            if not (m.getElementQualities(tags,"minDetJac")>0).all():
+                raise ValueError("Вырожденная объёмная ячейка")
+        case = Path(tempfile.mkdtemp(prefix="wing_c_",dir=parent)).resolve()
+        shutil.copytree(TEMPLATE,case,dirs_exist_ok=True)
+        g.option.setNumber("Mesh.MshFileVersion",2.2)
+        g.write(str(case/"air.msh"))
+        def group(tag,kind):
+            return np.vstack([v for t,k,v in blocks if t==tag and k==kind])
+        sides = group(1,3)
+        skin = np.vstack((group(1,2),sides[:,[0,1,2]],sides[:,[0,2,3]]))
+        np.savez(case/"preview.npz",points=points,cells=group(4,5),prisms=group(4,6),
+                 wall=skin,quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
+        np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
+                 wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
+                 farfield=sizes[3,2]+sizes[3,3],z=z)
+        print(case,sizes,flush=True)
+        return case
+    finally:
+        g.finalize()
+
+
+def demo(parent):
+    """Keep process-wide Gmsh state outside Tk, including on Windows."""
+    import subprocess
+    import sys
+    root = Path(parent).resolve()
+    if not str(root).isascii() or any(c.isspace() for c in str(root)):
+        raise ValueError("Для OpenFOAM выберите путь латиницей без пробелов")
+    code = ("import sys; sys.path.insert(0,sys.argv[1]); "
+            "from aero2d.wing_cblock import generate; print(generate(sys.argv[2]))")
+    result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
+                             str(Path(__file__).resolve().parents[1]),str(root)],
+                            capture_output=True,encoding="utf8",errors="replace",timeout=180)
+    if result.returncode:
+        raise ValueError("C-блок 3D · "+result.stderr[-700:])
+    return Path(result.stdout.strip().splitlines()[-1])

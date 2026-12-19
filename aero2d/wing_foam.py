@@ -81,18 +81,19 @@ def patches(case, convert=False):
     return found
 
 
-def validate(log):
+def validate(log, *, swept=False):
     volume = re.search(r"Min volume\s*=\s*([^\s]+)", log)
     cells = re.search(r"\bcells:\s+(\d+)", log)
-    tets = re.search(r"tetrahedra:\s+(\d+)", log)
+    primary = "hexahedra" if swept else "tetrahedra"
+    primary_count = re.search(primary+r":\s+(\d+)", log)
     match = re.search(r"\bprisms:\s+(\d+)", log)
     prisms = int(match[1]) if match else 0
-    if not cells or not tets or not int(tets[1]) or int(cells[1]) != int(tets[1])+prisms:
-        raise ValueError("Ожидаются тетраэдры с возможным слоем призм")
+    if not cells or not primary_count or not int(primary_count[1]) or int(cells[1]) != int(primary_count[1])+prisms:
+        raise ValueError("Ожидаются гексаэдры и призмы" if swept else "Ожидаются тетраэдры с возможным слоем призм")
     if ("Mesh OK." not in log or "Failed " in log or not re.search(r"Number of regions:\s+1\b", log)
             or not volume or not 0 < float(volume[1].rstrip(".")) < math.inf):
         raise ValueError("Нужен успешный checkMesh, одна область и положительные объёмы. См. log.checkMesh")
-    return int(tets[1]), prisms
+    return int(primary_count[1]), prisms
 
 
 def small_determinants(log):
@@ -122,11 +123,19 @@ def validate_layers(log):
 
 def check(case, profile):
     counts = patches(case)
-    tets, prisms = validate(invoke(case, "checkMesh", profile))
     import numpy as np
+    swept = (case/"cblock.npz").exists()
+    primary_count, prisms = validate(invoke(case, "checkMesh", profile),swept=swept)
+    if swept:
+        with np.load(case/"cblock.npz") as data:
+            if (primary_count!=data["hexes"] or not prisms or prisms!=data["prisms"]
+                    or any(data[k]!=v for k,v in counts.items())):
+                raise ValueError("После импорта изменился состав C-блока")
+        validate_layers(invoke(case,"checkMesh",profile,("-allGeometry",)))
+        return counts
     with np.load(case/"preview.npz") as data:
         rows = len(data["heights"]) if "heights" in data else 0
-        if (len(data["cells"]) != tets or len(data["wall"]) != counts["wing"]
+        if (len(data["cells"]) != primary_count or len(data["wall"]) != counts["wing"]
                 or rows*counts["wing"] != prisms or (len(data["prisms"]) if "prisms" in data else 0) != prisms):
             raise ValueError("Число ячеек или граней крыла после импорта отличается от сетки Gmsh")
     if prisms:
@@ -176,7 +185,7 @@ def convert(case, profile="", report=print):
     report("gmshToFoam")
     import numpy as np
     with np.load(case/"preview.npz") as data:
-        args = ("-keepOrientation","air.msh") if "prisms" in data and len(data["prisms"]) else ("air.msh",)
+        args = ("-keepOrientation","air.msh") if ("prisms" in data and len(data["prisms"])) else ("air.msh",)
     invoke(case, "gmshToFoam", profile, args)
     patches(case, True)
     report(str(check(case, profile)))

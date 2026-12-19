@@ -26,10 +26,22 @@ def measure(mesh):
             jac.extend(np.sum(norm*d,axis=1) for d in (u,v,w))
         det[len(t):] = np.min(jac,0)/np.max(jac,0)
     mesh.boundary = {"wing":[],"symmetryRoot":[],"farfield":[]}
+    swept = t.shape[1]==8
+    if swept:
+        # Parallel extrusion, corner Jacobian ratios equal those of the XY base.
+        xy = p[t[:,:4],:2]
+        a,b = np.roll(xy,-1,1)-xy,np.roll(xy,1,1)-xy
+        jac = a[:,:,0]*b[:,:,1]-a[:,:,1]*b[:,:,0]
+        det[:len(t)] = jac.min(1)/jac.max(1)
     for size in (3,4):
         if size==4 and not len(r):
             break
-        if size==3:
+        if swept:
+            hexa = ((0,1,2,3),(4,5,6,7),(0,1,5,4),(1,2,6,5),(2,3,7,6),(3,0,4,7)) if size==4 else ()
+            wedge = ((0,1,2),(3,4,5)) if size==3 else ((0,1,4,3),(1,2,5,4),(2,0,3,5))
+            faces = np.vstack([t[:,ids] for ids in hexa]+[r[:,ids] for ids in wedge])
+            owner = np.r_[np.tile(np.arange(len(t)),len(hexa)),np.tile(np.arange(len(t),n),len(wedge))]
+        elif size==3:
             faces = np.vstack([np.delete(t,i,axis=1) for i in range(4)]+[r[:,:3],r[:,3:]])
             owner = np.r_[np.tile(np.arange(len(t)),4),np.tile(np.arange(len(t),n),2)]
         else:

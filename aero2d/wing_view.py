@@ -25,7 +25,7 @@ class Volume:
     def __init__(self, path):
         from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
         from vtkmodules.vtkCommonCore import vtkPoints
-        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA, VTK_WEDGE
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA, VTK_WEDGE, VTK_HEXAHEDRON
 
         with np.load(path) as data:
             self.points, self.cells = data["points"], data["cells"]
@@ -34,16 +34,17 @@ class Volume:
             self.prisms = data["prisms"] if "prisms" in data else np.empty((0,6),int)
             self.heights = data["heights"] if "heights" in data else np.empty(0)
             self.q, self.volumes = data["quality"], data["volumes"]
+        self.swept = self.cells.shape[1]==8
         if (not np.isfinite(self.q).all() or not np.isfinite(self.volumes).all()
                 or self.volumes.min() <= 0 or len(self.q) != len(self.volumes)
                 or len(self.q) != len(self.cells)+len(self.prisms)
-                or len(self.prisms) != len(self.heights)*len(self.wall)):
+                or (not self.swept and len(self.prisms) != len(self.heights)*len(self.wall))):
             raise ValueError("Неверные данные объёмной сетки")
         k = self.q.argmin()
         self.worst_prism = k >= len(self.cells)
         cell = self.prisms[k-len(self.cells)] if self.worst_prism else self.cells[k]
         self.worst = self.points[cell].mean(axis=0)
-        if len(self.prisms):
+        if len(self.prisms) and not self.swept:
             from .wing_layers import adjacent
             _,neighbors = adjacent(self.points,self.cells,self.prisms[-len(self.wall):,3:])
             ratio = self.volumes[neighbors]/self.volumes[-len(self.wall):]
@@ -63,11 +64,11 @@ class Volume:
         self.grid.SetPoints(points)
         cells = vtkCellArray()
         counts = [len(self.cells),len(self.prisms)]
-        sizes = np.repeat([4,6],counts)
+        sizes = np.repeat([self.cells.shape[1],6],counts)
         offsets = np.r_[0,np.cumsum(sizes)].astype(np.int64)
         ids = np.concatenate((self.cells.ravel(),self.prisms.ravel())).astype(np.int64)
         cells.SetData(numpy_to_vtkIdTypeArray(offsets,deep=True),numpy_to_vtkIdTypeArray(ids,deep=True))
-        types = np.repeat([VTK_TETRA,VTK_WEDGE],counts).astype(np.uint8)
+        types = np.repeat([VTK_HEXAHEDRON if self.swept else VTK_TETRA,VTK_WEDGE],counts).astype(np.uint8)
         self.grid.SetCells(numpy_to_vtk(types, deep=True), cells)
         self.grid.GetCellData().SetScalars(numpy_to_vtk(self.q, deep=True))
 
