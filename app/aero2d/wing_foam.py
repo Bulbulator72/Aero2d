@@ -135,10 +135,15 @@ def check(case, profile):
 
 
 def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transition=3., report=print,
-             *, layers=0, first=.0008, growth=1.2):
+             *, layers=0, first=.0008, growth=1.2, leading=1., trailing=1., tip=1.,
+             wake=0., length=1., width=.06, match=False):
+    from .wing_refine import validate as validate_targets, stations, matched_size
+    local = validate_targets(leading,trailing,tip,wake,length,width,match)
+    if wake and length>downstream:
+        raise ValueError("Длина сгущения следа больше отступа за крылом")
     from .wing_layers import levels
-    levels(layers, first, growth)
-    from .wing_cad import solid, write_brep
+    heights = levels(layers, first, growth)
+    from .wing_cad import solid, write_brep, surface
     body = solid(shape)
     if not 0 < near <= far < math.inf:
         raise ValueError("Нужно 0 < шаг у крыла ≤ дальний шаг в метрах")
@@ -150,8 +155,14 @@ def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transiti
     report(str(case))
     shutil.copytree(TEMPLATE, case, dirs_exist_ok=True)
     write_brep(body, case/"wing.brep")
+    if local:
+        import numpy as np
+        np.save(case/"stations.npy",stations(surface(body)))
+    if layers and match:
+        report(f"Шаг у крыла после согласования с призмами {matched_size(near,heights):.5g} м")
     report("Gmsh")
-    args = (near, far, margin, downstream, transition, layers, first, growth)
+    args = (near, far, margin, downstream, transition, layers, first, growth,
+            leading, trailing, tip, wake, length, width, int(match))
     execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), *map(str,args)])
     return case
 

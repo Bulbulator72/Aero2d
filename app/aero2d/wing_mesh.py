@@ -3,7 +3,8 @@ import sys
 import math
 
 
-def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first=.0008, growth=1.2):
+def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first=.0008, growth=1.2,
+             leading=1., trailing=1., tip=1., wake=0., length=1., width=.06, match=0):
     import numpy as np
     import gmsh as g
     g.initialize([], readConfigFiles=False)
@@ -25,6 +26,14 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
             heights = levels(layers,first,growth)
             if heights[-1] >= c*min(margin,downstream):
                 raise ValueError("Толщина призм превышает отступ до внешней границы")
+        if __package__:
+            from .wing_refine import validate, size_function, matched_size
+        else:
+            from wing_refine import validate, size_function, matched_size
+        local = validate(leading,trailing,tip,wake,length,width,match)
+        if layers and match:
+            near = matched_size(near,heights)
+            print("Matched surface size",near)
         eps = 1.e-6
         if abs(z)>eps or Z <= eps or c <= eps:
             raise ValueError("Корень должен лежать на Z=0, размах вдоль +Z")
@@ -64,6 +73,10 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
         for k,v in dict(MeshSizeExtendFromBoundary=0, MeshSizeFromPoints=0, MeshSizeFromCurvature=0,
                         ElementOrder=1, MshFileVersion=2.2, Binary=0, Optimize=1).items():
             g.option.setNumber("Mesh."+k,v)
+        if local:
+            rows = np.load("stations.npy")
+            callback = size_function(rows,near,leading,trailing,tip,wake,length*c,width*c,1/transition)
+            m.mesh.setSizeCallback(callback)
         m.mesh.generate(3)
         types, tags, conn = m.mesh.getElements(3)
         if list(types)!=[4] or not len(tags[0]) or not (m.mesh.getElementQualities(tags[0],"minDetJac")>0).all():
@@ -82,7 +95,7 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
         if layers:
             hybrid(g, coords.reshape(-1,3)[order],index(conn[0]).reshape(-1,4),
                    index(wall),index(triangles("symmetryRoot")),index(triangles("farfield")),
-                   heights)
+                   heights,match)
             return
         g.write("air.msh")
         np.savez("preview.npz", points=coords.reshape(-1,3)[order],

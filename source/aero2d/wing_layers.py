@@ -17,21 +17,28 @@ def levels(count, first, growth):
     return h
 
 
-def oriented_wall(points, cells, wall):
-    """Orient every triangle into its unique adjacent tetrahedron, independent of CAD face sense."""
+def adjacent(points,cells,wall):
+    """Find the unique adjacent air tetrahedron and opposite vertex of each boundary triangle."""
     on_wall = np.zeros(len(points),bool)
     on_wall[wall] = True
-    candidates = cells[on_wall[cells].sum(axis=1)>=3]
+    indices = np.flatnonzero(on_wall[cells].sum(axis=1)>=3)
+    candidates = cells[indices]
     opposite = {}
     for i in range(4):
         faces = np.delete(candidates,i,axis=1)
         valid = on_wall[faces].all(axis=1)
-        for key,other in zip(np.sort(faces[valid],axis=1), candidates[valid,i]):
+        for key,other,idx in zip(np.sort(faces[valid],axis=1), candidates[valid,i],indices[valid]):
             pair = tuple(key)
-            opposite[pair] = other if pair not in opposite else None
+            opposite[pair] = (other,idx) if pair not in opposite else None
     ids = [opposite.get(tuple(f)) for f in np.sort(wall,axis=1)]
     if None in ids:
         raise ValueError("Нет единственного тетраэдра у грани крыла")
+    return np.asarray(ids).T
+
+
+def oriented_wall(points, cells, wall):
+    """Orient every triangle into its adjacent air tetrahedron, independent of CAD face sense."""
+    ids,_ = adjacent(points,cells,wall)
     a,b,c = points[wall].transpose(1,0,2)
     flip = np.sum(np.cross(b-a,c-a)*(points[ids]-a),axis=1)<0
     oriented = wall.copy()
@@ -116,9 +123,11 @@ def add_layers(points, cells, wall, symmetry, far, heights):
     return (np.vstack([moved,*rings]), np.vstack(prisms), len(points)+local, np.vstack(strips))
 
 
-def hybrid(g, points, cells, wall, symmetry, far, heights):
+def hybrid(g, points, cells, wall, symmetry, far, heights, match=False):
     """Rebuild the four named groups with shared node tags for MSH 2.2."""
     nodes,prisms,skin,quads = add_layers(points,cells,wall,symmetry,far,heights)
+    if match:
+        relax_interface(nodes,cells,wall,symmetry,far)
     m = g.model
     m.add("halfwing_prisms")
     air = m.addDiscreteEntity(3)
@@ -143,3 +152,47 @@ def hybrid(g, points, cells, wall, symmetry, far, heights):
     g.write("air.msh")
     np.savez("preview.npz", points=nodes,cells=cells,wall=skin,prisms=prisms,
              quality=np.concatenate(q),volumes=np.concatenate(vol),heights=heights)
+
+
+def relax_interface(points, cells, cap, symmetry, far):
+    """Raise signed mean-ratio quality of tetrahedra on the deformed transition.
+
+    Use the gradient of six times signed volume / rms edge length cubed.
+    The prism caps and all external points remain fixed. On the symmetry
+    plane only tangential motion is allowed.
+    """
+    skin = np.zeros(len(points),bool)
+    skin[cap] = True
+    movable = ~skin
+    movable[far] = False
+    # Include the one-ring of all free vertices touched by the interface.
+    active = np.zeros_like(movable)
+    active[cells[skin[cells].any(1)]] = True
+    active &= movable
+    local = cells[active[cells].any(1)]
+    if not len(local):
+        return
+    for _ in range(20):
+        x = points[local]
+        u,v,w = (x[:,1:]-x[:,:1]).transpose(1,0,2)
+        dx = x-x.mean(axis=1,keepdims=True)
+        s2 = (2/3)*np.sum(dx*dx,axis=(1,2))
+        jac = np.einsum("ij,ij->i",u,np.cross(v,w))
+        target = .26*s2**1.5
+        bad = jac < target
+        if not bad.any():
+            break
+        ids = local[bad]
+        u,v,w = u[bad],v[bad],w[bad]
+        grad = np.stack((np.cross(v,w),np.cross(w,u),np.cross(u,v)),axis=1)
+        grad = np.concatenate((-grad.sum(axis=1,keepdims=True),grad),axis=1)
+        grad -= (2*jac[bad]/s2[bad])[:,None,None]*dx[bad]
+        grad[~active[ids]] = 0
+        grad[:,:,2][np.isin(ids,symmetry)] = 0
+        norm2 = np.sum(grad**2,axis=(1,2))
+        step = np.minimum((target[bad]-jac[bad])/np.maximum(norm2,1.e-40),
+                          .1*np.sqrt(s2[bad]/np.maximum(norm2,1.e-40)))
+        shift = np.zeros_like(points)
+        np.add.at(shift,ids,grad*step[:,None,None])
+        counts = np.bincount(ids.ravel(),minlength=len(points))
+        points += .75*shift/np.maximum(counts,1)[:,None]

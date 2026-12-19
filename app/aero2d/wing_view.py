@@ -40,6 +40,10 @@ class Volume:
         cell = self.prisms[k-len(self.cells)] if self.worst_prism else self.cells[k]
         self.worst = self.points[cell].mean(axis=0)
         if len(self.prisms):
+            from .wing_layers import adjacent
+            _,neighbors = adjacent(self.points,self.cells,self.prisms[-len(self.wall):,3:])
+            ratio = self.volumes[neighbors]/self.volumes[-len(self.wall):]
+            self.jump = np.maximum(ratio,1/ratio)
             a,b,c = self.wall.transpose(1,0,2)
             normals = np.cross(b-a,c-a)
             top = self.points[self.prisms[:len(self.wall),3:]]
@@ -61,8 +65,7 @@ class Volume:
         self.grid.SetCells(numpy_to_vtk(types, deep=True), cells)
         self.grid.GetCellData().SetScalars(numpy_to_vtk(self.q, deep=True))
 
-    def layer_focus(self,z):
-        """Intersect the actual upper skin at mid-chord, including swept sections."""
+    def wall_cut(self,z):
         tri = self.wall
         a,b = tri.reshape(-1,3), np.roll(tri,-1,axis=1).reshape(-1,3)
         hit = (a[:,2]>z) != (b[:,2]>z)
@@ -70,6 +73,13 @@ class Volume:
             return None
         a,b = a[hit],b[hit]
         xy = a[:,:2]+(b-a)[:,:2]*((z-a[:,2])/(b[:,2]-a[:,2]))[:,None]
+        return xy
+
+    def layer_focus(self,z):
+        """Intersect the actual upper skin at mid-chord, including swept sections."""
+        xy = self.wall_cut(z)
+        if xy is None:
+            return None
         # Two edge crossings per triangle, including coincident vertex hits.
         u,v = xy[::2],xy[1::2]
         x = .5*(xy[:,0].min()+xy[:,0].max())

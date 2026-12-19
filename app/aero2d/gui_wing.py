@@ -12,8 +12,10 @@ from tkinter.scrolledtext import ScrolledText
 import numpy as np
 from . import wing_foam as foam
 from .wing_layers import levels
+from .wing_refine import matched_size
 from .wing_view import View, Volume, MODEL, WALL, SLICE, TEXT, MUTED
 
+LOCAL_KEYS = ("leading","trailing","tip","wake","length","width","match")
 BASE, PANEL, FIELD, ACCENT = "#0b1725","#18293b","#23394e","#63d9c6"
 
 
@@ -144,6 +146,24 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Первый ряд, мм","first","0.8")
         entry(grid,"Рост высоты рядов","growth","1.2")
         self.thickness = note(grid,"")
+        heading(grid,"Локальное сгущение")
+        line = row(grid)
+        button(line,"Сгустить",lambda:self.refinement(True))
+        button(line,"Сбросить",lambda:self.refinement(False))
+        note(grid,"Коэффициент от 1 до 4 делит шаг у крыла. При 1 сгущение отключено.")
+        entry(grid,"Передняя кромка, ×","leading","1")
+        entry(grid,"Задняя кромка, ×","trailing","1")
+        entry(grid,"Законцовка, ×","tip","1")
+        entry(grid,"Шаг в следе, м  (0 — выкл.)","wake","0")
+        entry(grid,"Длина следа, ΔX","length","1")
+        entry(grid,"Полуширина следа, ΔX","width","0.06")
+        self.values["match"] = tk.StringVar(self,value="0")
+        check = tk.Checkbutton(grid,text="Согласовать шаг с призмами",variable=self.values["match"],
+                              anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
+                              activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
+        check.pack(fill="x")
+        self.inputs.append(check)
+        self.targets = note(grid,"")
         self.update_layer()
         heading(grid,"Расчётная область")
         entry(grid,"Спереди и по бокам, ΔX","margin","4")
@@ -197,6 +217,7 @@ class WingWindow(tk.Toplevel):
         self.station = tk.DoubleVar(self,50)
         self.slider = tk.Scale(self.strip,orient="horizontal",variable=self.station,bg=PANEL,fg=TEXT,
                                troughcolor=FIELD,highlightthickness=0,from_=.1,to=99.9,resolution=.1)
+        action(self.strip,"К следу",self.focus_wake).pack(side="right",padx=4)
         self.slider.pack(side="left",fill="x",expand=True)
         self.station.trace_add("write",lambda *_: self.slide(self.station.get()))
         self.log = ScrolledText(main,width=50,height=9,wrap="word",state="disabled",
@@ -210,9 +231,9 @@ class WingWindow(tk.Toplevel):
         self.tip.pack(side="bottom",fill="x",pady=5)
         self.view = View(main)
         self.view.pack(fill="both",expand=True)
-        for key in ("near","far","margin","downstream","transition"):
+        for key in ("far","margin","downstream","transition"):
             self.values[key].trace_add("write",self.invalidate)
-        for key in ("layers","first","growth"):
+        for key in ("layers","first","growth","near",*LOCAL_KEYS):
             self.values[key].trace_add("write",self.update_layer)
             self.values[key].trace_add("write",self.invalidate)
         self.values["profile"].trace_add("write",self.reset_check)
@@ -265,16 +286,37 @@ class WingWindow(tk.Toplevel):
             return dict(layers=0)
         return dict(layers=count, first=self.number("first")/1000, growth=self.number("growth"))
 
+    def refinement(self,on):
+        try:
+            near = self.number("near")
+        except ValueError:
+            self.write("Введите шаг у поверхности")
+            return
+        preset = (1.8,1.5,1.3,near,1,.06,1) if on else (1,1,1,0,1,.06,0)
+        for key,value in zip(LOCAL_KEYS,preset):
+            self.values[key].set(str(value))
+
     def update_layer(self,*_):
         try:
             args = self.layer_args()
             if not args["layers"]:
                 self.thickness.configure(text="Только тетраэдры",fg=MUTED)
-                return
-            h = levels(args["layers"],args["first"],args["growth"])*1000
-            self.thickness.configure(text=f"Толщина {h[-1]:.4g} мм  ·  последний ряд {np.diff(h,prepend=0)[-1]:.4g} мм",fg=ACCENT)
+            else:
+                h = levels(args["layers"],args["first"],args["growth"])
+                self.thickness.configure(text=f"Толщина {1000*h[-1]:.4g} мм  ·  последний ряд {1000*np.diff(h,prepend=0)[-1]:.4g} мм",fg=ACCENT)
         except ValueError:
             self.thickness.configure(text="Рядов 0–80, высота > 0, рост 1–1,5",fg="#ffb28e")
+            self.targets.configure(text="")
+            return
+        try:
+            near = self.number("near")
+            if args["layers"] and self.number("match"):
+                near = matched_size(near,h)
+            steps = [near*1000/self.number(key) for key in LOCAL_KEYS[:3]]
+            self.targets.configure(text=f"Базовый шаг {near*1000:.4g} мм\nКромки и законцовка, мм   " +
+                                   "  /  ".join(f"{n:.3g}" for n in steps))
+        except (ValueError,ZeroDivisionError):
+            self.targets.configure(text="Проверьте шаг и коэффициенты")
 
     def invalidate(self,*_):
         self.folder = None
@@ -305,6 +347,23 @@ class WingWindow(tk.Toplevel):
             if self.view.marker is not None or self.view.anchor is not None:
                 self.view.fit()
             self.view.slice_at(float(value)*self.view.mesh.span/100)
+
+    def focus_wake(self):
+        mesh = self.view.mesh
+        if not 0 < self.view.z < mesh.span:
+            self.station.set(50)
+        xy = mesh.wall_cut(self.view.z)
+        if xy is None:
+            self.write("Нет крыла в сечении. Измените Z.")
+            return
+        x = xy[:,0].max()
+        chord = np.ptp(mesh.wall[:,:,0])
+        y = xy[xy[:,0]>=x-.002*chord,1]
+        length = self.number("length") if self.number("wake") else 1.
+        self.view.fit()
+        self.view.anchor = np.array([x+(.5*length-.1)*chord,(y.min()+y.max())/2,self.view.z])
+        self.view.zoom = 1/(length+.4)
+        self.write("След вдоль +X   ·   "+("заданный шаг "+self.values["wake"].get()+" м" if self.number("wake") else "сгущение отключено"))
 
     def focus_layer(self):
         self.switch(SLICE)
@@ -504,6 +563,7 @@ class WingWindow(tk.Toplevel):
         self.invalidate()
         try:
             layers = self.layer_args()
+            layers.update({key:self.number(key) for key in LOCAL_KEYS})
             sizes = [self.number(k) for k in ("near","far","margin","downstream","transition")]
         except ValueError:
             self.write("Ошибка · введите числовые параметры сетки")
@@ -521,7 +581,8 @@ class WingWindow(tk.Toplevel):
             lines = [f"Ячеек {len(mesh.q):,}   ·   узлов {len(mesh.points):,}",
                      f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
             if len(mesh.prisms):
-                lines += [f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
+                lines += [f"Стык Vmax/Vmin   медиана {np.median(mesh.jump):.3g}   макс. {mesh.jump.max():.3g}",
+                          f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
                           f"Первый ряд по нормали, мм\nмин. {mesh.first.min()*1000:.3g}   ·   медиана {np.median(mesh.first)*1000:.3g}   ·   макс. {mesh.first.max()*1000:.3g}"]
             lines += [f"Мин. объём   {mesh.volumes.min():.4g} м³"]
             self.metrics = "\n".join(lines).replace(",", " ")
