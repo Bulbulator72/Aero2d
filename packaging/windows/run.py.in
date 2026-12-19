@@ -79,6 +79,19 @@ def open_app(check=False):
     window = gui.App()
     try:
         window.withdraw()
+        from aero2d import wing_cad, wing_foam
+        from aero2d.gui_wing import WingWindow
+        wing = WingWindow(window)
+        wing.withdraw()
+        example = APP.parent / "source/benchmarks/openfoam_halfwing/wing_mm.step"
+        body, = wing_cad.load(example).bodies
+        wing_cad.solid(body)
+        for name in ("0/U", "0/p", "0/k", "0/omega", "0/nut", "constant/transportProperties",
+                     "constant/turbulenceProperties", "system/controlDict", "system/fvSchemes", "system/fvSolution"):
+            if not (wing_foam.TEMPLATE / name).is_file():
+                raise RuntimeError(f"Нет шаблона OpenFOAM {name}")
+        print("3D STEP + OpenFOAM templates OK", wing_cad.bounds(body))
+        wing.destroy()
         window.update_idletasks()
         if not hasattr(window, "mesh_brush"):
             raise RuntimeError("В окне отсутствует кисть сгущения.")

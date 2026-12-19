@@ -1859,7 +1859,7 @@ class RansSolver:
         phi = None                                    # «замороженный» ограничитель (при застое невязки)
         from .bilu import block_ilu_type, validate_native_ilu_threads
         native_requested = bool(self.native_ilu) and self.prec == "ilu"
-        cpu64 = jax.config.jax_enable_x64 and jax.default_backend() == "cpu"
+        cpu64 = native_requested and jax.config.jax_enable_x64 and jax.default_backend() == "cpu"
         threads = validate_native_ilu_threads(self.native_ilu_threads) if native_requested else 1
         if threads > 1 and not cpu64:
             raise ValueError("Несколько потоков нативного ILU поддерживаются только на CPU в FP64.")

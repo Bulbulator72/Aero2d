@@ -44,10 +44,10 @@ def build(cache, output, fetch=False):
     if git("status", "--porcelain", "--", "aero2d", "packaging/windows").strip():
         raise ValueError("Commit runtime and packaging changes before building")
     # Use the committed bytes even on hosts with a CRLF checkout.
-    data = git("-c", "core.autocrlf=false", "archive", "--format=zip", revision, "aero2d", "packaging/windows")
+    data = git("-c", "core.autocrlf=false", "archive", "--format=zip", revision)
     with zipfile.ZipFile(BytesIO(data)) as archive:
         files = {"app/"+n: archive.read(n) for n in archive.namelist()
-                 if re.fullmatch(r"aero2d/[^/]+\.py|aero2d/data/airfoils/[^/]+\.dat|aero2d/data/native/aero2d_cpu(?:_parallel)?\.dll|aero2d/openfoam_plugins/[^/]+\.dll", n)}
+                 if re.fullmatch(r"aero2d/[^/]+\.py|aero2d/data/halfwing/[^/]+/[^/]+|aero2d/data/airfoils/[^/]+\.dat|aero2d/data/native/aero2d_cpu(?:_parallel)?\.dll|aero2d/openfoam_plugins/[^/]+\.dll", n)}
         template = archive.read("packaging/windows/run.py.in").decode()
         launcher = archive.read("packaging/windows/Aero2D.bat").decode()
         runtime = json.loads(archive.read("packaging/windows/runtime.json"))
@@ -65,6 +65,9 @@ def build(cache, output, fetch=False):
     files["Aero2D.bat"] = launcher.replace("\r\n", "\n").replace("\n", "\r\n").encode()
     for name, spec in runtime.items():
         files["app/install/"+name] = locked_file(cache, name, spec, fetch)
+    # Preserve the complete checkout for development, separate from the verified runtime.
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        files.update({"source/" + n: archive.read(n) for n in archive.namelist() if not n.endswith("/")})
     output.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(output, "x") as z:
         for name, content in sorted(files.items()):
