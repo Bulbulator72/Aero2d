@@ -12,7 +12,7 @@ def check(app_dir):
     from aero2d import gui, wing_start
     from aero2d.gui_wing import WingWindow
     from aero2d.gui_wing_results import ResultsWindow, PRESSURE, SPEED, STREAM, YPLUS
-    from aero2d.wing_view import MODEL, WALL, SLICE, DOMAIN, SYM
+    from aero2d.wing_view import MODEL, WALL, SLICE, DOMAIN, SYM, TIP
     assert Path(gui.__file__).resolve().parent == app_dir.resolve()/"aero2d"
     real = wing_start.chooser
     errors, visited = [], []
@@ -98,6 +98,9 @@ def check(app_dir):
                 assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
                 assert win.view.mode==SYM and len(mesh.cells)>0 and len(mesh.prisms)>0
                 assert len(mesh.boundary["wing"])==2 and mesh.volumes.min()>0
+                win.switch(TIP)
+                assert win.view.cut and win.view.mode==TIP
+                assert all(abs(f[:,:,0]-.5).max()<1.e-6 for f,_ in win.view.cut if len(f))
                 win.view.draw()
                 win.switch(SLICE)
                 win.view.draw()

@@ -13,6 +13,8 @@ def section():
 def tip(g, mesh):
     """Mesh the exposed flat tip with exactly the same boundary nodes."""
     g.model.add("tip")
+    # Transfinite boundary edges alone do not control the first interior triangles.
+    g.option.setNumber("Mesh.MeshSizeMax",.014)
     geo = g.model.geo
     wall = mesh.face_nodes[mesh.face_tag==1]
     ids = np.unique(wall)
@@ -31,19 +33,47 @@ def tip(g, mesh):
     return xyz.reshape(-1,3)[:,:2],faces
 
 
+def _expand(distance, first, count, limit):
+    """Expand from an exact wall spacing, bounding growth and the outer step."""
+    exponents = np.arange(count)
+    def widths(ratio):
+        return np.minimum(first*ratio**exponents,limit)
+    lo,hi = 1.,1.5
+    if widths(lo).sum()>distance or widths(hi).sum()<distance:
+        raise ValueError("Недостаточно интервалов для плавного перехода от законцовки")
+    for _ in range(55):
+        mid = (lo+hi)/2
+        if widths(mid).sum()<distance:
+            lo = mid
+        else:
+            hi = mid
+    return widths(hi)
+
+
 def planes(span, clearance, count):
-    # Refine on both sides of the tip, then expand into the air above it.
-    if not (span>0 and clearance>0 and count>=2):
-        raise ValueError("Invalid spanwise subdivision")
-    inside = span*(1-np.linspace(1,0,count+1)**1.5)
-    dz = inside[-1]-inside[-2]
-    n = max(1,int(np.ceil(np.log1p(.32*clearance/dz)/np.log(1.32))))
-    outside = np.cumsum(1.32**np.arange(n))
-    return np.r_[inside,span+clearance*outside/outside[-1]]
+    from .wing_layers import levels
+    if not (np.isfinite([span,clearance]).all() and span>0 and clearance>0
+            and isinstance(count,int) and 12<=count<=40):
+        raise ValueError("Число интервалов по полуразмаху должно быть целым от 12 до 40")
+    # Keep eight normal rows on the tip. Continue each level through the
+    # exterior so that all lateral faces have exactly one matching neighbour.
+    h = levels(8,.002,1.3)
+    last = h[-1]-h[-2]
+    remaining = clearance-h[-1]
+    if remaining<last:
+        raise ValueError("Недостаточный отступ за законцовкой")
+    n = int(np.ceil(np.log1p(.32*remaining/last)/np.log(1.32)))
+    tail = _expand(remaining,last,n,clearance)
+    # A coarse span grid may need a slightly larger step just inside the tip.
+    start = max(h[0],span*.5/(1.5**count-1)*1.001)
+    limit = span*.34 if count<18 else 2.4*span/count
+    inside = _expand(span,start,count,limit)
+    z = np.r_[0.,np.cumsum(inside[::-1]),span+h,span+h[-1]+np.cumsum(tail)]
+    z[count],z[-1] = span,span+clearance
+    return z
 
 
 def sweep(mesh, extra, cap, z, count):
-    n = len(mesh.nodes)
     all_xy = np.vstack((mesh.nodes,extra))
     points, elements = [], []
     def add(group,kind,ids):
@@ -73,7 +103,7 @@ def sweep(mesh, extra, cap, z, count):
     return np.vstack(points),elements
 
 
-def generate(parent, count=12):
+def generate(parent, count=24):
     import gmsh as g
     import tempfile
     import shutil
@@ -125,7 +155,7 @@ def generate(parent, count=12):
         g.finalize()
 
 
-def demo(parent):
+def demo(parent, count=24):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -133,9 +163,9 @@ def demo(parent):
     if not str(root).isascii() or any(c.isspace() for c in str(root)):
         raise ValueError("Для OpenFOAM выберите путь латиницей без пробелов")
     code = ("import sys; sys.path.insert(0,sys.argv[1]); "
-            "from aero2d.wing_cblock import generate; print(generate(sys.argv[2]))")
+            "from aero2d.wing_cblock import generate; print(generate(sys.argv[2],int(sys.argv[3])))")
     result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
-                             str(Path(__file__).resolve().parents[1]),str(root)],
+                             str(Path(__file__).resolve().parents[1]),str(root),str(count)],
                             capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])

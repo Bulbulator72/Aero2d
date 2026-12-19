@@ -2,7 +2,7 @@
 import json
 import shutil
 from .gui_wing_quality import QualityPanel, LIMITS
-from .wing_view import SYM,DOMAIN
+from .wing_view import SYM,DOMAIN,TIP,cut_plane
 import os
 from pathlib import Path
 from queue import Queue, Empty
@@ -157,6 +157,8 @@ class WingWindow(tk.Toplevel):
         self.generator.pack(fill="x")
         grid = self.generator
         heading(grid,"C-блок 3D · эксперимент")
+        entry(grid,"Интервалов по полуразмаху","span_count","24")
+        note(grid,"12–40 интервалов. На торце 8 рядов, первый 2 мм, рост 1,3 раза.")
         button(row(grid),"Пример NACA 0012 · построить…",self.demo_cblock)
         note(grid,"Отдельный пример без STEP. Хорда 1 м, полуразмах 2 м. Настройки ниже относятся к генератору STEP.")
         self.grid_inputs = len(self.inputs)
@@ -230,7 +232,7 @@ class WingWindow(tk.Toplevel):
         bar = tk.Frame(main,bg=PANEL,padx=6,pady=6)
         bar.pack(fill="x")
         self.modes = {}
-        for mode in (MODEL,WALL,SYM,SLICE,DOMAIN):
+        for mode in (MODEL,WALL,SYM,SLICE,TIP,DOMAIN):
             btn = action(bar,mode,lambda mode=mode:self.switch(mode))
             btn.pack(side="left",padx=2)
             self.modes[mode]=btn
@@ -377,6 +379,8 @@ class WingWindow(tk.Toplevel):
         self.view.cut = []
         if self.view.mode==SLICE:
             self.view.slice_at(self.view.z)
+        elif self.view.mode==TIP:
+            self.switch(TIP)
         elif self.view.mode==MODEL:
             self.switch(WALL)
 
@@ -396,6 +400,8 @@ class WingWindow(tk.Toplevel):
         self.reset_check()
 
     def switch(self,mode):
+        if self.view.mode==TIP and mode!=TIP:
+            self.view.cut = []
         if mode==SLICE:
             self.strip.pack(before=self.view,fill="x")
             if not self.view.cut:
@@ -409,10 +415,15 @@ class WingWindow(tk.Toplevel):
         if mode==DOMAIN:
             self.tip.configure(text="Внешняя сетка   ·   Бирюзовый — симметрия   ·   Жёлтый — крыло")
         self.view.show(mode)
-        self.domain.configure(state="normal" if mode in (SLICE,SYM) else "disabled")
+        if mode==TIP:
+            self.view.cut = cut_plane(self.view.mesh.grid,.5,along_x=True)
+            self.view.anchor = np.array([.5,0.,self.view.mesh.span])
+            self.view.zoom = 5.
+            self.tip.configure(text="Сечение по середине хорды · по горизонтали Z, по вертикали Y")
+        self.domain.configure(state="normal" if mode in (SLICE,SYM,TIP) else "disabled")
         for key,btn in self.modes.items():
             btn.configure(bg=FIELD if key!=mode else "#265366",fg=TEXT if key!=mode else ACCENT,
-                          state="normal" if key==MODEL or self.view.mesh is not None else "disabled")
+                          state="normal" if key==MODEL or (self.view.mesh is not None and (key!=TIP or self.view.mesh.swept)) else "disabled")
 
     def slide(self,value):
         if self.view.mesh is not None and self.strip.winfo_manager():
@@ -635,18 +646,25 @@ class WingWindow(tk.Toplevel):
             self.run(lambda: self.cad.export(self.shape,name,self.doc.source),lambda _: self.write(name))
 
     def demo_cblock(self):
+        try:
+            count = int(self.values["span_count"].get())
+            if not 12<=count<=40:
+                raise ValueError
+        except ValueError:
+            self.write("Ошибка · введите целое число интервалов по полуразмаху от 12 до 40")
+            return
         root = filedialog.askdirectory(parent=self,title="Новый кейс C-блока · латиница без пробелов")
         if not root:
             return
         def build_demo():
             from .wing_cblock import demo
-            case = demo(root)
+            case = demo(root,count)
             return case, Volume(case/"preview.npz")
         def ready(result):
             self.values["chord"].set("1")
             self.values["area"].set("2")
             self.grid_ready(result,Path("NACA0012"))
-            self.source.configure(text="C-блок · NACA 0012 · 8 рядов · первый 2 мм")
+            self.source.configure(text=f"NACA 0012 · по полуразмаху {count} интервалов · торец 8 рядов от 2 мм")
             self.switch(SYM)
             self.view.anchor = np.array([1.,0.,0.])
             self.view.zoom = 3.
