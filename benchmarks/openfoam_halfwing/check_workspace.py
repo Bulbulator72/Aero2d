@@ -51,7 +51,11 @@ def check(app_dir):
                 win.worst()
             else:
                 q = min(v.min() for _,v in win.view.cut if len(v))
-                assert win.view.marker is not None and q == win.view.mesh.q.min()
+                print("Worst cell",win.view.marker,"Z",win.view.z,"q",q,"min",win.view.mesh.q.min(),flush=True)
+                assert win.view.marker is not None
+                assert q == win.view.mesh.q.min()
+                win.slider.set(45)
+                assert win.view.marker is None and abs(win.view.z-.45*win.view.mesh.span)<1.e-9
                 visited.append("VTK")
                 win.values["far"].set("2")
                 assert win.view.mesh is None and win.view.mode == MODEL
