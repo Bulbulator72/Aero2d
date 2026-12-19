@@ -1,0 +1,68 @@
+"""Private Gmsh worker. BREP already uses metres. Never share Gmsh state with 2D."""
+import sys
+import math
+
+
+def generate(near, far):
+    import gmsh as g
+    g.initialize([], readConfigFiles=False)
+    try:
+        m = g.model
+        occ = m.occ
+        m.add("halfwing")
+        wing, = occ.importShapes("wing.brep")
+        if wing[0] != 3:
+            raise ValueError("Нужно одно тело")
+        occ.synchronize()
+        x,y,z,X,Y,Z = m.getBoundingBox(*wing)
+        c = X-x
+        eps = 1.e-6
+        if abs(z)>eps or Z <= eps or c <= eps:
+            raise ValueError("Корень должен лежать на Z=0, размах вдоль +Z")
+        root = [s for s in m.getBoundary([wing], oriented=False)
+                if m.getType(*s) == "Plane" and abs(m.getBoundingBox(*s)[5]) < eps]
+        if len(root) != 1:
+            raise ValueError("Нужна одна плоская корневая грань на Z=0")
+        box = (x-4*c,y-4*c,0,X+8*c,Y+4*c,Z+4*c)
+        lengths = [box[i+3]-box[i] for i in range(3)]
+        outer = occ.addBox(*box[:3], *lengths)
+        air, _ = occ.cut([(3,outer)], [wing])
+        occ.synchronize()
+        if len(air)!=1 or not 0 < occ.getMass(*air[0]) < math.prod(lengths):
+            raise ValueError("Ошибка вычитания тела из области воздуха")
+        m.addPhysicalGroup(3, [air[0][1]], name="air")
+        groups = dict(wing=[], symmetryRoot=[], farfield=[])
+        for surf in m.getBoundary(air, oriented=False):
+            b = m.getBoundingBox(*surf)
+            planes = [i for i in range(6) if max(abs(b[j]-box[i]) for j in (i%3,i%3+3)) < eps]
+            name = "symmetryRoot" if 2 in planes else "farfield" if planes else "wing"
+            groups[name].append(surf[1])
+        sym, = groups["symmetryRoot"]
+        if len(occ.getCurveLoops(sym)[0]) != 2:
+            raise ValueError("Корень крыла не вырезан из симметрии")
+        for name, ids in groups.items():
+            if not ids:
+                raise ValueError("Нет границы "+name)
+            m.addPhysicalGroup(2, ids, name=name)
+        field = m.mesh.field
+        dist = field.add("Distance")
+        field.setNumbers(dist, "FacesList", groups["wing"])
+        field.setNumber(dist, "Sampling", 60)
+        size = field.add("Threshold")
+        for k,v in dict(InField=dist, SizeMin=near, SizeMax=far, DistMin=near, DistMax=3*far).items():
+            field.setNumber(size,k,v)
+        field.setAsBackgroundMesh(size)
+        for k,v in dict(MeshSizeExtendFromBoundary=0, MeshSizeFromPoints=0, MeshSizeFromCurvature=0,
+                        ElementOrder=1, MshFileVersion=2.2, Binary=0, Optimize=1).items():
+            g.option.setNumber("Mesh."+k,v)
+        m.mesh.generate(3)
+        types, tags, _ = m.mesh.getElements(3)
+        if list(types)!=[4] or not len(tags[0]) or not (m.mesh.getElementQualities(tags[0],"minDetJac")>0).all():
+            raise ValueError("Нужны линейные тетраэдры с положительным объёмом")
+        g.write("air.msh")
+    finally:
+        g.finalize()
+
+
+if __name__ == "__main__":
+    generate(*map(float,sys.argv[1:]))

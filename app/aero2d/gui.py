@@ -81,7 +81,8 @@ class App(tk.Tk):
     METHODS_UI = [("Вязкий — панели + пограничный слой (как XFOIL)", "viscous"),
                   ("Невязкий — панели (мгновенно, без Cd)", "panel"),
                   ("Эйлер — сжимаемый, скачки (M ≥ 0,2)", "euler"),
-                  ("RANS — Навье–Стокс (экспериментально)", "rans")]
+                  ("RANS — Aero2D", "rans"),
+                  ("RANS — OpenFOAM (один угол)", "openfoam")]
 
     def __init__(self):
         super().__init__()
@@ -188,7 +189,7 @@ class App(tk.Tk):
         cm_.bind("<<ComboboxSelected>>", lambda _: self._on_method())
         Tooltip(cm_, "Вязкий — основной метод: панели + интегральный пограничный слой, переход eᴺ, Cd (как "
                      "XFOIL/XFLR5). Невязкий — мгновенно, без сопротивления. Эйлер — сжимаемый, скачки. "
-                     "RANS — Навье–Стокс, экспериментально, долго.")
+                     "RANS — встроенный Aero2D или внешний OpenFOAM (один угол).")
 
         # --- условия расчёта: подписи слева, поля в одном столбце
         f = ttk.LabelFrame(left, text="Условия расчёта", padding=6)
@@ -276,23 +277,43 @@ class App(tk.Tk):
                      "вариант NASA SST-V) — раньше и точнее SA предсказывает отрыв у задней кромки и Cl_max; "
                      "«k-ω SST + переход по вязкому методу» — то же с ламинарным участком до точек перехода.")
         ttk.Label(fr, text="предобусловливатель ILU(k), k").grid(row=2, column=0, sticky="w")
-        ilu_row = ttk.Frame(fr)
-        ilu_row.grid(row=2, column=1, sticky="w")
         self.prec_fill = tk.StringVar(value="3")
-        ttk.Combobox(ilu_row, textvariable=self.prec_fill, values=["0", "1", "2", "3", "4"], state="readonly",
-                     width=3).pack(side="left")
+        ttk.Combobox(fr, textvariable=self.prec_fill, values=["0", "1", "2", "3", "4"], state="readonly",
+                     width=3).grid(row=2, column=1, sticky="w")
         self.native_ilu = tk.BooleanVar(value=False)
-        native_ilu = ttk.Checkbutton(ilu_row, text="Нативный ILU (FP64, опытный)", variable=self.native_ilu)
-        native_ilu.pack(side="left", padx=(6, 0))
+        native_ilu = ttk.Checkbutton(fr, text="Нативный ILU (FP64, опытный)", variable=self.native_ilu)
+        native_ilu.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.native_ilu_threads = tk.StringVar(value="1")
+        threads_row = ttk.Frame(fr)
+        threads_row.grid(row=4, column=0, columnspan=2, sticky="w")
+        ttk.Label(threads_row, text="Потоков ILU:").pack(side="left", padx=(0, 6))
+        from .bilu import native_ilu_thread_choices
+        ilu_threads = ttk.Combobox(threads_row, values=tuple(map(str, native_ilu_thread_choices(cpu_count()))), width=4,
+                                   textvariable=self.native_ilu_threads, state="disabled")
+        ilu_threads.pack(side="left")
+        self.local_ilu = tk.BooleanVar(value=False)
+        local_ilu = ttk.Checkbutton(threads_row, text="Локальный ILU (тест)", variable=self.local_ilu,
+                                    state="disabled")
+        local_ilu.pack(side="left", padx=(8, 0))
+
+        def update_ilu_controls(*_):
+            enabled = self.native_ilu.get()
+            ilu_threads.configure(state="readonly" if enabled else "disabled")
+            local_ilu.configure(state="normal" if enabled else "disabled")
+        self.native_ilu.trace_add("write", update_ilu_controls)
+        Tooltip(local_ilu, "Опытный предобусловливатель: потоки ILU становятся подобластями "
+                "с перекрытием в один слой ячеек. Выберите от 2 потоков. Не MPI.")
+        Tooltip(ilu_threads, "Потоки только внутри нативного ILU одного угла; "
+                "сетка, схема и порядок углов не меняются. Сравните 4, 8 и больше по времени итерации.")
         Tooltip(native_ilu, "Разложение и применение ILU в FP64 на CPU. Фактический режим показан "
                             "на вкладке «Невязки» и в сводке времени. При недоступной библиотеке "
                             "применяется штатный режим ILU.")
         self.coarse_start = tk.BooleanVar(value=True)
         ttk.Checkbutton(fr, text="старт на грубой сетке (если > 20 тыс. ячеек)",
-                        variable=self.coarse_start).grid(row=3, column=0, columnspan=2, sticky="w")
+                        variable=self.coarse_start).grid(row=5, column=0, columnspan=2, sticky="w")
         self.rans_parallel = tk.BooleanVar(value=False)
         cbp = ttk.Checkbutton(fr, text="углы параллельно (несколько процессов)", variable=self.rans_parallel)
-        cbp.grid(row=4, column=0, columnspan=2, sticky="w")
+        cbp.grid(row=6, column=0, columnspan=2, sticky="w")
         Tooltip(cbp, "Выключено (рекомендуется): углы по очереди — первый (ближайший к 0°) с грубой сетки, "
                      "каждый следующий — от решения соседнего угла; все ядра работают на один угол. "
                      "Включено: углы делятся на куски по числу «Ядер ЦП», каждый кусок — свой процесс со своим "
@@ -301,11 +322,11 @@ class App(tk.Tk):
         self.structured_kernel = tk.BooleanVar(value=False)
         block_kernel = ttk.Checkbutton(fr, text="Блочный расчёт потоков (опытный)",
                                         variable=self.structured_kernel)
-        block_kernel.grid(row=5, column=0, columnspan=2, sticky="w")
+        block_kernel.grid(row=7, column=0, columnspan=2, sticky="w")
         Tooltip(block_kernel, "Суммирование потоков и сборка градиентов по индексам структурированных "
                               "блоков. При отсутствии этих данных используется обычный расчёт.")
         ttk.Label(fr, text="сетка — вкладка «Сетка»; сходимость и шаг — «Невязки»", foreground="#555").grid(
-            row=6, column=0, columnspan=2, sticky="w")
+            row=8, column=0, columnspan=2, sticky="w")
         self.sst_custom_inlet = tk.BooleanVar(value=False)
         self.sst_tu_text = tk.StringVar(value="5")
         self.sst_ratio_text = tk.StringVar(value="0.05")
@@ -313,10 +334,14 @@ class App(tk.Tk):
         self.sst_inlet_label = tk.StringVar(value="Tu, μt/μ: по умолчанию…")
         self.sst_inlet_button = ttk.Button(fr, textvariable=self.sst_inlet_label,
                                            command=self.edit_sst_inlet)
-        self.sst_inlet_button.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self.sst_inlet_button.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         Tooltip(self.sst_inlet_button, "Входная турбулентность SST: отдельные Tu и μt/μ. "
                 "Поле Tu рядом с Ñкрит относится только к модели перехода.")
-        self._method_frames = {"euler": fe, "rans": fr}
+        ff = ttk.LabelFrame(left, text="Параметры OpenFOAM", padding=6)
+        ttk.Label(ff, text="Один угол («от»). Постройте сетку или откройте .a2d. "
+                           "По кнопке ниже можно выбрать источник сетки.",
+                  wraplength=414, justify="left").pack(anchor="w")
+        self._method_frames = {"euler": fe, "rans": fr, "openfoam": ff}
 
         # --- кнопки
         f = ttk.Frame(left, padding=(0, 6))
@@ -356,6 +381,12 @@ class App(tk.Tk):
         rm.add_command(label="Параметры сетки расчёта…", command=self.show_result_mesh_options)
         rm.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
         rm.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
+        rm.add_command(label="OpenFOAM: один угол…", command=self.open_openfoam_dialog)
+        from .gui_wing import WingWindow
+        rm.add_command(label="3D — OpenFOAM (эксперимент)", command=lambda: WingWindow(self))
+        rm.add_command(label="Открыть результат OpenFOAM…", command=self.open_openfoam_result)
+        rm.add_command(label="Импорт сетки Fluent…", command=self.import_fluent_preview)
+        rm.add_command(label="Экспорт сетки расчёта во Fluent…", command=self.export_result_fluent_mesh)
         rm.add_command(label="Шарнирные моменты…", command=self.hinge_results_dialog)
         rm.add_separator()
         rm.add_command(label="Переименовать расчёт…", command=self.rename_result)
@@ -429,6 +460,8 @@ class App(tk.Tk):
                                   "Удельная диссипация ω·c/V∞ (RANS, SST)", *self.RESIDUAL_MAPS,
                                   "Нет (только линии тока)"],
                           state="readonly", width=34)
+        self._field_qty_box = cq
+        self._native_field_quantities = list(cq["values"])
         cq.pack(side="left")
         Tooltip(cq, "μt/μ∞ — для обеих моделей турбулентности (SA: ρν̃·fv1, SST: ρk/ω). "
                     "ν̃ — только SA. k и ω — только k-ω SST. ω показана в логарифмической шкале.\n"
@@ -440,11 +473,13 @@ class App(tk.Tk):
         ttk.Label(bar, text="   область: ").pack(side="left")
         from .field import REGIONS
         self.fl_reg = tk.StringVar(value=list(REGIONS)[0])
-        ttk.Combobox(bar, textvariable=self.fl_reg, values=list(REGIONS), state="readonly",
-                     width=20).pack(side="left")
+        region = ttk.Combobox(bar, textvariable=self.fl_reg, values=list(REGIONS), state="readonly", width=20)
+        region.pack(side="left")
+        region.bind("<<ComboboxSelected>>", lambda _: self._refresh_openfoam_field())
         self.fl_lines = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text="линии тока", variable=self.fl_lines,
-                        command=self._redraw_field).pack(side="left", padx=6)
+        self._field_lines_box = ttk.Checkbutton(bar, text="линии тока Aero2D", variable=self.fl_lines,
+                                                command=self._redraw_field)
+        self._field_lines_box.pack(side="left", padx=6)
         ttk.Button(bar, text="Построить", command=self.plot_field).pack(side="left", padx=6)
         b_ = ttk.Button(bar, text="Анимация по времени (GIF, RANS)…", command=self.animate_dialog)
         b_.pack(side="left", padx=6)
@@ -453,6 +488,10 @@ class App(tk.Tk):
         b_ = ttk.Button(bar, text="Сохранить картинку…", command=self.save_field_png)
         b_.pack(side="left", padx=6)
         Tooltip(b_, "Картинка поля течения для отчёта: PNG 300 dpi (или SVG/PDF — векторный формат)")
+        livebar = ttk.Frame(self.t_fl.frame)
+        livebar.pack(side="top", fill="x", before=self.t_fl.canvas.get_tk_widget())
+        from .gui_openfoam_live import LiveField
+        self.of_live = LiveField(self, livebar)
         self._field_cache = {}
         self._build_res_tab(nb)
         # таблица
@@ -479,6 +518,8 @@ class App(tk.Tk):
         ttk.Button(edits, text="Шарнирные моменты…", command=self.hinge_results_dialog).grid(
             row=0, column=2, sticky="w", padx=4)
         ttk.Button(edits, text="Удалить расчёт…", command=self.delete_selected_results).grid(row=1, column=0, sticky="w", padx=4)
+        ttk.Button(edits, text="Cd по элементам…", command=self.openfoam_wall_drag_dialog).grid(
+            row=1, column=2, sticky="w", padx=4)
         self.btn_undo_results = ttk.Button(edits, text="Отменить изменение", command=self.undo_result_edit,
                                            state="disabled")
         self.btn_undo_results.grid(row=1, column=1, sticky="w", padx=4)
@@ -493,6 +534,7 @@ class App(tk.Tk):
         self.result_menu.add_command(label="Отчёт о сгущении RANS…", command=self.saved_comparison_report)
         self.result_menu.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
         self.result_menu.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
+        self.result_menu.add_command(label="Экспорт сетки расчёта во Fluent…", command=self.export_result_fluent_mesh)
         self.result_menu.add_command(label="Переименовать расчёт…", command=self.rename_result)
         self.result_menu.add_command(label="Удалить выбранные точки…", command=self.delete_selected_points)
         self.result_menu.add_command(label="Удалить расчёт…", command=self.delete_selected_results)
@@ -522,7 +564,8 @@ class App(tk.Tk):
         for var in (self.src, self.naca, self.file, self.mfile, self.lib_name, self.smooth,
                     self.method, self.re, self.cref, self.mach, self.a0, self.a1, self.da,
                     self.ncrit, self.tu, self.xtru, self.xtrl, self.turb_model, self.mesh_gen,
-                    self.mesh_wake, self.mesh_tr, self.mesh_structured_divisions, *self.mesh_vars.values()):
+                    self.mesh_wake, self.mesh_tr, self.mesh_corner_fan,
+                    self.mesh_structured_divisions, *self.mesh_vars.values()):
             var.trace_add("write", self._schedule_mesh_input_check)
         self._on_method()
         self.replot()                                  # пустые графики — с подсказкой, что делать
@@ -845,6 +888,9 @@ class App(tk.Tk):
         canvases = [tab.canvas for tab in vars(self).values() if isinstance(tab, PlotTab)]
         canvases.extend(self.__dict__[name] for name in ("mesh_canvas", "res_canvas", "mesh_hcanvas")
                         if name in self.__dict__)
+        foam = getattr(self,"_foam_tab",None)
+        if foam is not None:
+            canvases.append(foam.canvas)
         inverse_window = getattr(self, "_inverse_window", None)
         if inverse_window is not None and inverse_window.winfo_exists():
             canvases.append(inverse_window.canvas)
@@ -963,8 +1009,8 @@ class App(tk.Tk):
             else:
                 fr_.pack_forget()
         transition = self._uses_transition_inputs()
-        need = {"re": m in ("viscous", "rans"), "ncrit": transition,
-                "xtr": transition, "cref": m in ("viscous", "rans", "panel"),
+        need = {"re": m in ("viscous", "rans", "openfoam"), "ncrit": transition,
+                "xtr": transition, "cref": m in ("viscous", "rans", "openfoam", "panel"),
                 "cores": m in ("viscous", "rans")}
         model = self.TURB_MODELS.get(self.turb_model.get(), "sa")
         self.sst_inlet_button.configure(state="normal" if m == "rans" and model.startswith("sst") else "disabled")
@@ -976,16 +1022,23 @@ class App(tk.Tk):
                     ch_.configure(state=st)
                 except tk.TclError:
                     pass
+        self.btn_run.configure(text="▶ Настроить OpenFOAM…" if m == "openfoam" else "▶ Рассчитать")
+        if m == "openfoam":
+            for ch_ in self._cond_rows["alpha"][1].winfo_children()[3::2]:
+                ch_.configure(state="disabled")
         if m == "rans":
             self.btn_skip.pack(fill="x", pady=2)
         else:
             self.btn_skip.pack_forget()
         # вкладки «Сетка» и «Невязки» нужны только для RANS
-        for fr_ in (getattr(self, "t_mesh_frame", None), getattr(self, "t_res_frame", None)):
-            if fr_ is not None:
-                self.nb.tab(fr_, state=("normal" if m == "rans" else "hidden"))
-        # у RANS тупая задняя кромка не замыкается — контур на «Профиле» другой
-        if getattr(self, "_last_method", None) not in (None, m) and "rans" in (m, self._last_method):
+        for name, visible in (("t_mesh_frame", m in ("rans", "openfoam")), ("t_res_frame", m in ("rans", "openfoam"))):
+            if (fr_ := getattr(self, name, None)) is not None:
+                self.nb.tab(fr_, state="normal" if visible else "hidden")
+        if m in ("rans","openfoam") and hasattr(self,"_foam_tab"):
+            self._show_foam_residual_panel(m=="openfoam")
+        # Оба RANS-решателя сохраняют геометрию тупой задней кромки.
+        if getattr(self, "_last_method", None) not in (None, m) and (
+                m in ("rans", "openfoam") or self._last_method in ("rans", "openfoam")):
             self.preview_airfoil()
         self._last_method = m
 
@@ -1003,6 +1056,11 @@ class App(tk.Tk):
         return c
 
     def get_config(self):
+        af = self._get_config_original()
+        editor = self.__dict__.get("profile_points")
+        return editor.current(af) if editor is not None and self.method.get() in ("rans", "openfoam") else af
+
+    def _get_config_original(self):
         """Один профиль (Airfoil) или список элементов механизации."""
         self._control = None
         self._hinges = ()
@@ -1014,7 +1072,7 @@ class App(tk.Tk):
             self._hinges = self.__dict__.get("_file_hinges", {}).get(self.mfile.get(), ())
             if any(hinge["body"] >= len(els) for hinge in self._hinges):
                 raise ValueError("Состав элементов файла изменился. Обновите оси шарниров.")
-            rans = self.method.get() == "rans"
+            rans = self.method.get() in ("rans", "openfoam")
             mesh_gen = self.__dict__.get("mesh_gen")
             if rans and mesh_gen is not None and self.MESH_GENERATORS.get(mesh_gen.get()) in ("ogrid", "ogrid_wake", "cgrid_reference"):
                 # O-блоки строятся по отрезкам файла с сохранением углов и торцов.
@@ -1044,7 +1102,7 @@ class App(tk.Tk):
 
     def get_airfoil(self):
         # RANS: тупая задняя кромка сохраняется как есть (торец — стенка сетки)
-        keep = self.method.get() == "rans"
+        keep = self.method.get() in ("rans", "openfoam")
         if self.src.get() == "lib":
             return core.make_airfoil("lib", self._lib[self.lib_name.get()], keep_te=keep)
         if self.src.get() == "file":
@@ -1218,9 +1276,20 @@ class App(tk.Tk):
         if (self.__dict__.get("_closing") or self.__dict__.get("_rans_job_active")
                 or (self.worker and self.worker.is_alive())):
             return
+        if (self.method.get() != "openfoam" and self.__dict__.get("_foam_tab") is not None
+                and self._foam_tab.active):
+            self.status.set("Дождитесь окончания расчёта OpenFOAM.")
+            return
+        if self.method.get() == "openfoam":
+            self.open_openfoam_dialog(prefer_current=True)
+            return
+        imported = self.__dict__.get("_fluent_import")
         try:
-            af = self.get_config()
-            if isinstance(af, list):
+            if imported and self.method.get() != "rans":
+                raise ValueError("Импортированная сетка доступна только для RANS. Для другого метода "
+                                 "нажмите «Вернуться к генератору» на вкладке «Сетка».")
+            af = imported[1] if imported else self.get_config()
+            if isinstance(af, list) and not imported:
                 from .contour_checks import check_contours
                 check_contours(af)
             mach, alphas, niter, re_, ncrit, xtr = self._params()
@@ -1229,15 +1298,16 @@ class App(tk.Tk):
             return
         is_mfile = self.src.get() == "mfile"
         try:
-            ch_multi = self._cref(None if is_mfile else 1.0)
-            ch_rans = self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
+            ch_multi = None if imported else self._cref(None if is_mfile else 1.0)
+            ch_rans = imported[2] if imported else self._cref(1.0 if isinstance(af, list) and not is_mfile else None)
         except ValueError as e:
             self._input_error(self.InputError(self.cref, "Опорная хорда c", str(e)))
             return
         self.airfoil = af
         method, grid = self.method.get(), self.grid_name.get()
-        control = self.__dict__.get("_control")
-        hinges = core.control_hinges(control) if method == "rans" and control else self.__dict__.get("_hinges", ())
+        control = None if imported else self.__dict__.get("_control")
+        hinges = (() if imported else (core.control_hinges(control) if method == "rans" and control
+                                       else self.__dict__.get("_hinges", ())))
         ext = None                                       # поляра RANS, к которой добавляются углы
         if method == "rans":
             try:
@@ -1246,13 +1316,17 @@ class App(tk.Tk):
                     raise ValueError("Число итераций на угол должно быть положительным.")
                 conv = self.conv_settings()
                 sopts = self.solver_settings()
-                els_, re0, a_mid, mopts, _, sig = self._mesh_inputs()
+                if imported:
+                    from .rans_mesh import MeshOptions
+                    re0, mopts, sig = re_[0], MeshOptions(), ("fluent-import", id(imported[0]))
+                else:
+                    els_, re0, a_mid, mopts, _, sig = self._mesh_inputs()
             except ValueError as e:
                 self._input_error(e if str(e) else ValueError("Итераций на угол — целое число"))
                 return
-            mesh0 = self._mesh[1] if self._mesh and self._mesh[0] == sig else None
+            mesh0 = imported[0] if imported else (self._mesh[1] if self._mesh and self._mesh[0] == sig else None)
             rejected_preview = None
-            if mesh0 is not None and (self.__dict__.get("_mesh_rejection") or
+            if not imported and mesh0 is not None and (self.__dict__.get("_mesh_rejection") or
                                       (getattr(mopts, "ogrid", False) and not self._same_mesh_mode(mesh0, mopts))):
                 rejected_preview = self.__dict__.get("_mesh_rejection")
                 mesh0 = None
@@ -1260,7 +1334,7 @@ class App(tk.Tk):
             # уже есть поляра RANS этого профиля на той же сетке, той же моделью — новые углы можно
             # добавить к ней: каждый стартует от ближайшего посчитанного решения, без грубой сетки
             ext = None
-            if len(re_) == 1 and not getattr(mesh0, "brush_refinement", None):
+            if not imported and len(re_) == 1 and not getattr(mesh0, "brush_refinement", None):
                 tm_, trn_ = sopts.get("turb_model", "sa"), sopts.get("xtr_source") == "viscous"
                 bodies = af if isinstance(af, list) else [af]
                 chord = ch_rans if ch_rans is not None else max(e.x.max() for e in bodies) - min(e.x.min() for e in bodies)
@@ -1340,8 +1414,8 @@ class App(tk.Tk):
         # всё, что нужно из окна, читается здесь: из потока расчёта переменные Tk
         # трогать нельзя (ошибка «main thread is not in main loop» или зависание)
         nm_multi = os.path.basename(self.mfile.get()) if is_mfile else self.hl_desc.get()
-        coarse = "auto" if method == "rans" and self.coarse_start.get() else False
-        rans_par = bool(self.rans_parallel.get())
+        coarse = "auto" if not imported and method == "rans" and self.coarse_start.get() else False
+        rans_par = not imported and bool(self.rans_parallel.get())
 
         def job():
             try:
@@ -1359,7 +1433,7 @@ class App(tk.Tk):
                         ps = core.run_multi_viscous_batch(af, alphas, mach, re_, ncrit, xtr, cb, nm,
                                                           chord=ch, workers=nw, hinges=hinges)
                 elif method == "rans":
-                    nm = nm_multi if isinstance(af, list) else None
+                    nm = f"Fluent: {imported[3]}" if imported else (nm_multi if isinstance(af, list) else None)
                     ps = []
                     for r_ in re_:
                         if self.stop_flag.is_set():
@@ -1376,7 +1450,7 @@ class App(tk.Tk):
 
                         p_ = core.run_rans(af, alphas, mach, r_, cb, rit, nm,
                                            chord=ch_rans,
-                                           mesh=(mesh0 if r_ == re0 else None), mesh_opts=mopts, conv=conv,
+                                           mesh=(mesh0 if imported or r_ == re0 else None), mesh_opts=mopts, conv=conv,
                                            control=ctl, workers=nw, solver_opts=sopts,
                                            coarse_start=coarse, hinges=hinges, checkpoint=checkpoint)
                         if p_.field_ctx is not None:
@@ -1406,6 +1480,12 @@ class App(tk.Tk):
         self.worker.start()
 
     def stop(self):
+        stop_external=self.__dict__.get("_openfoam_stop_request")
+        if stop_external is not None:
+            stop_external()
+            self.btn_stop.configure(state="disabled")
+            self.status.set("OpenFOAM: запрошена остановка с сохранением полей…")
+            return
         self.stop_flag.set()
         ctl = getattr(self, "_rans_ctl", None)
         if ctl is not None:
@@ -1414,6 +1494,10 @@ class App(tk.Tk):
 
     def _request_close(self):
         if self.__dict__.get("_closing"):
+            return
+        if self.__dict__.get("_openfoam_stop_request") is not None:
+            self.stop()
+            self.status.set("OpenFOAM останавливается. Закройте программу после записи полей.")
             return
         if self.__dict__.get("_rans_job_active"):
             self._closing = True
@@ -1506,8 +1590,11 @@ class App(tk.Tk):
                     self.status.set("Расчёт остановлен.")
                 elif msg[0] == "hinge_done":
                     self._finish_hinge_postprocess(*msg[1:])
+                elif msg[0] == "openfoam_live":
+                    self.of_live.accept(*msg[1:])
                 elif msg[0] == "field":
-                    self._draw_field(*msg[1:])
+                    if not self.of_live.showing():
+                        self._draw_field(*msg[1:])
                 elif msg[0] == "field_error":
                     if len(msg) > 2 and self._field_key_polar(msg[2]) is None:
                         continue
@@ -1596,21 +1683,24 @@ class App(tk.Tk):
         p.label = self._unique_result_name(p.label)
         self.polars.append(p)
         n_ok = int(p.ok.sum())
+        external = p.method == "openfoam"
         counted = "Принято точек" if p.method == "rans" else "Надёжных точек"
-        self.status.set(f"Готово: {p.label}. {counted} {n_ok} из {len(p.alpha)}.")
+        self.status.set(f"Готово: {p.label}. " + ("Сходимость не подтверждена." if external else
+                                                      f"{counted} {n_ok} из {len(p.alpha)}."))
         self.notes.insert("end", f"■ {p.label}\n" + "".join(f"   • {t}\n" for t in p.notes + [core.coef_note(p)])
                           + "\n")
         fmt = lambda arr, k, f: "—" if arr is None or not np.isfinite(arr[k]) else format(arr[k], f)
         grp = self.table.insert("", "end", text=p.label, open=True, tags=("group",),
-                                values=("", "", "", "", "", "", "", "", f"{n_ok} из {len(p.alpha)}"))
+                                values=("", "", "", "", "", "", "", "", "OpenFOAM" if external else f"{n_ok} из {len(p.alpha)}"))
         self.__dict__.setdefault("_grp_polar", {})[grp] = p
         hinges = self._hinge_series(p)
         for k in range(len(p.alpha)):
             ch = fmt(hinges[0]["ch"], k, ".4f") if len(hinges) == 1 else ("см. список" if hinges else "—")
             row = self.table.insert(grp, "end", text="", tags=() if p.ok[k] else ("bad",), values=(
                 f"{p.alpha[k]:g}", f"{p.cl[k]:.4f}", fmt(p.cd, k, ".5f"), fmt(p.cdf, k, ".5f"),
-                f"{p.cm[k]:.4f}", ch, fmt(p.xtr_u, k, ".3f"), fmt(p.xtr_l, k, ".3f"),
-                core.rans_point_status(p, k) or ("Принято" if p.ok[k] else "Не принято")))
+                fmt(p.cm,k,".4f"), ch, fmt(p.xtr_u, k, ".3f"), fmt(p.xtr_l, k, ".3f"),
+                "Не проверено" if external else
+                (core.rans_point_status(p, k) or ("Принято" if p.ok[k] else "Не принято"))))
             self.__dict__.setdefault("_point_rows", {})[row] = (p, k)
         if not getattr(self, "_rebuilding_results", False):
             self._refresh_result_selectors(field_choice=p.label if p.field_ctx is not None else None)
@@ -1916,6 +2006,9 @@ class App(tk.Tk):
 
     def plot_field(self):
         """Поле течения для последнего расчёта, в котором есть выбранный α."""
+        if self.of_live.showing():
+            self.of_live.redraw()
+            return
         try:
             a = float(self.cp_alpha.get())
         except ValueError:
@@ -1942,7 +2035,11 @@ class App(tk.Tk):
 
         def job():
             try:
-                f = compute_field(p.field_ctx, k, box, chord_axes=True)
+                if p.method == "openfoam":
+                    from .openfoam_field import read_field
+                    f = read_field(p.field_ctx, box)
+                else:
+                    f = compute_field(p.field_ctx, k, box, chord_axes=True)
                 self.q.put(("field", p.label, f, key))
             except Exception as e:  # noqa: BLE001
                 self.q.put(("field_error", str(e), key))
@@ -1967,7 +2064,7 @@ class App(tk.Tk):
                                                                                           columnspan=5, sticky="w")
         p0 = self.polars[-1]
         a_snd = 340.29
-        vals = dict(rho=tk.StringVar(value="1.225"), v=tk.StringVar(value=f"{max(p0.mach, 0.05) * a_snd:.1f}"),
+        vals = dict(rho=tk.StringVar(value="1.225"), v=tk.StringVar(value=f"{max(p0.mach, 0.05) * a_snd:.1f}" if np.isfinite(p0.mach) else ""),
                     c=tk.StringVar(value="1.0"), b=tk.StringVar(value="1.0"))
         for j, (k, t) in enumerate((("rho", "ρ, кг/м³"), ("v", "V∞, м/с"), ("c", "хорда c, м"), ("b", "размах b, м"))):
             ttk.Label(fr, text=t).grid(row=1, column=2 * j, sticky="e", padx=(6, 2))
@@ -2285,6 +2382,9 @@ class App(tk.Tk):
 
     def _redraw_field(self):
         """Перерисовать уже рассчитанное поле (смена величины, линий тока)."""
+        if self.of_live.showing():
+            self.of_live.redraw()
+            return
         last = getattr(self, "_field_last", None)
         if last:
             self._draw_field(*last)
@@ -2294,6 +2394,7 @@ class App(tk.Tk):
         if p is None:
             return
         label = p.label
+        previous = getattr(self, "_field_last", None)
         self._field_cache[key] = f
         if self.fl_polar.get() and self.fl_polar.get() != label:
             return
@@ -2305,6 +2406,17 @@ class App(tk.Tk):
         if self.fl_reg.get() != key[2]:
             return
         self._field_last = (label, f, key)
+        if f.get("openfoam"):
+            from .openfoam_field import draw_field
+            viewport=None
+            if previous is not None and previous[2]==key and self.t_fl.fig.axes:
+                old_ax=self.t_fl.fig.axes[0]
+                viewport=(*old_ax.get_xlim(),*old_ax.get_ylim())
+            draw_field(self.t_fl.fig, label, f, self.fl_qty.get(), viewport=viewport,
+                       mesh=self.of_live.mesh.get(), streamlines=self.of_live.streamlines.get())
+            self.t_fl.draw()
+            self.status.set(f"OpenFOAM: показано поле итерации {f['step']:g}.")
+            return
         fig = self.t_fl.fig
         fig.clear()
         ax = fig.add_subplot(111)
@@ -2476,6 +2588,7 @@ class App(tk.Tk):
                         command=self._sync_wake_band_control).grid(
             row=r0, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.mesh_gen = tk.StringVar(value=list(self.MESH_GENERATORS)[0])
+        self.mesh_corner_fan = tk.BooleanVar(value=False)
         gcb = ttk.Combobox(side, textvariable=self.mesh_gen, values=list(self.MESH_GENERATORS),
                            state="readonly", width=30)
         gcb.grid(row=1, column=0, columnspan=2, sticky="we", pady=(4, 0))
@@ -2530,6 +2643,15 @@ class App(tk.Tk):
                      "шаг вдоль поверхности 0,001 хорды (обычно ~0,003). Переход в RANS решается на мелкой "
                      "сетке — точнее положение перехода и Cd.")
         r0 += 1
+        self._corner_fan_checkbox = ttk.Checkbutton(side, text="Веер у выпуклых углов",
+                                                     variable=self.mesh_corner_fan)
+        self._corner_fan_checkbox.grid(row=r0 + 1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        Tooltip(self._corner_fan_checkbox, "Опытный режим гибридной сетки. Для элемента с резким выпуклым углом "
+                "пристеночные ряды замыкаются вокруг контура; внешнее сгущение по линиям следа остаётся. "
+                "Контур и высота первого ряда при построении веера не меняются. "
+                "После включения нужно заново построить сетку.")
+        self._sync_structured_controls()
+        r0 += 1
         self._upper_refinement_button = ttk.Button(side, text="Сгущение над закрылками…",
                                                    command=self.edit_upper_refinement)
         self._upper_refinement_button.grid(row=r0 + 1, column=0, columnspan=2, sticky="we", pady=(5, 0))
@@ -2544,6 +2666,24 @@ class App(tk.Tk):
             row=r0 + 4, column=0, columnspan=2, sticky="w", pady=(6, 0))
         right = ttk.Frame(fr)
         right.pack(side="left", fill="both", expand=True)
+        files = ttk.LabelFrame(fr, text="Файлы сетки · Fluent (.msh)", padding=(6, 2))
+        files.pack(side="top", fill="x", before=side, padx=4, pady=(2, 4))
+        actions = ttk.Frame(files)
+        actions.pack(fill="x")
+        self.mesh_import_button = ttk.Button(actions, text="Импорт…", command=self.import_fluent_preview)
+        self.mesh_import_button.pack(side="left", padx=(0, 4))
+        self.mesh_export_button = ttk.Button(actions, text="Экспорт…", command=self.export_preview_fluent_mesh)
+        self.mesh_export_button.pack(side="left", padx=(0, 4))
+        self.mesh_reset_import_button = ttk.Button(actions, text="К генератору",
+                                                    command=self.clear_fluent_preview, state="disabled")
+        self.mesh_reset_import_button.pack(side="left")
+        Tooltip(self.mesh_import_button, "Открыть двумерную сетку Fluent Legacy ASCII (.msh).")
+        Tooltip(self.mesh_export_button, "Сохранить сетку, показанную на этой вкладке, в Fluent Legacy ASCII (.msh).")
+        Tooltip(self.mesh_reset_import_button, "Отключить импортированную сетку и вернуться к генератору Aero2D.")
+        self.fluent_mesh_status = tk.StringVar(value="Источник: генератор Aero2D")
+        source_label = ttk.Label(files, textvariable=self.fluent_mesh_status, justify="left", wraplength=480)
+        source_label.pack(fill="x", anchor="w", pady=(2, 0))
+        files.bind("<Configure>", lambda e: source_label.configure(wraplength=max(140, e.width - 18)))
         bar = ttk.Frame(right)
         bar.pack(side="top", fill="x")
         from .field import REGIONS
@@ -2605,6 +2745,8 @@ class App(tk.Tk):
         self._mesh_input_check_pending = False
         from .gui_mesh_brush import MeshBrush
         self.mesh_brush = MeshBrush(self, right, qp)
+        from .gui_profile_points import ProfilePoints
+        self.profile_points = ProfilePoints(self, qp, grid_row=7)
         Tooltip(self.mesh_brush.toggle, "Постройте гибридную сетку С-блока, затем выделите область "
                 "левой кнопкой мыши. Радиус задаётся в долях хорды. Шаг уменьшается к центру мазка. "
                 "Кисть не меняет пристеночные ряды. Перед рисованием выключите панораму и лупу.")
@@ -2613,6 +2755,7 @@ class App(tk.Tk):
         for key, _, val, _ in self.MESH_FIELDS:
             self.mesh_vars[key].set(val)
         self.mesh_wake.set(True)
+        self.mesh_corner_fan.set(False)
         self.mesh_tr.set(True)
         self.mesh_structured_divisions.set("2")
         self._sync_structured_controls()
@@ -2624,6 +2767,9 @@ class App(tk.Tk):
         upper_button = self.__dict__.get("_upper_refinement_button")
         if upper_button is not None:
             upper_button.configure(state="normal" if generator is True else "disabled")
+        corner_checkbox = self.__dict__.get("_corner_fan_checkbox")
+        if corner_checkbox is not None:
+            corner_checkbox.configure(state="normal" if generator is True else "disabled")
         if generator in ("structured", "icem", "ogrid", "ogrid_wake", "cgrid_reference"):
             self._structured_controls.grid()
         else:
@@ -2783,6 +2929,8 @@ class App(tk.Tk):
                                   structured=structured, structured_subdivisions=divisions)
         return MeshOptions(wake_refine=wake_refine, transition_refine=None if self.mesh_tr.get() else False,
                            cblock=generator is not False, all_quad=generator == "all_quad",
+                           corner_fan=generator is True and bool(
+                               self.__dict__.get("mesh_corner_fan") and self.mesh_corner_fan.get()),
                            layer_count=layer_count,
                            structured=structured, structured_subdivisions=divisions,
                            icem=generator == "icem", ogrid=generator in ("ogrid", "ogrid_wake", "cgrid_reference"),
@@ -2894,9 +3042,18 @@ class App(tk.Tk):
             parts.append(f"Расчётная толщина слоя — {target / chord:.4g} c.")
         return " ".join(parts)
 
+    def _openfoam_conditions(self):
+        return (self._num(self.mach, "Число Маха M", 0.0, 0.3, example="0,15"),
+                self._num(self.a0, "Угол атаки: от", -90, 90, example="4"),
+                self._num(self.re, "Число Рейнольдса Re (одно значение)", 1e3, 1e9, example="1e6"))
+
     def _mesh_inputs(self):
         af = self.get_config()
-        mach, alphas, niter, re_, ncrit, xtr = self._params()
+        if self.method.get() == "openfoam":
+            mach, alpha, re = self._openfoam_conditions()
+            alphas, re_ = [alpha], [re]
+        else:
+            mach, alphas, niter, re_, ncrit, xtr = self._params()
         opts = self.mesh_opts()
         if self.method.get() == "rans":
             # модель перехода — сгущение у точек перехода (Ñкрит, M, углы поляры — из окна)
@@ -2914,6 +3071,8 @@ class App(tk.Tk):
         return els, re_[0], a_mid, opts, chord, self._mesh_signature(af, re_[0], a_mid, opts, chord)
 
     def _current_mesh_signature(self):
+        if imported := self.__dict__.get("_fluent_import"):
+            return ("fluent-import", id(imported[0]))
         try:
             return self._mesh_inputs()[-1]
         except Exception:  # незавершённый ввод или недоступный файл профиля
@@ -2944,6 +3103,8 @@ class App(tk.Tk):
         return sig
 
     def _clear_mesh_preview(self, message):
+        if editor := self.__dict__.get("profile_points"):
+            editor.invalidate()
         if brush := self.__dict__.get("mesh_brush"):
             brush.bind_grid()
         self._mesh = None
@@ -2963,6 +3124,9 @@ class App(tk.Tk):
         self.mesh_info.set(message)
 
     def build_mesh_preview(self):
+        if self.__dict__.get("_fluent_import"):
+            self._show_fluent_preview()
+            return
         try:
             els, re, a_mid, opts, chord, sig = self._mesh_inputs()
         except Exception as e:  # noqa: BLE001
@@ -3042,7 +3206,7 @@ class App(tk.Tk):
     def _set_mesh(self, sig, m, re, chord, rejection=None):
         from .rans_mesh import quality, cell_quality, quality_summary
         if brush := self.__dict__.get("mesh_brush"):
-            brush.bind_grid(None if rejection else m, re, chord)
+            brush.bind_grid(None if rejection or self.__dict__.get("_fluent_import") else m, re, chord)
         self._mesh = (sig, m)
         self._mesh_rejection = rejection
         self._preview_diagnostics = (m, chord, re)
@@ -3314,6 +3478,8 @@ class App(tk.Tk):
             ax.set_ylim(box[2], box[3])
             ax.set_title(region, fontsize=9)
         ax.set_aspect("equal")
+        if editor := self.__dict__.get("profile_points"):
+            editor.overlay(ax)
         if self.mesh_canvas.toolbar is not None:
             self.mesh_canvas.toolbar.update()
         self.mesh_canvas.draw_idle()
@@ -3325,6 +3491,12 @@ class App(tk.Tk):
         fr = ttk.Frame(nb)
         nb.add(fr, text="Невязки")
         self.t_res_frame = fr
+        self._native_res_body = ttk.Frame(fr)
+        self._foam_res_body = ttk.Frame(fr)
+        self._native_res_body.pack(fill="both",expand=True)
+        from .openfoam_tab import FoamTab
+        self._foam_tab = FoamTab(self._foam_res_body,self)
+        fr = self._native_res_body
         num_w = 7
 
         def pair(parent, r, c, text, var, width=num_w, tip=None):
@@ -3392,6 +3564,16 @@ class App(tk.Tk):
         Tooltip(ct_, "Отдельный (меньший) шаг для уравнений турбулентности — как schedule_cflturb в FUN3D "
                      "(там CFL турбулентности на порядок меньше основного) и CFL_REDUCTION_TURB в SU2. "
                      "«авто»: 1 (одинаковый шаг для всех уравнений).")
+
+        ttk.Label(g2, text="Инициализация").grid(row=5, column=0, sticky="w", padx=(0, 4))
+        self.rans_initialization = tk.StringVar(value=next(iter(self.INITIALIZATIONS)))
+        init_ = ttk.Combobox(g2, textvariable=self.rans_initialization,
+                             values=list(self.INITIALIZATIONS), state="readonly", width=19)
+        init_.grid(row=5, column=1, columnspan=2, sticky="we", pady=1)
+        Tooltip(init_, "Только для нового расчёта без сохранённого поля. "
+                       "Потенциальный режим поворачивает набегающий поток вокруг стенок, "
+                       "не меняя модуль скорости до пристеночного затухания, давление и турбулентность. "
+                       "Для сравнения на рабочей сетке выключите грубый старт.")
 
         g3 = ttk.LabelFrame(st, text="Защита от развала", padding=(6, 2))
         g3.grid(row=0, column=2, sticky="nsew", padx=(4, 0))
@@ -3501,6 +3683,13 @@ class App(tk.Tk):
         Tooltip(live_toggle, "Живые графики обновляются на вкладке «Невязки». "
                              "При снятой галочке отображается строка состояния, "
                              "а полная история строится после расчёта.")
+        self.res_relative = tk.BooleanVar(value=True)
+        relative_toggle = ttk.Checkbutton(status_row, text="От старта (R/R₀)",
+                                          variable=self.res_relative, command=self.plot_res)
+        relative_toggle.pack(side="right", padx=6)
+        Tooltip(relative_toggle, "Только масштаб графика: для каждого угла и уравнения "
+                                 "делим на первое положительное конечное значение в истории. "
+                                 "Не влияет на расчёт, критерий сходимости и CSV.")
         self.res_state = tk.StringVar(value="")
         st_l = ttk.Label(status_row, textvariable=self.res_state, foreground="#1a4f8a", padding=(6, 2))
         st_l.pack(side="left", fill="x", expand=True)
@@ -3521,6 +3710,29 @@ class App(tk.Tk):
         self._res_drawn = 0.0
         nb.bind("<<NotebookTabChanged>>", self._refresh_live_res, add="+")
         self._sync_formula_frame()
+
+    def _show_foam_residual_panel(self, external):
+        source = self._native_res_body if external else self._foam_res_body
+        target = self._foam_res_body if external else self._native_res_body
+        source.pack_forget()
+        if not target.winfo_manager():
+            target.pack(fill="both",expand=True)
+
+    def show_openfoam_monitor(self, history, cfl, automatic=False, stop=None, request_stop=None, *, fixed_step=False):
+        self._openfoam_stop_request=request_stop
+        if request_stop is not None:
+            self.btn_stop.configure(state="normal")
+        self.nb.tab(self.t_res_frame,state="normal")
+        self._show_foam_residual_panel(True)
+        self._foam_tab.begin(history,cfl,automatic=automatic,stop=stop,fixed_step=fixed_step)
+        self.nb.select(self.t_res_frame)
+
+    def update_openfoam_monitor(self, history, state, final=False):
+        if self._foam_tab.history is history:
+            if final:
+                self._openfoam_stop_request=None
+                self.btn_stop.configure(state="disabled")
+            self._foam_tab.tick(state,final=final)
 
     def _toggle_res_settings(self):
         if self.res_settings.winfo_manager():
@@ -3554,6 +3766,8 @@ class App(tk.Tk):
     # режимы шага: "обычный" — CFL растёт, пока шаги Ньютона удаются (адаптивный, как в SU2);
     # «как Fluent» — CFL растёт до 200 и дальше постоянный (число Куранта coupled-решателя
     # Fluent: по умолчанию 200, при плохой сходимости советуют 50–100); «осторожный» — медленно
+    INITIALIZATIONS = {"Набегающий поток": "freestream", "Потенциальная": "potential"}
+
     CFL_PRESETS = {"обычный": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25", first_order="30",
                                    rollback_factor="100", mode="grow"),
                    "адаптивный (отрыв)": dict(cfl_start="5", cfl_limit="1e6", cfl_growth="1.25",
@@ -3722,6 +3936,9 @@ class App(tk.Tk):
             raise ValueError("Невязки: проверьте число итераций 1-го порядка и порог отката") from None
         if not np.isfinite(o["rollback_factor"]) or o["rollback_factor"] <= 1:
             raise ValueError("Невязки: порог отката должен быть больше 1")
+        initial = getattr(self, "rans_initialization", None)
+        if initial is not None:
+            o["initialization"] = App.INITIALIZATIONS[initial.get()]
         o["cfl_mode"] = getattr(self, "cfl_mode_v", "grow")
         o["rollback_auto"] = bool(self.rb_auto.get())
         if o["cfl_mode"] == "formula":
@@ -3739,6 +3956,12 @@ class App(tk.Tk):
         o["prec_fill"] = int(self.prec_fill.get())
         native_ilu = self.__dict__.get("native_ilu")
         o["native_ilu"] = bool(native_ilu is not None and native_ilu.get())
+        native_threads = self.__dict__.get("native_ilu_threads")
+        o["native_ilu_threads"] = int(native_threads.get()) if o["native_ilu"] and native_threads is not None else 1
+        local_ilu = self.__dict__.get("local_ilu")
+        o["local_ilu"] = bool(o["native_ilu"] and local_ilu is not None and local_ilu.get())
+        if o["local_ilu"] and o["native_ilu_threads"] < 2:
+            raise ValueError("Для локального ILU выберите минимум 2 потока ILU.")
         block_kernel = self.__dict__.get("structured_kernel")
         o["structured_kernel"] = bool(block_kernel is not None and block_kernel.get())
         o["limiter_zone"] = self.LIMITER_ZONES.get(self.lim_zone.get(), "te")
@@ -3920,8 +4143,15 @@ class App(tk.Tk):
     @staticmethod
     def _timing_ilu_name(timing):
         backend = timing.get("ilu_backend", "")
+        if backend == "experimental-domain-ILU":
+            return f"Локальный ILU (тест), подобластей: {timing.get('native_ilu_threads', '?')}"
         if backend and timing.get("native_requested") and backend != "native-float64":
             return f"{backend} (резерв)"
+        threads = timing.get("native_ilu_threads", 1)
+        wanted = timing.get("native_ilu_threads_requested", threads)
+        if backend == "native-float64" and wanted > 1:
+            actual = str(threads) if wanted == threads else f"{threads} из {wanted}"
+            return f"{backend}, потоки ILU: {actual}"
         return backend
 
     @staticmethod
@@ -4079,6 +4309,17 @@ class App(tk.Tk):
                 return D
         return None
 
+    @staticmethod
+    def _relative_residual(values):
+        """Display-only normalization per trace (or per column)."""
+        valid = np.isfinite(values) & (values > 0)
+        first = valid.argmax(axis=0)
+        start = np.take_along_axis(values, np.expand_dims(first, axis=0), axis=0)[0]
+        start = np.where(valid.any(axis=0), start, np.nan)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            scaled = np.where(valid, values / start, np.nan)
+        return np.where(np.isfinite(scaled) & (scaled > 0), scaled, np.nan), start
+
     def plot_res(self):
         import matplotlib as mpl
         self._res_drawn = time.monotonic()
@@ -4104,6 +4345,7 @@ class App(tk.Tk):
         sel = self.res_angle.get()
         orders = self._res_orders()
         rfs = D.get("r_fs", {})
+        relative = self.res_relative.get()
         names = ["неразрывность", "импульс x", "импульс y", "энергия", "турбулентность ν̃", "переход ñ", "перемежаемость γ"]
         if any(np.array(D["angles"][a_]["res"]).shape[1] == 6 for a_ in angs):      # k-ω SST
             names = names[:4] + ["турбулентность k", "диссипация ω"]
@@ -4131,17 +4373,25 @@ class App(tk.Tk):
             A = D["angles"][a]
             R = np.array(A["res"])
             col = cols[a]
-            ax1.semilogy(A["it"], A["rn"], "-", color=col, lw=1.6, label=f"α = {a:g}°")
-            if orders is not None and a in rfs:
-                ax1.axhline(10.0 ** (-orders) * rfs[a], color=col, ls="--", lw=0.9, alpha=0.8)
+            total = np.asarray(A["rn"], dtype=float)
+            start = 1.0
+            if relative:
+                total, start = self._relative_residual(total)
+                R, _ = self._relative_residual(R)
+            ax1.semilogy(A["it"], total, "-", color=col, lw=1.6, label=f"α = {a:g}°")
+            if orders is not None and a in rfs and np.isfinite(start):
+                with np.errstate(over="ignore", under="ignore"):
+                    threshold = 10.0 ** (-orders) * rfs[a] / start
+                if np.isfinite(threshold) and threshold > 0:
+                    ax1.axhline(threshold, color=col, ls="--", lw=0.9, alpha=0.8)
             for j in range(R.shape[1]):
                 axs[j].semilogy(A["it"], R[:, j], "-", color=col, lw=0.9)
             ax_cl.plot(A["it"], A["cl"], "-", color=col, lw=1.2)
             cf_ = np.asarray(A.get("cfl", []), float)
             if cf_.size and np.isfinite(cf_).any():
                 ax_cf.semilogy(A["it"], cf_, "-", color=col, lw=1.0)
-        ax1.set_title("Невязка (сумма по уравнениям)" +
-                      (f" — пунктир: порог 10^−{orders:g} от невязки потока" if orders is not None else ""),
+        ax1.set_title(("Общая невязка: R/R₀" if relative else "Общая невязка: R") +
+                      (" · пунктир: действующий порог" if orders is not None and rfs else ""),
                       fontsize=9, loc="left")
         ax1.set_xlabel("итерация Ньютона на угле", fontsize=8)
         evs = [e for e in D.get("events", []) if sel == "все углы" or abs(e[0] - float(sel)) < 1e-9]
@@ -4175,6 +4425,8 @@ class App(tk.Tk):
         for j in range(neq):
             axs[j].set_title(names[j] if j < len(names) else f"уравнение {j + 1}", fontsize=8, loc="left")
             style(axs[j], True)
+            if relative and j == 0:
+                axs[j].set_ylabel("R/R₀", fontsize=8)
         self._show_res_state(D, orders, evs[-1] if evs else None)
         self.res_canvas.draw_idle()
 
@@ -4592,6 +4844,14 @@ class App(tk.Tk):
         self.cb_alpha["values"] = angles
         self.cb_alpha_bl["values"] = angles
         p = next((p for p in fields if p.label == self.fl_polar.get()), None)
+        if hasattr(self, "_field_qty_box"):
+            from .openfoam_field import quantities_for
+            external = p is not None and p.method == "openfoam"
+            quantities = quantities_for((p.field_ctx or {}).get("turbulence_model")) if external else self._native_field_quantities
+            self._field_qty_box["values"] = quantities
+            self._field_lines_box.state(["disabled"] if external else ["!disabled"])
+            if self.fl_qty.get() not in quantities:
+                self.fl_qty.set(quantities[0])
         field_angles = [f"{a:g}" for a in p.alpha] if p is not None else []
         self.cb_alpha_fl["values"] = field_angles
         available = field_angles or angles
@@ -4620,9 +4880,19 @@ class App(tk.Tk):
         return next((p for p in self.polars if id(p) == key[0] and p.field_ctx is not None
                      and 0 <= key[1] < len(p.alpha)), None)
 
+    def _refresh_openfoam_field(self):
+        live = getattr(self, "of_live", None)
+        if live is not None and live.showing():
+            live.redraw()
+            return
+        if any(p.label == self.fl_polar.get() and p.method == "openfoam" and p.field_ctx
+               for p in self.polars):
+            self.plot_field()
+
     def _field_selection_changed(self, _event=None):
         self._refresh_result_selectors()
         self._clear_field_display()
+        self._refresh_openfoam_field()
 
     def _rebuild_results(self, field_choice=None, residual_choice=None, focus=None, keep_field=False):
         tab = self.nb.select()
@@ -4769,6 +5039,188 @@ class App(tk.Tk):
         ttk.Button(frame, text="Закрыть", command=win.destroy).grid(row=3, column=0, sticky="e", pady=(8, 0))
         win.bind("<Escape>", lambda _: win.destroy())
 
+    def open_openfoam_dialog(self, *, prefer_current=False):
+        if not self._fluent_mesh_change_allowed():
+            return
+        from .gui_openfoam import open_dialog
+        open_dialog(self, prefer_current=prefer_current)
+
+    def show_openfoam_result(self, path, result=None, *, keep_tab=False):
+        from .openfoam_table import as_polar
+        p = as_polar(path, result)
+        return_tab = self.nb.select() if keep_tab else self.t_table_frame
+        origin = p.notes[-1]
+        found = next((q for q in self.polars if q.method=="openfoam" and origin in q.notes), None)
+        if found is None:
+            self.add_polar(p)
+            self._autosave_snapshot(self._session_polars())
+        elif p.field_ctx is not None and found.field_ctx != p.field_ctx:
+            found.field_ctx = p.field_ctx
+            self._invalidate_field()
+            self._autosave_snapshot(self._session_polars())
+        selected = found if found is not None else p
+        self._focus_result(selected)
+        if selected.field_ctx:
+            self._refresh_result_selectors(field_choice=selected.label)
+            self.nb.select(self.t_fl.frame)
+            self.plot_field()
+            return True
+        if return_tab:
+            self.nb.select(return_tab)
+        return False
+
+    def openfoam_wall_drag_dialog(self):
+        from .openfoam_wall_drag import read_wall_drag, view_drag
+        p=self._result_for_edit()
+        if p is None or p.method!="openfoam":
+            messagebox.showinfo("Cd по элементам", "Выберите результат OpenFOAM на вкладке «Таблица».",parent=self)
+            return
+        ctx=p.field_ctx or {}
+        case=ctx.get("case_dir") or next((x.removeprefix("Проект OpenFOAM: ") for x in p.notes
+                                         if x.startswith("Проект OpenFOAM: ")),None)
+        step=ctx.get("result_step")
+        if not case:
+            messagebox.showinfo("Cd по элементам", "Не найдена папка расчёта.",parent=self)
+            return
+        try:
+            if step is None:
+                from .openfoam_bridge import read_coefficients
+                step=read_coefficients(case)[-1]["Time"]
+            value=read_wall_drag(case,step,float(p.cd[-1]))
+        except (OSError,ValueError,IndexError) as exc:
+            messagebox.showinfo("Cd по элементам",
+                f"{exc}\nДля старого результата продолжите расчёт из сохранённого поля хотя бы на одну итерацию.",parent=self)
+            return
+        view_drag(self,p.label,value)
+
+    def open_openfoam_result(self):
+        title = "Открыть результат OpenFOAM"
+        if not self._edit_results_allowed():
+            return
+        path = filedialog.askdirectory(parent=self,title="Выберите папку результата Aero2D_OF_…")
+        if path:
+            try:
+                self.show_openfoam_result(path)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                messagebox.showerror(title,str(exc),parent=self)
+
+    def import_fluent_preview(self):
+        from .fluent_import import read_fluent_mesh
+
+        if not self._fluent_mesh_change_allowed():
+            return
+        title = "Импорт сетки Fluent"
+        path = filedialog.askopenfilename(parent=self, title=title,
+                                           filetypes=[("Fluent 2D Legacy ASCII", "*.msh")])
+        if not path:
+            return
+        raw = simpledialog.askstring(
+            title, "Опорная хорда в единицах файла (например, 0,3 для хорды 0,3 м).\n"
+                   "Оставьте пустым, чтобы взять длину крупнейшего элемента по X.\n"
+                   "Оси не поворачиваются: направление набегающего потока при α=0° — +X.",
+            initialvalue="", parent=self)
+        if raw is None:
+            return
+        self.status.set("Читаю и проверяю сетку Fluent…")
+        self.update_idletasks()
+        try:
+            chord = float(raw.strip().replace(",", ".")) if raw.strip() else None
+            mesh, elements, chord = read_fluent_mesh(path, chord_in_file=chord)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.status.set("Сетка Fluent не импортирована.")
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        self._mesh_preview_request = None
+        if editor := self.__dict__.get("profile_points"):
+            editor.invalidate()
+        self._fluent_import = (mesh, elements, chord, os.path.basename(path))
+        if self.method.get() != "openfoam":
+            self.method_name.set(next(name for name, key in self.METHODS_UI if key == "rans"))
+            self._on_method()
+        self.fluent_mesh_status.set(f"Источник: Fluent · {os.path.basename(path)} · {mesh.n_cells:,} ячеек")
+        self.mesh_reset_import_button.state(["!disabled"])
+        self._show_fluent_preview()
+        messagebox.showinfo(title, f"Импортировано {mesh.n_cells:,} ячеек, элементов: {len(elements)}.\n"
+                            "Стенки — стенки Aero2D, внешние входы и выходы — дальняя граница Aero2D. "
+                            "Настройки Fluent и поля течения не импортируются.", parent=self)
+
+    def _fluent_mesh_change_allowed(self):
+        brush = self.__dict__.get("mesh_brush")
+        return not (self.__dict__.get("_rans_job_active") or self.__dict__.get("_closing")
+                    or (brush and brush.busy) or (self.worker and self.worker.is_alive()))
+
+    def _show_fluent_preview(self):
+        mesh, elements, chord, name = self._fluent_import
+        try:
+            re = self._openfoam_conditions()[2] if self.method.get() == "openfoam" else self._params()[3][0]
+        except (ValueError, IndexError):
+            re = 1e6
+        self._set_mesh(self._current_mesh_signature(), mesh, re, chord)
+        self.status.set(f"Сетка Fluent: {name}. Ячеек: {mesh.n_cells:,}. Готова к RANS.")
+
+    def clear_fluent_preview(self):
+        if self.__dict__.get("_fluent_import") and self._fluent_mesh_change_allowed():
+            self._fluent_import = None
+            self.fluent_mesh_status.set("Источник: генератор Aero2D")
+            self.mesh_reset_import_button.state(["disabled"])
+            self._clear_mesh_preview("Используется генератор Aero2D. Постройте свою сетку.")
+
+    def export_preview_fluent_mesh(self):
+        current = self.__dict__.get("_mesh")
+        saved = self.__dict__.get("_preview_diagnostics")
+        if (not current or not saved or current[1] is not saved[0]
+                or current[0] != self._current_mesh_signature()
+                or self.__dict__.get("_mesh_rejection")):
+            messagebox.showinfo("Экспорт во Fluent", "Сначала постройте рабочую сетку для текущих параметров.",
+                                parent=self)
+            return
+        self._export_fluent_mesh(saved[0], saved[1], "preview")
+
+    def export_result_fluent_mesh(self):
+        if self.nb.select() == str(self.t_res_frame):
+            p = next((q for q in self.polars if q.method == "rans" and q.label == self.res_src.get()), None)
+        else:
+            p = self._result_for_edit()
+        ctx = (p.field_ctx or {}) if p is not None and p.method == "rans" else {}
+        mesh = ctx.get("mesh")
+        if mesh is None:
+            messagebox.showinfo("Экспорт во Fluent", "Выберите расчёт RANS с сохранённой рабочей сеткой.",
+                                parent=self)
+            return
+        self._export_fluent_mesh(mesh, ctx.get("chord", p.chord_ref), "rans")
+
+    def _export_fluent_mesh(self, mesh, chord_ref, kind):
+        from .fluent_mesh import export_fluent_mesh
+
+        title = "Экспорт во Fluent"
+        raw = simpledialog.askstring(
+            title, f"Опорная хорда в координатах Aero2D: {chord_ref:.8g}.\n"
+                   "Введите её физическую длину в метрах. Координаты будут записаны в метрах.",
+            initialvalue="1.0", parent=self)
+        if raw is None:
+            return
+        try:
+            from math import isfinite
+            chord_m = float(raw.strip().replace(",", "."))
+            if not isfinite(chord_m) or chord_m <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(title, "Введите положительную длину хорды в метрах.", parent=self)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Сохранить 2D-сетку Fluent", initialfile=f"aero2d-{kind}.msh",
+            defaultextension=".msh", filetypes=[("Ansys Fluent mesh", "*.msh")])
+        if not path:
+            return
+        try:
+            export_fluent_mesh(mesh, path, chord_ref=chord_ref, chord_m=chord_m)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        messagebox.showinfo(title, f"Сохранено: {mesh.n_cells:,} ячеек, {len(mesh.nodes):,} узлов.\n"
+                                   f"Хорда: {chord_m:.8g} м.\n"
+                                   "Откройте файл в Fluent 2D: File → Read → Mesh.", parent=self)
+
     def show_preview_mesh_diagnostics(self):
         current = self.__dict__.get("_mesh")
         saved = self.__dict__.get("_preview_diagnostics")
@@ -4856,6 +5308,8 @@ class App(tk.Tk):
                 if key in opts:
                     value = "авто" if opts[key] is None else ("включено" if opts[key] else "выключено")
                     lines.append(f"{label} — {value}")
+            if opts.get("corner_fan"):
+                lines.append("Веер у выпуклых углов — включён")
             if opts.get("structured") and "structured_subdivisions" in opts:
                 lines.append(f"Делений внешнего блока — {opts['structured_subdivisions']}")
         else:
@@ -5012,7 +5466,7 @@ class App(tk.Tk):
         self._autosave()
 
     # ------------------------------------------------- сохранение расчётов (.a2d)
-    AUTOSAVE = os.path.join(os.path.expanduser("~"), "aero2d_autosave.a2d")
+    AUTOSAVE = os.path.join(os.path.expanduser("~"), "aero2d_local_ilu_autosave.a2d")
 
     def _write_session(self, path, polars, done_msg):
         """Передать снимок в очередь одного фонового писателя."""

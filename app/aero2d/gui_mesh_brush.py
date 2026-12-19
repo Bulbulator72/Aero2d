@@ -99,6 +99,8 @@ class MeshBrush:
         self._drag = self._cursor = self._background = None
         self._arrange()
         if self.active.get():
+            if editor := self.app.__dict__.get("profile_points"):
+                editor.exit()
             self.app.status.set("Проведите левой кнопкой мыши по сетке. Кисть делит только внешние "
                                 "треугольники. Для крупного плана выберите «След закрылка».")
         elif self.strokes:

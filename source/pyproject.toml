@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aero2d"
+version = "0.1.0"
+description = "Расчёт аэродинамических характеристик двумерных профилей: панели, вязкий метод, Эйлер и RANS на JAX"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10", "matplotlib>=3.7", "jax>=0.4.30"]
+
+[project.optional-dependencies]
+gpu = ["jax[cuda12]>=0.4.30"]
+test = ["pytest>=7"]
+rans = ["gmsh>=4.11"]
+wing3d = ["cadquery-ocp==7.8.1.1.post1", "gmsh==4.15.0"]
+
+[tool.setuptools]
+packages = ["aero2d"]
+
+[tool.setuptools.package-data]
+aero2d = ["data/halfwing/*/*", "data/airfoils/*.dat", "data/native/*", "openfoam_plugins/*.dll"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

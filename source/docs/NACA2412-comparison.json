@@ -1,0 +1,125 @@
+{
+  "alpha": 6.0,
+  "model": "sa",
+  "max_iter": 300,
+  "criteria": {
+    "orders": 4.5,
+    "hold": 20,
+    "cl_tol": 0.0002,
+    "cd_tol": 2e-05,
+    "stall_ok": false
+  },
+  "re": 1000000.0,
+  "mach": 0.15,
+  "source": "многоэлементный, RANS-SA, Re=1e+06, M=0.15",
+  "body": null,
+  "refinement": {
+    "old_cells": 23696,
+    "new_cells": 23702,
+    "selected": 3,
+    "refined": 3,
+    "added": 6,
+    "quality_min": 0.5234195870867994,
+    "min_angle": 26.95526318067393,
+    "volume_ratio_max": 3.308257239952959,
+    "nonortho_max": 24.952663075137767,
+    "conservation_error": 9.431275526416805e-14
+  },
+  "reason": "",
+  "iteration": 14,
+  "detected": 7,
+  "outer": 5,
+  "cfl": {
+    "cfl_mode": "grow",
+    "cfl_start": 5.0,
+    "cfl_limit": 1000000.0,
+    "cfl_growth": 1.25
+  },
+  "shared_seconds": 16.599226826998347,
+  "split_cfl": 72.75957614183426,
+  "transfer_seconds": 0.4350853240030119,
+  "baseline": {
+    "cells": 23696,
+    "cl": 1.6388352839192677,
+    "cd": 0.06773035240988472,
+    "attempts": 79,
+    "outcome": "converged",
+    "seconds": 82.23573335199762,
+    "convergence_seconds": 82.23573335199762,
+    "residual": 2.9434575226723877e-07,
+    "separation": {
+      "status": "separated",
+      "body": 1,
+      "start": 0.11747503118228295,
+      "end": 0.9257456324811663,
+      "length": 0.8082706012988833,
+      "length_arc": 0.8136932074472911,
+      "reattached": true,
+      "total_length": 0.8434029290943084,
+      "zones": [
+        {
+          "start": 0.08182101558431937,
+          "end": 0.11695334337974439,
+          "length": 0.03513232779542502,
+          "length_arc": 0.035971732363498654,
+          "reattached": true
+        },
+        {
+          "start": 0.11747503118228295,
+          "end": 0.9257456324811663,
+          "length": 0.8082706012988833,
+          "length_arc": 0.8136932074472911,
+          "reattached": true
+        }
+      ],
+      "reason": "",
+      "chord": 0.2803961634755752,
+      "unresolved_count": 0
+    },
+    "from_geometry_seconds": 127.1903061119956,
+    "from_geometry_convergence_seconds": 127.1903061119956
+  },
+  "adapted": {
+    "cells": 23702,
+    "cl": 1.6393500411466424,
+    "cd": 0.06768115455908705,
+    "attempts": 206,
+    "outcome": "converged",
+    "seconds": 219.90654243600147,
+    "convergence_seconds": 219.90654243600147,
+    "residual": 2.8237654895738114e-05,
+    "separation": {
+      "status": "separated",
+      "body": 1,
+      "start": 0.11733785385578899,
+      "end": 0.9257541559678995,
+      "length": 0.8084163021121105,
+      "length_arc": 0.8138396208059044,
+      "reattached": true,
+      "total_length": 0.8435158523259142,
+      "zones": [
+        {
+          "start": 0.08196483089065518,
+          "end": 0.11706438110445888,
+          "length": 0.035099550213803704,
+          "length_arc": 0.03593207169614143,
+          "reattached": true
+        },
+        {
+          "start": 0.11733785385578899,
+          "end": 0.9257541559678995,
+          "length": 0.8084163021121105,
+          "length_arc": 0.8138396208059044,
+          "reattached": true
+        }
+      ],
+      "reason": "",
+      "chord": 0.2803961634755752,
+      "unresolved_count": 0
+    },
+    "from_geometry_seconds": 264.86111519599945,
+    "from_geometry_convergence_seconds": 264.86111519599945
+  },
+  "mesh_seconds": 1.4113195039972197,
+  "seed_seconds": 43.54325325600075
+}

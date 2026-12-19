@@ -1,0 +1,15 @@
+FoamFile
+{
+ version 2.0;
+ format ascii;
+ class volScalarField;
+ object omega;
+}
+dimensions [0 0 -1 0 0 0 0];
+internalField uniform 15;
+boundaryField
+{
+ wing { type omegaWallFunction; value uniform 15; }
+ farfield { type inletOutlet; inletValue uniform 15; value uniform 15; }
+ symmetryRoot { type symmetryPlane; }
+}

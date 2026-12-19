@@ -1,0 +1,86 @@
+name: Aero2D checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Run paired public RANS points and the URANS check
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  JAX_PLATFORMS: cpu
+  PYTHONUTF8: "1"
+
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xauth libglu1-mesa
+      - run: python -m pip install .[test,rans] jax==0.7.2 numpy==2.3.5 scipy==1.17.0 matplotlib==3.10.8 gmsh==4.15.0
+      - run: xvfb-run -a python -m benchmarks.audit_suite
+      - run: python -m pytest -q tests/test_rans.py::test_unsteady_and_gif
+
+  windows:
+    runs-on: windows-latest
+    env:
+      AERO2D_REQUIRE_NATIVE: "1"
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Assemble offline kit from the tagged runtime, then check first and second launch
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'Aero2D.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'Проверка Aero2D'
+          python packaging/windows/build.py "$env:RUNNER_TEMP/wheels" "$zip" --fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir
+          1..2 | ForEach-Object {
+            & "$dir/Aero2D.bat" --check
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & "$dir/app/env/Scripts/python.exe" -I -B -X utf8 benchmarks/check_recovery.py --app "$dir/app"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$dir/app/env/Scripts/python.exe" -I -B -X utf8 benchmarks/check_sarc_mesh.py --app "$dir/app"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  public:
+    if: inputs.release || startsWith(github.ref, 'refs/tags/v')
+    needs: [quick, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        case: [tmr, nlf, nlr, gaw30, gaw40, hinge]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update && sudo apt-get install -y libglu1-mesa
+      - run: python -m pip install .[rans] jax==0.7.2 numpy==2.3.5 scipy==1.17.0 matplotlib==3.10.8 gmsh==4.15.0
+      - run: python -m benchmarks.audit_suite --release results --cases ${{ matrix.case }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rans-${{ matrix.case }}
+          path: results/
+          retention-days: 7

@@ -776,6 +776,9 @@ def run_rans(af, alphas, mach: float, re: float, callback=None, max_iter: int = 
                                           if tm == "sa-rc" else "") + tr_txt +
                  f"Сетка gmsh: {mesh.n_cells} ячеек. Re = {re:.3g}, M = {mach:g}.",
                  "Проверка: NACA 0012 (NASA TMR) и GA(W)-1 + закрылок Фаулера (CR-2443) — в README."]
+        if solver_opts.get("initialization") == "potential":
+            notes.append("Старт без готового поля: потенциальная инициализация скорости. "
+                         "Досчёт продолжает сохранённое поле.")
         if m_note:
             notes.append(m_note)
         if inlet is not None and (inlet["explicit"] or not inlet["sustaining"]):

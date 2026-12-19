@@ -1,0 +1,15 @@
+FoamFile { version 2.0; format ascii; class dictionary; object blockMeshDict; }
+scale 1;
+vertices
+(
+ (-5 -5 0) (9 -5 0) (9 5 0) (-5 5 0)
+ (-5 -5 5) (9 -5 5) (9 5 5) (-5 5 5)
+);
+blocks ( hex (0 1 2 3 4 5 6 7) (42 30 16) simpleGrading (1 1 1) );
+edges ();
+boundary
+(
+ symmetryRoot { type symmetryPlane; faces ((0 3 2 1)); }
+ farfield { type patch; faces ((0 1 5 4) (1 2 6 5) (2 3 7 6) (3 0 4 7) (4 5 6 7)); }
+);
+mergePatchPairs ();

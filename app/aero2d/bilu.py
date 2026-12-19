@@ -10,6 +10,21 @@ from __future__ import annotations
 import numpy as np
 
 
+MAX_NATIVE_ILU_THREADS = 32
+
+
+def native_ilu_thread_choices(available):
+    """Offer useful steps and the exact detected logical CPU count, up to 32."""
+    cap = min(MAX_NATIVE_ILU_THREADS, max(1, int(available)))
+    return tuple(sorted({t for t in (1, 2, 4, 8, 12, 16, 24, 32, cap) if t <= cap}))
+
+
+def validate_native_ilu_threads(threads):
+    if type(threads) is not int or not 1 <= threads <= MAX_NATIVE_ILU_THREADS:
+        raise ValueError(f"Нативный ILU: число потоков от 1 до {MAX_NATIVE_ILU_THREADS}.")
+    return threads
+
+
 class BlockILU0:
     def __init__(self, n, rows, cols, k=5, perm=None, fill=0, _pattern_only=False):
         """Структура: n блочных строк, ненулевые блоки (rows[e], cols[e]) —
@@ -182,12 +197,15 @@ class NativeBlockILU(BlockILU0):
     """FP64-факторизация и треугольное решение прямо по блокам CSR."""
     native = True
 
-    def __init__(self, n, rows, cols, k=5, perm=None, fill=0):
-        from ._native_cpu import get_native
-        self._kernels = get_native()
+    def __init__(self, n, rows, cols, k=5, perm=None, fill=0, threads=1):
+        from ._native_cpu import get_native, get_parallel_native
+        threads = validate_native_ilu_threads(threads)
+        self._kernels = get_parallel_native() if threads > 1 else get_native()
         if self._kernels is None or not 1 <= k <= 7:
             raise RuntimeError("native CPU ILU is unavailable")
         super().__init__(n, rows, cols, k, perm, fill, _pattern_only=True)
+        self.threads = threads
+        self.parallel_schedule = self._kernels.prepare_parallel(self, threads) if threads > 1 else None
 
     def factor(self, blocks):
         self.B, self.invU = self._kernels.factor(self, blocks)

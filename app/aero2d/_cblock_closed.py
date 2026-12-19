@@ -184,7 +184,7 @@ def _stats(nodes,quads):
     return dict(min_quality=float(sine.min()),min_angle=float(angle.min()),folds=int(np.any(cross<=0,axis=1).sum()))
 
 
-def _graded_fan_wall(P,h0,smin,fan_turn):
+def _graded_fan_wall(P,h0,smin,fan_turn,*,first_width=2.):
     """Refine the original polygon near acute corners without moving any vertex."""
     delta=np.roll(P,-1,axis=0)-P
     ds=np.linalg.norm(delta,axis=1)
@@ -196,7 +196,7 @@ def _graded_fan_wall(P,h0,smin,fan_turn):
     def size(a):
         distance=np.abs(locations-(a%total))
         distance=np.minimum(distance,total-distance)
-        return min(smin,2.*h0+.18*float(distance.min()))
+        return min(smin,first_width*h0+.18*float(distance.min()))
     points=[];coords=[]
     for i in range(len(P)):
         intervals=[(0.,1.)]
@@ -318,7 +318,7 @@ def _tri_stats(nodes,triangles):
 
 
 def closed_block(x,y,h0,ratio,t,smin,obstacles=(),quality_min=.30,fan_turn=120.,fan_step=30.,robust=False,
-                 *,layer_count=0):
+                 *,layer_count=0,fan_first_width=2.):
     """Preserve a finite trailing wall and its first normal cell height.
 
     Outer thickness may shrink to fit a cove; h0 and the wall never move.
@@ -337,7 +337,7 @@ def closed_block(x,y,h0,ratio,t,smin,obstacles=(),quality_min=.30,fan_turn=120.,
     if not abs(area) > 0 or _segments_cross(original):
         raise ValueError('closed wall contour has zero area or self-intersects')
     coarse=(_refine_linear_graded(original,smin) if robust else _refine_linear(original,smin))
-    P,parameter,coarse_parameter=_graded_fan_wall(coarse,h0,smin,fan_turn);m=len(P)
+    P,parameter,coarse_parameter=_graded_fan_wall(coarse,h0,smin,fan_turn,first_width=fan_first_width);m=len(P)
     firstrow,base,first,last,sectors=_first_ring(P,h0,fan_turn,fan_step)
     e=len(firstrow)
     n=layer_count or max(2,int(np.ceil(np.log1p(t*(ratio-1)/h0)/np.log(ratio))))

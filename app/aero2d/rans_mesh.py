@@ -101,6 +101,7 @@ class MeshOptions:
     upper_refine_height: float = 0.0  # полоса вдоль нормалей к верхним сторонам элементов 2+, доли хорды
     upper_refine_size: float = 0.003  # целевой шаг внешних ячеек в полосе, доли хорды
     layer_count: int = 0          # 0 — подобрать по толщине; иначе толщина следует из y⁺, числа рядов и ratio
+    corner_fan: bool = False     # опциональный веер на резких выпуклых углах гибридного С-блока
 
 
 def validate_wall_layer_count(count, *, all_quad=False, structured=False, structured_subdivisions=2):
@@ -162,7 +163,7 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                wake_h1_growth=None, all_quad=False, _corner_repair=False,
                structured=False, structured_subdivisions=2, _capture_layers=False, icem=False, ogrid=False,
                ogrid_wake=False, cgrid_reference=False, wake_half_width=0.0,
-               upper_refine_height=0.0, upper_refine_size=0.003, layer_count=0):
+               upper_refine_height=0.0, upper_refine_size=0.003, layer_count=0, corner_fan=False):
     """elements — список Airfoil (обход: ЗК → верх → носок → низ → ЗК), в общей
     системе координат; Re — по хорде chord. Первый шаг у стенки — по оценке
     y⁺ = yplus для турбулентной пластины (Cf ≈ 0,026 Re^(−1/7)).
@@ -180,6 +181,8 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
     расчёт не сходился; с ростом 1,15 — 1,086–1,089 (эталон 1,0909) за ~52 итерации.
     На сетках y⁺ ≤ 0,5 рост, наоборот, мешает (не сходится и за 1500 итераций), а без
     него они сходятся: Cl 1,0895 (0,5) и 1,0911 (0,25). Проверка 2026-11-06."""
+    if corner_fan and (not cblock or all_quad or structured or icem or ogrid or ogrid_wake or cgrid_reference):
+        raise ValueError("Веер у выпуклых углов доступен только для гибридного С-блока.")
     layer_count = validate_wall_layer_count(layer_count, all_quad=all_quad)
     if layer_count:
         if bl_thickness not in (None, 0.0):
@@ -320,7 +323,7 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                                   wake_h1_growth=(1.15 if yplus >= 0.99 else 0.0) if wake_h1_growth is None
                                   else wake_h1_growth, corner_repair=_corner_repair,
                                   capture_layers=_capture_layers, wake_band=band, upper_zone=upper_zone,
-                                  layer_count=layer_count)
+                                  layer_count=layer_count, corner_fan=corner_fan)
             if layer_count:
                 m.wall_layer_target_thickness = target_thickness
             m.generator = "С-блок у каждого элемента + треугольники"
@@ -328,8 +331,16 @@ def build_mesh(elements, chord=1.0, re=1e6, yplus=1.0, ratio=1.2, bl_thickness=N
                 m.generator += f"; замкнутый слой у тупых кромок/выемок: {len(m.closed_wall_blocks)}"
             if getattr(m, "closed_wall_fallbacks", None):
                 m.generator += f"; прежний С-блок сохранён у элементов: {len(m.closed_wall_fallbacks)}"
+            if corner_fan:
+                from .mesh_check import validate_rans_mesh
+                validate_rans_mesh(m)
+                count = sum(m.corner_fan_counts)
+                m.generator += (f"; угловых вееров: {count}" if count else
+                                "; углов для веера не найдено, сетка без изменения")
             return m
         except Exception as e:                         # noqa: BLE001 — запасной вариант ниже
+            if corner_fan:
+                raise ValueError(f"С-блок с угловым веером не построился. Обычный режим не подменён. {e}") from e
             if layer_count:
                 raise ValueError(f"С-блок с заданным числом рядов не построился. {e}") from e
             fallback = str(e) or type(e).__name__
