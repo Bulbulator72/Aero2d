@@ -9,7 +9,7 @@ dimensions [0 1 -1 0 0 0 0];
 internalField uniform (0.9975640502598242 0.0697564737441253 0);
 boundaryField
 {
- wing { type fixedValue; value uniform (0 0 0); }
+ wing { type noSlip; }
  farfield { type freestream; freestreamValue uniform (0.9975640502598242 0.0697564737441253 0); value uniform (0.9975640502598242 0.0697564737441253 0); }
  symmetryRoot { type symmetryPlane; }
 }

@@ -42,7 +42,7 @@ def bounds(shape):
 def measure(shape, volume=False):
     props = GProp_GProps()
     fn = BRepGProp.VolumeProperties_s if volume else BRepGProp.SurfaceProperties_s
-    fn(shape, props)
+    fn(shape, props, 1.e-7)
     return props.Mass()
 
 
@@ -66,7 +66,7 @@ def load(path):
     if len(names) != 1 or not names <= {"millimetre", "metre", "centimetre", "inch"}:
         raise ValueError(f"Неизвестные или смешанные единицы STEP {names}")
     reader.SetSystemLengthUnit(1000.)  # one working unit = 1000 mm
-    if not reader.TransferRoots():
+    if reader.NbRootsForTransfer() < 1 or reader.TransferRoots() != reader.NbRootsForTransfer():
         raise ValueError("Нет читаемой геометрии STEP")
     shape = reader.OneShape()
     bodies = (*parts(shape, TopAbs_SOLID), *parts(shape, TopAbs_SHELL, TopAbs_SOLID))
@@ -160,3 +160,42 @@ def write_brep(shape, path):
     from OCP.BRepTools import BRepTools
     if not BRepTools.Write_s(solid(shape), str(path)):
         raise ValueError("Не удалось записать BREP")
+
+
+def preview(shape, index):
+    """Sample the exact planar face in its own local XY coordinates for Tk."""
+    from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.gp import gp_Vec
+    from OCP.TopAbs import TopAbs_REVERSED, TopAbs_WIRE
+    face = patch(shape, index)
+    plane = BRepAdaptor_Surface(face).Plane()
+    axes = [gp_Vec(axis.Direction()) for axis in (plane.XAxis(), plane.YAxis())]
+    edges = BRepTools_WireExplorer(TopoDS.Wire_s(next(parts(face, TopAbs_WIRE))))
+    points = []
+    while edges.More():
+        edge = edges.Current()
+        curve = BRepAdaptor_Curve(edge)
+        a,b = curve.FirstParameter(), curve.LastParameter()
+        if edge.Orientation() == TopAbs_REVERSED:
+            a,b = b,a
+        for i in range(64):
+            v = gp_Vec(plane.Location(), curve.Value(a+(b-a)*i/64))
+            points.append(tuple(v.Dot(axis) for axis in axes))
+        edges.Next()
+    return points, measure(face), bounds(face)
+
+
+def diagnose(shape):
+    count, loops = boundaries(shape)
+    box = bounds(shape)
+    size = " × ".join(f"{box[i+3]-box[i]:.6g}" for i in range(3))
+    try:
+        solid(shape)
+        status = "Замкнутое тело. Допуск к сетке есть."
+        ready = True
+    except ValueError as exc:
+        status = str(exc)
+        ready = False
+    return (f"X × Y × Z = {size} м · открытых кромок {count} · контуров {len(loops)}\n{status}",
+            len(loops), ready)

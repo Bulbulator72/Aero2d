@@ -79,3 +79,45 @@ def test_open_file(tmp_path):
     body, = cad.load(path).bodies
     assert cad.boundaries(body)[0] == 4
     cad.solid(cad.sew(body, 1e-5, 0))
+
+
+def test_tip_preview_and_gate(tmp_path):
+    from aero2d import wing_foam
+    source = ROOT/"wing_open.step"
+    data = source.read_bytes()
+    s, = cad.load(source).bodies
+    assert cad.boundaries(s)[0] == 2
+    with pytest.raises(ValueError):
+        wing_foam.build(s,tmp_path)
+    assert not list(tmp_path.iterdir())
+    points,area,box = cad.preview(s,0)
+    assert points and .08 < area < .1 and abs(box[2]-2)<1e-5
+    with pytest.raises(ValueError):
+        cad.patch(s,1)
+    fixed = cad.sew(s,1.e-5,0)
+    out = tmp_path/"restored.step"
+    cad.export(fixed,out,source)
+    body, = cad.load(out).bodies
+    np.testing.assert_allclose(cad.bounds(cad.solid(body)),cad.bounds(s),atol=2.e-6)
+    assert source.read_bytes() == data
+
+
+def test_nonplanar_loop():
+    builder = BRep_Builder()
+    shape = TopoDS_Shell()
+    builder.MakeShell(shape)
+    box = BRepPrimAPI_MakeBox(1.,1.,1.).Shape()
+    for face in cad.parts(box,cad.TopAbs_FACE):
+        x,y,z,*_ = cad.bounds(face)
+        if x < .5 and z < .5:
+            builder.Add(shape,face)
+    assert len(cad.boundaries(shape)[1]) == 1
+    with pytest.raises(ValueError):
+        cad.patch(shape,0)
+
+
+def test_invalid_step(tmp_path):
+    p = tmp_path/"bad.stp"
+    p.write_text("invalid")
+    with pytest.raises(ValueError):
+        cad.load(p)

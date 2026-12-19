@@ -382,6 +382,8 @@ class App(tk.Tk):
         rm.add_command(label="y⁺ по полю RANS…", command=self.show_wall_yplus)
         rm.add_command(label="Диагностика сетки расчёта…", command=self.show_result_mesh_diagnostics)
         rm.add_command(label="OpenFOAM: один угол…", command=self.open_openfoam_dialog)
+        from .gui_wing import WingWindow
+        rm.add_command(label="3D — OpenFOAM (эксперимент)", command=lambda: WingWindow(self))
         rm.add_command(label="Открыть результат OpenFOAM…", command=self.open_openfoam_result)
         rm.add_command(label="Импорт сетки Fluent…", command=self.import_fluent_preview)
         rm.add_command(label="Экспорт сетки расчёта во Fluent…", command=self.export_result_fluent_mesh)
