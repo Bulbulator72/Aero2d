@@ -18,29 +18,67 @@ def colors(q):
 
 
 class Volume:
-    """Keep element quality attached to its original tetrahedron across cuts."""
+    """Keep element quality attached to its original volume cell across cuts."""
     def __init__(self, path):
         from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
         from vtkmodules.vtkCommonCore import vtkPoints
-        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA, VTK_WEDGE
 
         with np.load(path) as data:
             self.points, self.cells = data["points"], data["cells"]
             self.wall = self.points[data["wall"]]
+            self.prisms = data["prisms"] if "prisms" in data else np.empty((0,6),int)
+            self.heights = data["heights"] if "heights" in data else np.empty(0)
             self.q, self.volumes = data["quality"], data["volumes"]
         if (not np.isfinite(self.q).all() or not np.isfinite(self.volumes).all()
-                or self.volumes.min() <= 0 or len(self.q) != len(self.cells)):
-            raise ValueError("Неверные данные тетраэдров")
-        self.worst = self.points[self.cells[self.q.argmin()]].mean(axis=0)
+                or self.volumes.min() <= 0 or len(self.q) != len(self.volumes)
+                or len(self.q) != len(self.cells)+len(self.prisms)
+                or len(self.prisms) != len(self.heights)*len(self.wall)):
+            raise ValueError("Неверные данные объёмной сетки")
+        k = self.q.argmin()
+        self.worst_prism = k >= len(self.cells)
+        cell = self.prisms[k-len(self.cells)] if self.worst_prism else self.cells[k]
+        self.worst = self.points[cell].mean(axis=0)
+        if len(self.prisms):
+            a,b,c = self.wall.transpose(1,0,2)
+            normals = np.cross(b-a,c-a)
+            top = self.points[self.prisms[:len(self.wall),3:]]
+            self.first = (normals*(top-self.wall).mean(axis=1)).sum(axis=1)/np.linalg.norm(normals,axis=1)
+            if not np.all(self.first>0):
+                raise ValueError("Неверное направление призм у стенки")
         self.span = self.wall[:,:,2].max()
         self.grid = vtkUnstructuredGrid()
         points = vtkPoints()
         points.SetData(numpy_to_vtk(self.points, deep=True))
         self.grid.SetPoints(points)
         cells = vtkCellArray()
-        cells.SetData(4, numpy_to_vtkIdTypeArray(self.cells.ravel().astype(np.int64), deep=True))
-        self.grid.SetCells(VTK_TETRA, cells)
+        counts = [len(self.cells),len(self.prisms)]
+        sizes = np.repeat([4,6],counts)
+        offsets = np.r_[0,np.cumsum(sizes)].astype(np.int64)
+        ids = np.concatenate((self.cells.ravel(),self.prisms.ravel())).astype(np.int64)
+        cells.SetData(numpy_to_vtkIdTypeArray(offsets,deep=True),numpy_to_vtkIdTypeArray(ids,deep=True))
+        types = np.repeat([VTK_TETRA,VTK_WEDGE],counts).astype(np.uint8)
+        self.grid.SetCells(numpy_to_vtk(types, deep=True), cells)
         self.grid.GetCellData().SetScalars(numpy_to_vtk(self.q, deep=True))
+
+    def layer_focus(self,z):
+        """Intersect the actual upper skin at mid-chord, including swept sections."""
+        tri = self.wall
+        a,b = tri.reshape(-1,3), np.roll(tri,-1,axis=1).reshape(-1,3)
+        hit = (a[:,2]>z) != (b[:,2]>z)
+        if not hit.any():
+            return None
+        a,b = a[hit],b[hit]
+        xy = a[:,:2]+(b-a)[:,:2]*((z-a[:,2])/(b[:,2]-a[:,2]))[:,None]
+        # Two edge crossings per triangle, including coincident vertex hits.
+        u,v = xy[::2],xy[1::2]
+        x = .5*(xy[:,0].min()+xy[:,0].max())
+        hit = (u[:,0]>x) != (v[:,0]>x)
+        if not hit.any():
+            return None
+        u,v = u[hit],v[hit]
+        y = u[:,1]+(v[:,1]-u[:,1])*(x-u[:,0])/(v[:,0]-u[:,0])
+        return np.array([x,y.max()+.5*self.heights[-1],z])
 
     def section(self, z):
         from vtkmodules.vtkCommonDataModel import vtkPlane
@@ -64,8 +102,10 @@ class Volume:
         offsets = vtk_to_numpy(faces.GetOffsetsArray())
         quality = vtk_to_numpy(result.GetCellData().GetScalars())
         groups = []
-        for n in (3,4):
+        for n in (3,4,5):
             ids = np.flatnonzero(np.diff(offsets)==n)
+            if n==5 and not len(ids):
+                continue
             vertices = indices[offsets[ids,None] + np.arange(n)]
             groups.append((points[vertices], quality[ids]))
         return groups
@@ -89,7 +129,7 @@ class View(tk.Canvas):
         self.yaw, self.pitch = 122, 29
         self.z = 0.
         self.cut = []
-        self.marker = None
+        self.anchor = self.marker = None
         self.bind("<Configure>", self.schedule)
         for n in (1,2,3):
             self.bind(f"<ButtonPress-{n}>",self.start)
@@ -116,7 +156,7 @@ class View(tk.Canvas):
         self.schedule()
 
     def wheel(self,e):
-        zoom = np.clip(self.zoom * (1.2 if e.num==4 or e.delta>0 else 1/1.2),.02,120)
+        zoom = np.clip(self.zoom * (1.2 if e.num==4 or e.delta>0 else 1/1.2),.02,3000)
         mouse = np.array([e.x,e.y])-self.center()
         self.pan = mouse+(self.pan-mouse)*zoom/self.zoom
         self.zoom = zoom
@@ -129,7 +169,7 @@ class View(tk.Canvas):
         self.zoom = 1.
         self.pan[:] = 0
         self.whole = whole and self.mode == SLICE
-        self.marker = None
+        self.anchor = self.marker = None
         self.schedule()
 
     def show(self,mode):
@@ -153,7 +193,7 @@ class View(tk.Canvas):
     def slice_at(self,z):
         self.z = z
         self.cut = self.mesh.section(z)
-        self.marker = None
+        self.anchor = self.marker = None
         self.show(SLICE)
 
     def schedule(self,event=None):
@@ -182,7 +222,9 @@ class View(tk.Canvas):
         xy = ref @ R[:,:2]
         mid = (xy.min(0)+xy.max(0))/2
         scale = np.min([w*.86,h*.76]/np.maximum(np.ptp(xy,axis=0),1e-10))*self.zoom
-        if self.marker is not None:
+        if self.anchor is not None:
+            mid = self.anchor @ R[:,:2]
+        elif self.marker is not None:
             mid = self.marker @ R[:,:2]
         center = self.center()+self.pan
         image = Image.new("RGB",(2*w,2*h),BG)

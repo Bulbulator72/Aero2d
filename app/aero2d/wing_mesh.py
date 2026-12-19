@@ -3,7 +3,7 @@ import sys
 import math
 
 
-def generate(near, far, margin=4., downstream=8., transition=3.):
+def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first=.0008, growth=1.2):
     import numpy as np
     import gmsh as g
     g.initialize([], readConfigFiles=False)
@@ -17,6 +17,14 @@ def generate(near, far, margin=4., downstream=8., transition=3.):
         occ.synchronize()
         x,y,z,X,Y,Z = m.getBoundingBox(*wing)
         c = X-x
+        if layers:
+            if __package__:
+                from .wing_layers import levels, hybrid
+            else:
+                from wing_layers import levels, hybrid
+            heights = levels(layers,first,growth)
+            if heights[-1] >= c*min(margin,downstream):
+                raise ValueError("Толщина призм превышает отступ до внешней границы")
         eps = 1.e-6
         if abs(z)>eps or Z <= eps or c <= eps:
             raise ValueError("Корень должен лежать на Z=0, размах вдоль +Z")
@@ -60,14 +68,23 @@ def generate(near, far, margin=4., downstream=8., transition=3.):
         types, tags, conn = m.mesh.getElements(3)
         if list(types)!=[4] or not len(tags[0]) or not (m.mesh.getElementQualities(tags[0],"minDetJac")>0).all():
             raise ValueError("Нужны линейные тетраэдры с положительным объёмом")
-        g.write("air.msh")
+
         # Save the actual volume connectivity, not a second display mesh.
         ids, coords, _ = m.mesh.getNodes()
         order = np.argsort(ids)
         ordered = ids[order]
         def index(values):
             return np.searchsorted(ordered, values).astype(np.int32)
-        wall = np.concatenate([m.mesh.getElementsByType(2, t)[1] for t in groups["wing"]])
+        def triangles(name):
+            return np.vstack([m.mesh.getElementsByType(2,t)[1].reshape(-1,3)
+                              for t in groups[name]])
+        wall = triangles("wing")
+        if layers:
+            hybrid(g, coords.reshape(-1,3)[order],index(conn[0]).reshape(-1,4),
+                   index(wall),index(triangles("symmetryRoot")),index(triangles("farfield")),
+                   heights)
+            return
+        g.write("air.msh")
         np.savez("preview.npz", points=coords.reshape(-1,3)[order],
                  wall=index(wall).reshape(-1,3), cells=index(conn[0]).reshape(-1,4),
                  quality=m.mesh.getElementQualities(tags[0], "minSICN"),

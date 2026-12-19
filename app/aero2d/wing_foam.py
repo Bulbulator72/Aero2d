@@ -31,17 +31,26 @@ def invoke(case, app, profile, extra=()):
         cmd, env = bridge.mingw_invocation(profile, app, extra=extra)
     else:
         cmd, env = bridge.command(case, app, bashrc=str(profile), extra=extra), None
-    return execute(case, app, cmd, env)
+    suffix = ".full" if "-allGeometry" in extra else ".yPlus" if "-postProcess" in extra else ""
+    return execute(case, app, cmd, env, suffix)
 
 
-def execute(case, app, cmd, env=None):
-    path = case/("log."+app)
+def execute(case, app, cmd, env=None, suffix=""):
+    path = case/("log."+app+suffix)
     with path.open("wb") as stream:
         result = subprocess.run(cmd, cwd=case, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                 timeout=1800, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
     log = path.read_text(encoding="utf-8", errors="replace")
     if result.returncode or (app != "gmsh" and not re.search(r"OPENFOAM=2312\b|Version:\s+2312\b",log)):
-        hint = "Установите зависимости wing3d (gmsh)" if app == "gmsh" else "Проверьте путь OpenFOAM v2312"
+        hint = "Проверьте путь OpenFOAM v2312"
+        if app == "gmsh":
+            hint = "Проверьте установку Gmsh"
+            for line in reversed(log.splitlines()):
+                if line.startswith("ValueError:"):
+                    hint = line.split(":",1)[1].strip()
+                    break
+        elif "OPENFOAM=2312" in log:
+            hint = "Ошибка выполнения, см. журнал"
         raise ValueError(f"{app} — {hint}. {path}\n{log[-1000:]}")
     return log
 
@@ -76,20 +85,59 @@ def validate(log):
     volume = re.search(r"Min volume\s*=\s*([^\s]+)", log)
     cells = re.search(r"\bcells:\s+(\d+)", log)
     tets = re.search(r"tetrahedra:\s+(\d+)", log)
-    if not cells or not tets or not int(cells[1]) or cells[1] != tets[1]:
-        raise ValueError("Ожидается объёмная сетка из тетраэдров")
+    match = re.search(r"\bprisms:\s+(\d+)", log)
+    prisms = int(match[1]) if match else 0
+    if not cells or not tets or not int(tets[1]) or int(cells[1]) != int(tets[1])+prisms:
+        raise ValueError("Ожидаются тетраэдры с возможным слоем призм")
     if ("Mesh OK." not in log or "Failed " in log or not re.search(r"Number of regions:\s+1\b", log)
             or not volume or not 0 < float(volume[1].rstrip(".")) < math.inf):
         raise ValueError("Нужен успешный checkMesh, одна область и положительные объёмы. См. log.checkMesh")
+    return int(tets[1]), prisms
+
+
+def small_determinants(log):
+    m = re.search(r"Cells with small determinant .*number of cells:\s*(\d+)",log)
+    return int(m[1]) if m else 0
+
+
+def interpolation_weight(log):
+    m = re.search(r"Face interpolation weight\s*:\s*minimum:\s*([0-9.eE+-]+)",log)
+    if not m or not 0 <= float(m[1]) <= 1:
+        raise ValueError("Нет корректного веса интерполяции в log.checkMesh.full")
+    return float(m[1])
+
+
+def validate_layers(log):
+    # The optional full check flags high aspect ratio prisms even on planar walls.
+    # Report that criterion separately. Every other failure blocks the solve.
+    weight = interpolation_weight(log)
+    if "Faces with small interpolation weight" in log or weight < .05:
+        raise ValueError(f"Малый вес интерполяции {weight:.4g}. Проверьте переход от призм к тетраэдрам. "
+                         "Увеличьте число рядов или уменьшите шаг у крыла.")
+    if small_determinants(log) and re.search(r"Failed 1 mesh checks?\.", log):
+        return
+    if "Mesh OK." not in log or "Failed " in log:
+        raise ValueError("Не пройдена расширенная проверка. См. log.checkMesh.full")
 
 
 def check(case, profile):
     counts = patches(case)
-    validate(invoke(case, "checkMesh", profile))
+    tets, prisms = validate(invoke(case, "checkMesh", profile))
+    import numpy as np
+    with np.load(case/"preview.npz") as data:
+        rows = len(data["heights"]) if "heights" in data else 0
+        if (len(data["cells"]) != tets or len(data["wall"]) != counts["wing"]
+                or rows*counts["wing"] != prisms or (len(data["prisms"]) if "prisms" in data else 0) != prisms):
+            raise ValueError("Число ячеек или граней крыла после импорта отличается от сетки Gmsh")
+    if prisms:
+        validate_layers(invoke(case, "checkMesh", profile, ("-allGeometry",)))
     return counts
 
 
-def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transition=3., report=print):
+def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transition=3., report=print,
+             *, layers=0, first=.0008, growth=1.2):
+    from .wing_layers import levels
+    levels(layers, first, growth)
     from .wing_cad import solid, write_brep
     body = solid(shape)
     if not 0 < near <= far < math.inf:
@@ -103,7 +151,8 @@ def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transiti
     shutil.copytree(TEMPLATE, case, dirs_exist_ok=True)
     write_brep(body, case/"wing.brep")
     report("Gmsh")
-    execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), *map(str, (near, far, margin, downstream, transition))])
+    args = (near, far, margin, downstream, transition, layers, first, growth)
+    execute(case, "gmsh", [sys.executable, str(Path(__file__).with_name("wing_mesh.py")), *map(str,args)])
     return case
 
 
@@ -114,7 +163,10 @@ def convert(case, profile="", report=print):
         report(str(check(case, profile)))
         return case
     report("gmshToFoam")
-    invoke(case, "gmshToFoam", profile, ("air.msh",))
+    import numpy as np
+    with np.load(case/"preview.npz") as data:
+        args = ("-keepOrientation","air.msh") if "prisms" in data else ("air.msh",)
+    invoke(case, "gmshToFoam", profile, args)
     patches(case, True)
     report(str(check(case, profile)))
     return case
@@ -132,6 +184,16 @@ def verify_field(path, count, components):
     values = m[2].replace("(", " ").replace(")", " ").split()
     if len(values) != components*count or not all(math.isfinite(float(x)) for x in values):
         raise ValueError(f"Повреждено поле {path}")
+
+
+def wall_yplus(log):
+    m = re.search(r"patch wing y\+\s*:\s*min = ([^,]+), max = ([^,]+), average = (\S+)", log)
+    if not m:
+        raise ValueError("Нет статистики y+ стенки wing")
+    low, high, mean = map(float,m.groups())
+    if not 0 <= low <= mean <= high < math.inf:
+        raise ValueError("Некорректная статистика y+ стенки wing")
+    return f"y⁺ крыла   {low:.3g}–{high:.3g}   ·   среднее {mean:.3g}"
 
 
 def solve(case, profile="", angle=4., chord=1., area=2., report=print):
@@ -160,4 +222,11 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print):
         verify_field(case/"40"/key,count,n)
     (case/"wing.foam").touch()
     report(f"40 итераций · Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g}\n{case/'wing.foam'}")
+    if (case/"log.checkMesh.full").exists():
+        try:
+            stats = invoke(case,"simpleFoam",profile,("-postProcess","-func","yPlus","-latestTime"))
+            row["yPlus"] = wall_yplus(stats)
+            report(row["yPlus"])
+        except (ValueError,OSError,subprocess.TimeoutExpired) as exc:
+            report(f"Не удалось получить y⁺ · {exc}")
     return row
