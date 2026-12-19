@@ -183,9 +183,13 @@ class WingWindow(tk.Toplevel):
         self.domain.pack(side="right",padx=2)
         self.strip = tk.Frame(main,bg=PANEL,padx=10)
         label(self.strip,"Z, % полуразмаха").pack(side="left")
-        self.slider = tk.Scale(self.strip,orient="horizontal",command=self.slide,bg=PANEL,fg=TEXT,
+        # Scale commands may arrive after an idle callback on Windows. A variable
+        # trace is synchronous so a rounded slider value cannot replace an exact cut.
+        self.station = tk.DoubleVar(self,50)
+        self.slider = tk.Scale(self.strip,orient="horizontal",variable=self.station,bg=PANEL,fg=TEXT,
                                troughcolor=FIELD,highlightthickness=0,from_=.1,to=99.9,resolution=.1)
         self.slider.pack(side="left",fill="x",expand=True)
+        self.station.trace_add("write",lambda *_: self.slide(self.station.get()))
         self.log = ScrolledText(main,width=50,height=9,wrap="word",state="disabled",
                                 bg="#0f1b28",fg=TEXT,relief="flat",font=("Consolas",10))
         bottom = tk.Frame(main,bg=PANEL,padx=8,pady=5)
@@ -256,8 +260,7 @@ class WingWindow(tk.Toplevel):
         if mode==SLICE:
             self.strip.pack(before=self.view,fill="x")
             if not self.view.cut:
-                self.slider.set(50)
-                self.slide(50)
+                self.station.set(50)
             self.tip.configure(text="Перетаскивание — сдвиг   ·   Колесо — масштаб   ·   SICN ближе к 1 — лучше")
         else:
             self.strip.pack_forget()
@@ -280,7 +283,7 @@ class WingWindow(tk.Toplevel):
         p = mesh.worst
         self.slider.configure(to=max(float(self.slider["to"]),100*p[2]/mesh.span+.1))
         self.slider.set(100*p[2]/mesh.span)
-        self.after_idle(lambda:self.focus_worst(mesh))
+        self.focus_worst(mesh)
 
     def focus_worst(self,mesh):
         if self.view.mesh is mesh and self.view.mode==SLICE:
