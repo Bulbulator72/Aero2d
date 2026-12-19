@@ -18,7 +18,7 @@ gmres_timing gmres_timing_gui gui_mesh_brush highlift_hinge hinge_output hinge_p
 mesh_brush mesh_check mesh_sections native_cpu native_ilu_gui rans_accepted_steps
 rans_checkpoint_delivery rans_extend rans_final_diagnostics rans_hinge rans_mesh_session
 rans_mesh_session_gui rans_outcomes rans_positive_step rans_session_updates rans_timing
-residual_window sarc_mesh_diagnostics separation wall_distance wall_yplus
+residual_window sarc_mesh_diagnostics separation wall_distance wall_yplus wing_layers
 """.split()
 
 

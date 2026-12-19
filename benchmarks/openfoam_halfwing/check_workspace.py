@@ -44,6 +44,9 @@ def check(app_dir):
                 assert win.view.mode==WALL and win.case is None
                 assert len(win.view.mesh.q)>0 and "SICN" in win.quality["text"]
                 win.view.draw()
+                mesh = win.view.mesh
+                assert len(mesh.prisms) == 10*len(mesh.wall) > 0
+                print("Prisms",len(mesh.prisms),"tets",len(mesh.cells),"first",mesh.first.min(),mesh.first.max(),flush=True)
                 visited.append("Gmsh")
                 win.switch(SLICE)
                 win.view.draw()
@@ -57,7 +60,11 @@ def check(app_dir):
                 win.slider.set(45)
                 assert win.view.marker is None and abs(win.view.z-.45*win.view.mesh.span)<1.e-9
                 visited.append("VTK")
-                win.values["far"].set("2")
+                win.focus_layer()
+                win.view.draw()
+                assert win.view.anchor is not None and win.view.zoom>1
+                win.values["layers"].set("0")
+                assert "Только тетраэдры" in win.thickness["text"]
                 assert win.view.mesh is None and win.view.mode == MODEL
                 win.close()
                 root.update_idletasks()

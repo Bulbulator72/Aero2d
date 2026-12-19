@@ -11,6 +11,7 @@ from tkinter.scrolledtext import ScrolledText
 
 import numpy as np
 from . import wing_foam as foam
+from .wing_layers import levels
 from .wing_view import View, Volume, MODEL, WALL, SLICE, TEXT, MUTED
 
 BASE, PANEL, FIELD, ACCENT = "#0b1725","#18293b","#23394e","#63d9c6"
@@ -138,14 +139,22 @@ class WingWindow(tk.Toplevel):
         entry(grid,"У поверхности, м","near","0.06")
         entry(grid,"Вдали от крыла, м","far","1")
         entry(grid,"Конец перехода, дальних шагов","transition","3")
+        heading(grid,"Призматический слой")
+        entry(grid,"Число рядов  (0 — отключить)","layers","10")
+        entry(grid,"Первый ряд, мм","first","0.8")
+        entry(grid,"Рост высоты рядов","growth","1.2")
+        self.thickness = note(grid,"")
+        self.update_layer()
         heading(grid,"Расчётная область")
         entry(grid,"Спереди и по бокам, ΔX","margin","4")
         entry(grid,"За крылом, ΔX","downstream","8")
-        note(grid,"ΔX — длина модели вдоль X. Линейные тетраэдры без пристеночных призм.")
+        note(grid,"ΔX — длина модели вдоль X.")
         button(row(grid),"Построить сетку…",self.build,lambda:self.ready,True)
-        heading(grid,"Качество тетраэдров")
+        heading(grid,"Качество сетки")
         self.quality = note(grid,"После построения здесь появятся показатели Gmsh и проверки OpenFOAM.")
-        button(row(grid),"Показать худшую по SICN",self.worst,lambda:self.view.mesh is not None)
+        line = row(grid)
+        button(line,"К слою",self.focus_layer,lambda:self.view.mesh is not None and len(self.view.mesh.heights)>0)
+        button(line,"Худшая по SICN",self.worst,lambda:self.view.mesh is not None)
         button(row(grid),"Проверка и расчёт  →",lambda:self.tab(2),lambda:self.folder is not None)
         heading(solver,"Условия расчёта")
         entry(solver,"Угол атаки, °","angle","4")
@@ -203,6 +212,9 @@ class WingWindow(tk.Toplevel):
         self.view.pack(fill="both",expand=True)
         for key in ("near","far","margin","downstream","transition"):
             self.values[key].trace_add("write",self.invalidate)
+        for key in ("layers","first","growth"):
+            self.values[key].trace_add("write",self.update_layer)
+            self.values[key].trace_add("write",self.invalidate)
         self.values["profile"].trace_add("write",self.reset_check)
         for key in ("angle","chord","area"):
             self.values[key].trace_add("write",lambda *_:self.result.configure(text=""))
@@ -247,6 +259,23 @@ class WingWindow(tk.Toplevel):
         self.check_text.configure(text="Проверьте сетку в OpenFOAM." if self.folder else "Сначала постройте сетку.")
         self.refresh()
 
+    def layer_args(self):
+        count = self.number("layers")
+        if not count:
+            return dict(layers=0)
+        return dict(layers=count, first=self.number("first")/1000, growth=self.number("growth"))
+
+    def update_layer(self,*_):
+        try:
+            args = self.layer_args()
+            if not args["layers"]:
+                self.thickness.configure(text="Только тетраэдры",fg=MUTED)
+                return
+            h = levels(args["layers"],args["first"],args["growth"])*1000
+            self.thickness.configure(text=f"Толщина {h[-1]:.4g} мм  ·  последний ряд {np.diff(h,prepend=0)[-1]:.4g} мм",fg=ACCENT)
+        except ValueError:
+            self.thickness.configure(text="Рядов 0–80, высота > 0, рост 1–1,5",fg="#ffb28e")
+
     def invalidate(self,*_):
         self.folder = None
         self.view.mesh = None
@@ -273,9 +302,23 @@ class WingWindow(tk.Toplevel):
 
     def slide(self,value):
         if self.view.mesh is not None and self.strip.winfo_manager():
-            if self.view.marker is not None:
+            if self.view.marker is not None or self.view.anchor is not None:
                 self.view.fit()
             self.view.slice_at(float(value)*self.view.mesh.span/100)
+
+    def focus_layer(self):
+        self.switch(SLICE)
+        mesh = self.view.mesh
+        if not 0 < self.view.z < mesh.span:
+            self.station.set(50)
+        focus = mesh.layer_focus(self.view.z)
+        if focus is None:
+            self.write("В этом сечении нет верхней поверхности. Измените Z.")
+            return
+        self.view.fit()
+        self.view.anchor = focus
+        self.view.zoom = np.clip(np.ptp(mesh.wall[:,:,0])/(5*mesh.heights[-1]),1,2000)
+        self.write(f"Рядов призм   {len(mesh.heights)}   ·   SICN у вытянутых ячеек ниже")
 
     def worst(self):
         self.switch(SLICE)
@@ -290,7 +333,7 @@ class WingWindow(tk.Toplevel):
             self.view.slice_at(mesh.worst[2])
             self.view.fit()
             self.view.marker = mesh.worst
-            self.view.zoom = 5.
+            self.view.zoom = 25. if mesh.worst_prism else 5.
             self.write(f"Худшая ячейка   ·   SICN {mesh.q.min():.4f}   ·   XYZ " +
                        "  ".join(f"{n:.5g}" for n in mesh.worst))
 
@@ -460,22 +503,28 @@ class WingWindow(tk.Toplevel):
     def mesh(self,root):
         self.invalidate()
         try:
+            layers = self.layer_args()
             sizes = [self.number(k) for k in ("near","far","margin","downstream","transition")]
         except ValueError:
             self.write("Ошибка · введите числовые параметры сетки")
             return
 
         def generate():
-            case = foam.generate(self.shape,root,*sizes,report=self.report)
+            case = foam.generate(self.shape,root,*sizes,report=self.report,**layers)
             return case, Volume(case/"preview.npz")
 
         def ready(result):
             self.folder, self.view.mesh = result
             mesh = self.view.mesh
             self.slider.configure(to=round(100*mesh.points[:,2].max()/mesh.span,1)-.1)
-            self.metrics = (f"Тетраэдров   {len(mesh.q):,}     Узлов   {len(mesh.points):,}\n"
-                            f"SICN   мин. {mesh.q.min():.3f}     сред. {mesh.q.mean():.3f}\n"
-                            f"Мин. объём   {mesh.volumes.min():.4g} м³").replace(",", " ")
+            n = len(mesh.cells)
+            lines = [f"Ячеек {len(mesh.q):,}   ·   узлов {len(mesh.points):,}",
+                     f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
+            if len(mesh.prisms):
+                lines += [f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
+                          f"Первый ряд по нормали, мм\nмин. {mesh.first.min()*1000:.3g}   ·   медиана {np.median(mesh.first)*1000:.3g}   ·   макс. {mesh.first.max()*1000:.3g}"]
+            lines += [f"Мин. объём   {mesh.volumes.min():.4g} м³"]
+            self.metrics = "\n".join(lines).replace(",", " ")
             self.quality.configure(text=self.metrics)
             self.write(self.metrics)
             self.switch(WALL)
@@ -506,13 +555,23 @@ class WingWindow(tk.Toplevel):
                 summary = ("checkMesh   ✓   1 область воздуха\nНеортогональность, макс.   "
                            +metric(r"non-orthogonality Max:\s+([0-9.eE+-]+)")+"°\nПерекос, макс.   "
                            +metric(r"Max skewness = ([0-9.eE+-]+)"))
+                details = folder/"log.checkMesh.full"
+                if details.exists():
+                    extra = details.read_text(errors="replace")
+                    summary += f"\nМин. вес интерполяции   {foam.interpolation_weight(extra):.4g}"
+                    bad = foam.small_determinants(extra)
+                    if bad:
+                        summary += f"\n⚠ Малый детерминант   {bad} ячеек"
+                        self.write(f"Расширенная проверка · {bad} ячеек с детерминантом ниже 0,001. См. {details}")
                 self.write(log[-950:])
-                self.write("Сетка прошла checkMesh   ·   Расчёт доступен")
+                self.write("Базовый checkMesh пройден   ·   "+("Есть замечания" if "⚠" in summary else "Расчёт доступен"))
             else:
-                summary = "Нет допуска checkMesh. См. журнал.\nПуть к OpenFOAM на вкладке «Расчёт»."
+                summary = "Нет допуска checkMesh. См. журнал.\n"+log.splitlines()[0][:130]
                 self.write("Ошибка · "+log)
             self.quality.configure(text=self.metrics+"\n"+summary)
             self.check_text.configure(text=summary)
+            if self.panels[1].winfo_manager():
+                self.after_idle(lambda:self.scroller.yview_moveto(1))
         self.run(verify,finish)
 
     def solve(self):
@@ -524,7 +583,8 @@ class WingWindow(tk.Toplevel):
         profile = self.values["profile"].get()
         case,self.case = self.case,None
         def done(row):
-            self.result.configure(text=f"Cl = {row['Cl']:.6g}   Cd = {row['Cd']:.6g}")
+            self.result.configure(text=f"Cl = {row['Cl']:.6g}   Cd = {row['Cd']:.6g}" +
+                                       ("\n"+row["yPlus"] if "yPlus" in row else ""))
             path = case/"log.simpleFoam"
             self.write(str(path)+"\n"+path.read_text(errors="replace")[-2100:])
             self.write(f"Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g} · ParaView — {case/'wing.foam'}")

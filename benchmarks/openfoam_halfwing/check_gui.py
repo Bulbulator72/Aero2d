@@ -43,9 +43,15 @@ def check(root):
             wait()
             case = win.case
             assert case
+            assert len(win.view.mesh.prisms) == 10*len(win.view.mesh.wall) > 0
+            assert (case/"log.checkMesh.full").exists()
+            win.focus_layer()
+            win.view.draw()
+            assert win.view.anchor is not None
             win.solve()
             wait()
             assert (case/"wing.foam").exists()
+            assert "y⁺ крыла" in win.result["text"]
             assert "Cl =" in win.log.get("1.0","end")
             return case
         finally:
