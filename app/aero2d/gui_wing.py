@@ -156,6 +156,9 @@ class WingWindow(tk.Toplevel):
         self.generator = tk.Frame(grid,bg=PANEL)
         self.generator.pack(fill="x")
         grid = self.generator
+        heading(grid,"C-блок 3D · эксперимент")
+        button(row(grid),"Пример NACA 0012 · построить…",self.demo_cblock)
+        note(grid,"Отдельный пример без STEP. Хорда 1 м, полуразмах 2 м. Настройки ниже относятся к генератору STEP.")
         self.grid_inputs = len(self.inputs)
         heading(grid,"Размеры ячеек")
         entry(grid,"У поверхности, м","near","0.06")
@@ -456,7 +459,7 @@ class WingWindow(tk.Toplevel):
         mesh = self.view.mesh
         values = mesh.metrics[mesh.metric]
         i = values.argmin() if LIMITS[mesh.metric][0]>=0 else values.argmax()
-        mesh.worst,mesh.worst_prism = mesh.centers[i],i>=len(mesh.cells)
+        mesh.worst,mesh.worst_prism = mesh.centers[i],i>=len(mesh.cells) and not mesh.swept
         p = mesh.worst
         self.slider.configure(to=max(float(self.slider["to"]),100*p[2]/mesh.span+.1))
         self.slider.set(100*p[2]/mesh.span)
@@ -631,6 +634,24 @@ class WingWindow(tk.Toplevel):
         if name:
             self.run(lambda: self.cad.export(self.shape,name,self.doc.source),lambda _: self.write(name))
 
+    def demo_cblock(self):
+        root = filedialog.askdirectory(parent=self,title="Новый кейс C-блока · латиница без пробелов")
+        if not root:
+            return
+        def build_demo():
+            from .wing_cblock import demo
+            case = demo(root)
+            return case, Volume(case/"preview.npz")
+        def ready(result):
+            self.values["chord"].set("1")
+            self.values["area"].set("2")
+            self.grid_ready(result,Path("NACA0012"))
+            self.source.configure(text="C-блок · NACA 0012 · 8 рядов · первый 2 мм")
+            self.switch(SYM)
+            self.view.anchor = np.array([1.,0.,0.])
+            self.view.zoom = 3.
+        self.run(build_demo,ready)
+
     def build(self):
         root = filedialog.askdirectory(parent=self,title="Папка кейсов OpenFOAM · латиница без пробелов")
         if root:
@@ -673,7 +694,10 @@ class WingWindow(tk.Toplevel):
         n = len(mesh.cells)
         lines = [f"Ячеек {len(mesh.q):,}   ·   узлов {len(mesh.points):,}",
                  f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
-        if len(mesh.prisms):
+        if mesh.swept:
+            lines[1] = f"Гексаэдров {n:,}   ·   призм {len(mesh.prisms):,}"
+            lines.append("Сечение постоянно до законцовки. Экспорт для Gmsh, без обратного импорта в Aero2D.")
+        elif len(mesh.prisms):
             lines += [f"Стык Vmax/Vmin   медиана {np.median(mesh.jump):.3g}   макс. {mesh.jump.max():.3g}",
                       f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",
                       f"Первый ряд по нормали, мм\nмин. {mesh.first.min()*1000:.3g}   ·   медиана {np.median(mesh.first)*1000:.3g}   ·   макс. {mesh.first.max()*1000:.3g}"]

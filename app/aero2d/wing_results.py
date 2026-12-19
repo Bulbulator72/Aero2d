@@ -89,6 +89,12 @@ class Results:
         wing = get_block(get_block(output,"boundary"),"wing")
         if wing.GetNumberOfCells()!=counts["wing"]:
             raise ValueError("Не совпадает число граней крыла")
+        if not np.all(np.diff(vtk_to_numpy(wing.GetPolys().GetOffsetsArray()))==3):
+            from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+            triangles = vtkTriangleFilter()
+            triangles.SetInputData(wing)
+            triangles.Update()
+            wing = triangles.GetOutput()
         poly = wing.GetPolys()
         if not np.all(np.diff(vtk_to_numpy(poly.GetOffsetsArray()))==3):
             raise ValueError("Поддерживается треугольная поверхность полукрыла Aero2D")
