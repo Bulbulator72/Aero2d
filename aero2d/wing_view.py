@@ -57,7 +57,8 @@ class Volume:
             if not np.all(self.first>0):
                 raise ValueError("Неверное направление призм у стенки")
         self.span = self.wall[:,:,2].max()
-        self.mid_x,self.mid_y = ((self.wall.min((0,1))+self.wall.max((0,1)))/2)[:2]
+        end = self.wall[self.wall[:,:,2]==self.span]
+        self.mid_x,self.mid_y = ((end.min(0)+end.max(0))/2)[:2]
         from .wing_quality import measure
         measure(self)
         self.grid = vtkUnstructuredGrid()

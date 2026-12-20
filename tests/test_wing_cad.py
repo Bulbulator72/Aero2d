@@ -142,3 +142,19 @@ def test_reject_taper_and_open_wing():
         cad.straight_section(BRepPrimAPI_MakeCone(1.,.5,2.).Shape())
     with pytest.raises(ValueError):
         cad.straight_section(cad.load(ROOT/"wing_open.step").bodies[0])
+
+
+def test_reject_bent_middle_despite_matching_end_profiles():
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    from OCP.TopAbs import TopAbs_WIRE
+    wing = cad.load(ROOT/"wing_mm.step").bodies[0]
+    root = next(f for f in cad.parts(wing,cad.TopAbs_FACE) if cad.bounds(f)[5]<1.e-6)
+    wire = next(cad.parts(root,TopAbs_WIRE))
+    loft = BRepOffsetAPI_ThruSections(True,True)
+    for dx,z in [(0.,0.),(.45,1.),(.55,2.)]:
+        tr = gp_Trsf()
+        tr.SetTranslation(gp_Vec(dx,0.,z))
+        loft.AddWire(cad.TopoDS.Wire_s(cad.BRepBuilderAPI_Transform(wire,tr,True).Shape()))
+    loft.Build()
+    with pytest.raises(ValueError):
+        cad.planform_section(loft.Shape())
