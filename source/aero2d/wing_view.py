@@ -142,9 +142,9 @@ def cut_plane(grid,z,scalar=None,*,along_x=False):
     data = result.GetCellData()
     quality = vtk_to_numpy(data.GetArray(scalar) if scalar else data.GetScalars())
     groups = []
-    for n in (3,4,5):
+    for n in range(3,max(5,int(np.diff(offsets).max()))+1):
         ids = np.flatnonzero(np.diff(offsets)==n)
-        if n==5 and not len(ids):
+        if n>=5 and not len(ids):
             continue
         vertices = indices[offsets[ids,None] + np.arange(n)]
         groups.append((points[vertices], quality[ids]))

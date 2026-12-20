@@ -213,3 +213,53 @@ def test_relaxed_tip_grid(tmp_path):
         assert mesh["points"][:,2].max()==6
     if os.getenv("WING_FOAM"):
         fo.convert(case,os.environ["WING_FOAM"])
+
+
+def test_span_grading_preserves_wall_rows_and_end_planes():
+    from types import SimpleNamespace
+    z = cb.planes(2.,4.,24,.098,compact=True,relax_tip=True)
+    widths = cb.graded_intervals(2.,24,.002,.7)
+    assert np.isclose(widths.sum(),2.) and widths.min()>0
+    assert widths[-1]<widths.max() and widths[0]<widths.max()
+    assert cb.graded_intervals(2.,12,.0001,.7) is None
+    z[1:24] = np.cumsum(widths[::-1])[:-1]
+    xy = np.column_stack((np.linspace(.5,5.5,31),np.zeros(31)))
+    edges = np.column_stack((np.arange(30),np.arange(1,31)))
+    mesh = SimpleNamespace(nodes=xy,face_nodes=edges)
+    points = np.column_stack((np.tile(xy,(len(z),1)),np.repeat(z,len(xy))))
+    before = points.copy()
+    cb.ease_outer_planes(points,z,24,.65,mesh)
+    np.testing.assert_array_equal(points[:,:2],before[:,:2])
+    levels = points[:,2].reshape(len(z),-1)
+    np.testing.assert_array_equal(levels[[0,24,-1]],before[:,2].reshape(len(z),-1)[[0,24,-1]])
+    np.testing.assert_array_equal(levels[:,:4],np.tile(z[:,None],(1,4)))
+    dz = np.diff(levels,axis=0)
+    np.testing.assert_allclose(dz[24:32,0],.002*1.3**np.arange(8))
+    assert dz.min()>0 and dz[24,-1]>dz[24,0]
+    ratio = dz[:,1:]/dz[:,:-1]
+    assert max(ratio.max(),1/ratio.min())<=1.480001
+
+
+def test_span_grading_on_twisted_wing(tmp_path):
+    for package in ("gmsh","vtkmodules","OCP"):
+        pytest.importorskip(package)
+    from pathlib import Path
+    from aero2d import wing_cad as cad, wing_determinants as det
+    from aero2d.wing_view import Volume
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_twisted.step"
+    geo = cad.planform_section(cad.load(step).bodies[0])
+    case = cb.generate(tmp_path,geometry=geo,grade_span=True)
+    mesh = Volume(case/"preview.npz")
+    with np.load(case/"cblock.npz") as data:
+        assert data["grade_span"] and data["relax_tip"]
+        assert len(data["z"])==len(cb.planes(geo[3]/geo[2],4.,24,.14*geo[4],relax_tip=True))
+    assert mesh.volumes.min()>0 and mesh.metrics["Determinant 3×3"].min()>.3
+    assert mesh.metrics["Non-orthogonality, °"].max()<60
+    assert mesh.span==pytest.approx(geo[3])
+    cap = mesh.prisms[np.all(mesh.points[mesh.prisms[:,:3],2]==mesh.span,axis=1)]
+    assert len(cap)>0
+    np.testing.assert_allclose(mesh.points[cap[:,3:],2]-mesh.span,.002*geo[2])
+    if os.getenv("WING_FOAM"):
+        fo.convert(case,os.environ["WING_FOAM"])
+        mask,marked,total = det.load(case,mesh,os.environ["WING_FOAM"],print)
+        assert marked.sum()==mask.sum() and total.sum()==len(mesh.q)
