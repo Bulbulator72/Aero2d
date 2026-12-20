@@ -256,8 +256,12 @@ def test_span_grading_on_twisted_wing(tmp_path):
     assert mesh.volumes.min()>0 and mesh.metrics["Determinant 3×3"].min()>.3
     assert mesh.metrics["Non-orthogonality, °"].max()<60
     assert mesh.span==pytest.approx(geo[3])
-    cap = mesh.prisms[np.all(mesh.points[mesh.prisms[:,:3],2]==mesh.span,axis=1)]
-    assert len(cap)>0
+    # The Z=span plane also contains the entire exterior annulus.
+    # Require one matching prism for every triangle on the physical tip.
+    wall = mesh.skin_ids[np.all(mesh.wall[:,:,2]==mesh.span,axis=1)]
+    cap = mesh.prisms[np.isin(mesh.prisms[:,:3],wall).all(axis=1)]
+    assert len(cap)==len(wall)>0
+    assert {tuple(sorted(face)) for face in wall}=={tuple(sorted(face)) for face in cap[:,:3]}
     np.testing.assert_allclose(mesh.points[cap[:,3:],2]-mesh.span,.002*geo[2])
     if os.getenv("WING_FOAM"):
         fo.convert(case,os.environ["WING_FOAM"])
