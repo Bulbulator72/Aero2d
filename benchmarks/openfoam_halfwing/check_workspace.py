@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 import sys
 import tempfile
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -41,7 +42,10 @@ def check(app_dir):
                 visited.append("STEP")
                 win.view.draw()
                 win.values["profile"].set("missing-OpenFOAM")
-                win.mesh(work)
+                with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work) as pick:
+                    win.build()
+                    pick.assert_called_once()
+                assert win.case_root==Path(work).resolve()
             elif n==1:
                 assert win.view.mode==WALL and win.case is None
                 assert len(win.view.mesh.q)>0 and "SICN" in win.quality["text"]
@@ -68,7 +72,8 @@ def check(app_dir):
                 win.original = win.view.mesh
                 win.refinement(True)
                 assert win.view.mesh is None
-                win.mesh(work)
+                with patch("aero2d.gui_wing.filedialog.askdirectory",side_effect=AssertionError):
+                    win.build()
             elif n==3:
                 mesh = win.view.mesh
                 assert mesh is not None,win.log.get("1.0","end")[-900:]
@@ -94,8 +99,7 @@ def check(app_dir):
                 win.load(ROOT/"benchmarks/openfoam_halfwing/wing_twisted.step")
             elif n==4:
                 assert win.ready
-                from unittest.mock import patch
-                with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work):
+                with patch("aero2d.gui_wing.filedialog.askdirectory",side_effect=AssertionError):
                     win.values["cb_rows"].set("10")
                     win.values["cb_first"].set("0,15")
                     win.values["cb_growth"].set("1.2")
@@ -121,7 +125,19 @@ def check(app_dir):
                 win.view.draw()
                 assert win.view.cut
                 print("C-block STEP OK",len(mesh.cells),len(mesh.prisms),flush=True)
-                win.invalidate()
+                assert win.case is None and win.folder.parent==Path(work).resolve()
+                # No OpenFOAM in this job. Simulate a passed check for the button regression.
+                win.case = win.folder
+                win.refresh()
+                solve = next(b for b,_,_ in win.buttons if b["text"]=="Рассчитать")
+                assert solve["state"]=="normal" and win.generator.winfo_manager()
+                win.cb_buttons[0].invoke()
+                assert win.case is win.folder is None and solve["state"]=="disabled"
+                assert "перестройте сетку" in win.check_text["text"]
+                reopened = WingWindow(root)
+                assert reopened.case_root==Path(work).resolve()
+                reopened.destroy()
+                print("Case folder and stale mesh guard OK",flush=True)
                 win.show_results(win.demo_file)
             else:
                 result, = [w for w in win.winfo_children() if isinstance(w,ResultsWindow)]
