@@ -52,3 +52,22 @@ def test_tip_spacing(count):
 def test_bad_count(count):
     with pytest.raises(ValueError):
         cb.planes(2,4,count)
+
+
+def test_blunt_step(tmp_path):
+    pytest.importorskip("OCP")
+    pytest.importorskip("gmsh")
+    pytest.importorskip("vtkmodules")
+    from aero2d import wing_cad as cad
+    from aero2d.wing_view import Volume
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_mm.step"
+    geo = cad.straight_section(cad.load(path).bodies[0])
+    case = cb.generate(tmp_path,geometry=geo)
+    mesh = Volume(case/"preview.npz")
+    edge = mesh.wall[abs(mesh.wall[:,:,0]-1)<1.e-6]
+    np.testing.assert_allclose([edge[:,1].min(),edge[:,1].max()],[-.01,.01],atol=1.e-6)
+    x,y,z = mesh.centers[:len(mesh.cells)].T
+    assert ((x>1.01)&(x<1.05)&(abs(y)<.008)&(z<2)).any()
+    if os.getenv("WING_FOAM"):
+        fo.convert(case,os.environ["WING_FOAM"])

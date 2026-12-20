@@ -3,18 +3,19 @@ from pathlib import Path
 import numpy as np
 
 
-def section():
+def section(contour=None):
     from .cblock import build_cblock_mesh
-    from .geometry import naca4
-    return build_cblock_mesh([naca4("0012",60)],1.,.002,1.3,.047,5.,1.,
-                             [],.035,.035,.42,flow_alpha=0.,layer_count=8)
+    from .geometry import Airfoil, naca4
+    profile = naca4("0012",60) if contour is None else Airfoil(*contour.T)
+    return build_cblock_mesh([profile],1.,.002,1.3,.047,5.,1.,
+                             [],.035,.035,.42,flow_alpha=0.,layer_count=8,blunt_step=.004)
 
 
-def tip(g, mesh):
+def tip(g, mesh, size=.014):
     """Mesh the exposed flat tip with exactly the same boundary nodes."""
     g.model.add("tip")
     # Transfinite boundary edges alone do not control the first interior triangles.
-    g.option.setNumber("Mesh.MeshSizeMax",.014)
+    g.option.setNumber("Mesh.MeshSizeMax",size)
     geo = g.model.geo
     wall = mesh.face_nodes[mesh.face_tag==1]
     ids = np.unique(wall)
@@ -50,7 +51,7 @@ def _expand(distance, first, count, limit):
     return widths(hi)
 
 
-def planes(span, clearance, count):
+def planes(span, clearance, count, outer_limit=None):
     from .wing_layers import levels
     if not (np.isfinite([span,clearance]).all() and span>0 and clearance>0
             and isinstance(count,int) and 12<=count<=40):
@@ -63,7 +64,12 @@ def planes(span, clearance, count):
     if remaining<last:
         raise ValueError("Недостаточный отступ за законцовкой")
     n = int(np.ceil(np.log1p(.32*remaining/last)/np.log(1.32)))
-    tail = _expand(remaining,last,n,clearance)
+    limit = clearance if outer_limit is None else outer_limit
+    if not last<=limit<=clearance:
+        raise ValueError("Недопустимый внешний шаг")
+    while np.minimum(last*1.32**np.arange(n),limit).sum()<remaining:
+        n += 1
+    tail = _expand(remaining,last,n,limit)
     # A coarse span grid may need a slightly larger step just inside the tip.
     start = max(h[0],span*.5/(1.5**count-1)*1.001)
     limit = span*.34 if count<18 else 2.4*span/count
@@ -103,19 +109,23 @@ def sweep(mesh, extra, cap, z, count):
     return np.vstack(points),elements
 
 
-def generate(parent, count=24):
+def generate(parent, count=24, geometry=None):
     import gmsh as g
     import tempfile
     import shutil
     from .wing_foam import TEMPLATE
-    mesh = section()
-    z = planes(2.,4.,count)
+    contour,origin,chord,span = geometry if geometry is not None else (None,np.zeros(2),1.,2.)
+    mesh = section(contour)
+    z = planes(span/chord,4.,count,.32 if geometry is not None else None)
     g.initialize([],readConfigFiles=False)
     try:
         g.option.setNumber("General.Terminal",0)
         g.option.setNumber("General.NumThreads",1)
-        extra,cap = tip(g,mesh)
+        extra,cap = tip(g,mesh,.012 if geometry is not None else .014)
         points,blocks = sweep(mesh,extra,cap,z,count)
+        points *= chord
+        points[:,:2] += origin
+        z *= chord
         g.clear()
         g.model.add("wing")
         m = g.model.mesh
@@ -155,18 +165,34 @@ def generate(parent, count=24):
         g.finalize()
 
 
-def demo(parent, count=24):
+def demo(parent, count=24, geometry=None):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
     root = Path(parent).resolve()
     if not str(root).isascii() or any(c.isspace() for c in str(root)):
         raise ValueError("Для OpenFOAM выберите путь латиницей без пробелов")
+    import tempfile
     code = ("import sys; sys.path.insert(0,sys.argv[1]); "
-            "from aero2d.wing_cblock import generate; print(generate(sys.argv[2],int(sys.argv[3])))")
-    result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
-                             str(Path(__file__).resolve().parents[1]),str(root),str(count)],
-                            capture_output=True,encoding="utf8",errors="replace",timeout=180)
+            "from aero2d.wing_cblock import worker; worker()")
+    with tempfile.TemporaryDirectory() as work:
+        source = ""
+        if geometry is not None:
+            source = str(Path(work)/"section.npz")
+            contour,origin,chord,span = geometry
+            np.savez(source,contour=contour,origin=origin,chord=chord,span=span)
+        result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
+                                 str(Path(__file__).resolve().parents[1]),str(root),str(count),source],
+                                capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
     return Path(result.stdout.strip().splitlines()[-1])
+
+
+def worker():
+    import sys
+    geometry = None
+    if sys.argv[4]:
+        with np.load(sys.argv[4]) as data:
+            geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"])
+    print(generate(sys.argv[2],int(sys.argv[3]),geometry))

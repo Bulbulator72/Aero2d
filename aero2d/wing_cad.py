@@ -225,3 +225,72 @@ def surface(shape):
         ids = np.array([tri.Triangle(i+1).Get() for i in range(tri.NbTriangles())]) - 1
         faces.append(points[ids[:, ::-1] if f.Orientation() == TopAbs_REVERSED else ids])
     return np.concatenate(faces)
+
+
+def straight_section(shape):
+    """Check that the selected solid equals its root swept along Z. SI units."""
+    import numpy as np
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.BRepTools import BRepTools_WireExplorer
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.TopAbs import TopAbs_WIRE, TopAbs_REVERSED
+    from OCP.gp import gp_Vec
+    body = solid(shape)
+    x,y,z,X,Y,Z = bounds(body)
+    chord = X-x
+    tol = max(1.e-7,chord*1.e-6)
+    if chord<=tol or abs(z)>tol or Z<=tol:
+        raise ValueError("Нужен корень на Z = 0 и размах вдоль +Z")
+    roots = [f for f in parts(body,TopAbs_FACE) if abs(bounds(f)[5])<=tol]
+    wires = list(parts(roots[0],TopAbs_WIRE)) if len(roots)==1 else []
+    if len(wires)!=1:
+        raise ValueError("Нужна одна корневая грань без отверстий")
+    swept = BRepPrimAPI_MakePrism(roots[0],gp_Vec(0,0,Z)).Shape()
+    overlap = BRepAlgoAPI_Common(body,swept)
+    v = measure(body,True)
+    if (not overlap.IsDone() or abs(abs(measure(swept,True))-v)>1.e-6*v
+            or abs(abs(measure(overlap.Shape(),True))-v)>1.e-6*v):
+        raise ValueError("C-блок требует прямое крыло постоянного сечения с плоским торцом")
+    walk = BRepTools_WireExplorer(TopoDS.Wire_s(wires[0]))
+    pts = []
+    while walk.More():
+        edge = walk.Current()
+        curve = BRepAdaptor_Curve(edge)
+        lo,hi = curve.FirstParameter(),curve.LastParameter()
+        if edge.Orientation()==TopAbs_REVERSED:
+            lo,hi = hi,lo
+        for t in np.linspace(lo,hi,1024,endpoint=False):
+            point = curve.Value(t)
+            pts.append((point.X(),point.Y()))
+        walk.Next()
+    xy = np.array(pts)
+    # Split the contour into two single-valued surfaces at the nose and TE.
+    xy = np.roll(xy,-xy[:,0].argmin(),axis=0)
+    xy = (xy-[x,0])/chord
+    sides = []
+    for side in (xy,np.vstack((xy[0],xy[:0:-1]))):
+        end = np.flatnonzero(side[:,0]>=1-1.e-6)
+        if not len(end):
+            raise ValueError("Не найдена задняя кромка")
+        side = side[:end[0]+1]
+        if (np.diff(side[:,0]) < -1.e-6).any():
+            raise ValueError("Нужен профиль без поднутрений с хордой вдоль X")
+        sides.append(side)
+    if sum(map(len,sides))<len(xy)+2:
+        base = xy[len(sides[0])-1:len(xy)-len(sides[1])+2]
+        if np.any(base[:,0]<1-1.e-6):
+            raise ValueError("Требуется плоский торец задней кромки")
+    u = .5*(1-np.cos(np.linspace(0,np.pi,60)))
+    a,b = [np.interp(u,*s.T) for s in sides]
+    if a[30]<b[30]:
+        a,b = b,a
+    if np.any(a[1:-1]<=b[1:-1]) or a[-1]<b[-1]-1.e-6:
+        raise ValueError("Пересечение сторон профиля")
+    # Do not silently flatten a flange, a vertical leading face or a notch.
+    area = np.sum(np.diff(u)*(a[1:]+a[:-1]-b[1:]-b[:-1])*.5)
+    if abs(area*chord**2 - measure(roots[0])) > .005*measure(roots[0]):
+        raise ValueError("Сечение недостаточно точно передаёт площадь профиля. Выберите Gmsh.")
+    center = (a[-1]+b[-1])/2
+    contour = np.column_stack((np.r_[u[::-1],u[1:]],np.r_[a[::-1],b[1:]]-center))
+    return contour,np.array([x,center*chord]),chord,Z

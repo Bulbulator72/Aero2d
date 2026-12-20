@@ -121,3 +121,24 @@ def test_invalid_step(tmp_path):
     p.write_text("invalid")
     with pytest.raises(ValueError):
         cad.load(p)
+
+
+def test_straight_section_units_and_placement():
+    sections = [cad.straight_section(cad.load(ROOT/f"wing_{u}.step").bodies[0]) for u in ("mm","m")]
+    for a,b in zip(*sections):
+        np.testing.assert_allclose(a,b,atol=2.e-6)
+    body = cad.load(ROOT/"wing_mm.step").bodies[0]
+    tr = gp_Trsf()
+    tr.SetTranslation(gp_Vec(1.3,-.4,0))
+    shifted = cad.BRepBuilderAPI_Transform(body,tr,True).Shape()
+    p,offset,c,span = cad.straight_section(shifted)
+    np.testing.assert_allclose(offset,[1.3,-.4],atol=2.e-6)
+    np.testing.assert_allclose([c,span,p[0,1]-p[-1,1]],[1,2,.02],atol=2.e-6)
+
+
+def test_reject_taper_and_open_wing():
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone
+    with pytest.raises(ValueError):
+        cad.straight_section(BRepPrimAPI_MakeCone(1.,.5,2.).Shape())
+    with pytest.raises(ValueError):
+        cad.straight_section(cad.load(ROOT/"wing_open.step").bodies[0])

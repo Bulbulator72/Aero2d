@@ -158,11 +158,13 @@ class WingWindow(tk.Toplevel):
         grid = self.generator
         heading(grid,"C-блок 3D · эксперимент")
         entry(grid,"Интервалов по полуразмаху","span_count","24")
-        note(grid,"12–40 интервалов. На торце 8 рядов, первый 2 мм, рост 1,3 раза.")
-        button(row(grid),"Пример NACA 0012 · построить…",self.demo_cblock)
-        note(grid,"Отдельный пример без STEP. Хорда 1 м, полуразмах 2 м. Настройки ниже относятся к генератору STEP.")
+        note(grid,"12–40 интервалов. На торце 8 рядов, рост 1,3 раза.")
+        button(row(grid),"C-блок из STEP…",lambda:self.demo_cblock(True),lambda:self.ready,True)
+        note(grid,"Прямое полукрыло постоянного сечения. Хорда вдоль X, корень на Z = 0. Высота первого ряда — 0,2 % хорды.")
+        button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
+        note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
         self.grid_inputs = len(self.inputs)
-        heading(grid,"Размеры ячеек")
+        heading(grid,"Gmsh из STEP · размеры ячеек")
         entry(grid,"У поверхности, м","near","0.06")
         entry(grid,"Вдали от крыла, м","far","1")
         entry(grid,"Переход, × дальний шаг","transition","3")
@@ -375,7 +377,10 @@ class WingWindow(tk.Toplevel):
         if mesh is None or key==mesh.metric:
             return
         mesh.select_metric(key)
-        self.view.fit()
+        if self.view.mode!=SYM:
+            self.view.fit()
+        else:
+            self.view.schedule()
         self.view.cut = []
         if self.view.mode==SLICE:
             self.view.slice_at(self.view.z)
@@ -416,8 +421,9 @@ class WingWindow(tk.Toplevel):
             self.tip.configure(text="Внешняя сетка   ·   Бирюзовый — симметрия   ·   Жёлтый — крыло")
         self.view.show(mode)
         if mode==TIP:
-            self.view.cut = cut_plane(self.view.mesh.grid,.5,along_x=True)
-            self.view.anchor = np.array([.5,0.,self.view.mesh.span])
+            mesh = self.view.mesh
+            self.view.cut = cut_plane(mesh.grid,mesh.mid_x,along_x=True)
+            self.view.anchor = np.array([mesh.mid_x,mesh.mid_y,mesh.span])
             self.view.zoom = 5.
             self.tip.configure(text="Сечение по середине хорды · по горизонтали Z, по вертикали Y")
         self.domain.configure(state="normal" if mode in (SLICE,SYM,TIP) else "disabled")
@@ -645,7 +651,7 @@ class WingWindow(tk.Toplevel):
         if name:
             self.run(lambda: self.cad.export(self.shape,name,self.doc.source),lambda _: self.write(name))
 
-    def demo_cblock(self):
+    def demo_cblock(self,from_step=False):
         try:
             count = int(self.values["span_count"].get())
             if not 12<=count<=40:
@@ -656,17 +662,24 @@ class WingWindow(tk.Toplevel):
         root = filedialog.askdirectory(parent=self,title="Новый кейс C-блока · латиница без пробелов")
         if not root:
             return
+        shape = self.shape if from_step else None
+        name = self.doc.source.name if from_step else "NACA 0012"
         def build_demo():
             from .wing_cblock import demo
-            case = demo(root,count)
+            geometry = self.cad.straight_section(shape) if from_step else None
+            case = demo(root,count,geometry)
             return case, Volume(case/"preview.npz")
         def ready(result):
-            self.values["chord"].set("1")
-            self.values["area"].set("2")
-            self.grid_ready(result,Path("NACA0012"))
-            self.source.configure(text=f"NACA 0012 · по полуразмаху {count} интервалов · торец 8 рядов от 2 мм")
+            mesh = result[1]
+            chord = np.ptp(mesh.wall[:,:,0])
+            self.values["chord"].set(f"{chord:.9g}")
+            self.values["area"].set(f"{chord*mesh.span:.9g}")
+            self.grid_ready(result,Path(name))
+            self.source.configure(text=f"C-блок · {name} · {count} интервалов · торец 8 рядов от {2*chord:.4g} мм")
             self.switch(SYM)
-            self.view.anchor = np.array([1.,0.,0.])
+            edge = mesh.wall.reshape(-1,3)
+            edge = edge[edge[:,0]>=edge[:,0].max()-chord*1e-6]
+            self.view.anchor = np.array([edge[:,0].max(),edge[:,1].mean(),0.])
             self.view.zoom = 3.
         self.run(build_demo,ready)
 

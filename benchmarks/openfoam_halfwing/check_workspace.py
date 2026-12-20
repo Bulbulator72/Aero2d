@@ -92,7 +92,7 @@ def check(app_dir):
                 assert win.view.mesh is None and win.view.mode == MODEL
                 from unittest.mock import patch
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work):
-                    win.demo_cblock()
+                    win.demo_cblock(True)
             elif n==4:
                 mesh = win.view.mesh
                 assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
@@ -105,7 +105,7 @@ def check(app_dir):
                 win.switch(SLICE)
                 win.view.draw()
                 assert win.view.cut
-                print("C-block OK",len(mesh.cells),len(mesh.prisms),flush=True)
+                print("C-block STEP OK",len(mesh.cells),len(mesh.prisms),flush=True)
                 win.invalidate()
                 win.show_results(win.demo_file)
             else:
