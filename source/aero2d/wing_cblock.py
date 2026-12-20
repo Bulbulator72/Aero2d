@@ -87,7 +87,7 @@ def graded_intervals(span,count,first,ratio):
     return widths
 
 
-def ease_outer_planes(points,z,count,protected,mesh):
+def ease_outer_planes(points,z,count,protected,mesh, *, target=None):
     """Relax thin tip intervals only in the distant air, before planform mapping."""
     span = z[count]
     tail = np.maximum(np.diff(z[count:]),.05)
@@ -115,6 +115,11 @@ def ease_outer_planes(points,z,count,protected,mesh):
         if np.array_equal(before,weight):
             break
     # Cap interior nodes are outside the base numbering and stay fixed.
+    if target is not None:
+        # Keep the original displacement through the cap layers. Resample
+        # only the part of the continuous Z mapping with fewer intervals.
+        shift = np.interp(target,z,shift)
+        z = target
     offset = 0
     size = len(weight)
     full = (len(points)-count*size)//(len(z)-count)
@@ -124,7 +129,7 @@ def ease_outer_planes(points,z,count,protected,mesh):
 
 
 
-def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False):
+def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, thin_tail=False):
     if not (np.isfinite([span,clearance]).all() and span>0 and clearance>0
             and isinstance(count,int) and 12<=count<=40):
         raise ValueError("Число интервалов по полуразмаху должно быть целым от 12 до 40")
@@ -136,7 +141,7 @@ def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, grow
     if relax_tip:
         # A constant step in log(1+k*d)/k grows with distance d past the wall rows.
         compact = True
-        k = .30
+        k = .36 if thin_tail else .30
         remaining = np.log1p(k*remaining)/k
     n = int(np.ceil(np.log1p(.32*remaining/last)/np.log(1.32)))
     limit = clearance if outer_limit is None else outer_limit
@@ -240,7 +245,22 @@ def spread_tip(points, start, end, center):
     points[mask,:2] += xy*(2*depth*weight)[:,None]
 
 
-def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False):
+def spread_edge(points, start, edge, ratio):
+    """Dilate the trailing-edge columns locally before the global tip expansion."""
+    # The compact support stays inside the cylinder. Smoothly taper to zero
+    # displacement and slope at the rim, scaling lengths by the tip chord.
+    radius = min(.42*ratio,4.95-np.linalg.norm(edge-[.5,0.]))
+    if radius<=0:
+        raise ValueError("Недостаточно места для разрежения у задней кромки")
+    mask = points[:,2]>start
+    xy = points[mask,:2]-edge
+    r = np.linalg.norm(xy,axis=1)/radius
+    weight = np.maximum(0.,1-r*r)**2/(1+(5.6*r)**2)**.48
+    depth = points[mask,2]-start
+    points[mask,:2] += xy*(weight*(-np.expm1(-depth/.42)))[:,None]
+
+
+def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False):
     import gmsh as g
     import tempfile
     import shutil
@@ -250,14 +270,21 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
     angle,rise = geometry[6:] if geometry is not None and len(geometry)>6 else (0.,0.)
     if ratio<=0 or max(abs(shift),abs(rise),abs(shift+(ratio-1)*chord))>=3*chord:
         raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
+    grade_span = grade_span or thin_tail
     relax_tip = relax_tip or grade_span
     compact = compact or relax_tip
     limit = .14*min(1.,ratio) if compact else (.32*min(1.,ratio) if geometry is not None else None)
-    z = planes(span/chord,4.,count,limit,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip)
+    spacing = dict(rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip)
+    z = planes(span/chord,4.,count,limit,**spacing)
     if grade_span:
         widths = graded_intervals(span/chord,count,first,ratio)
         if widths is not None:
             z[1:count] = np.cumsum(widths[::-1])[:-1]
+
+    original = z
+    if thin_tail:
+        z = planes(span/chord,4.,count,limit,**spacing,thin_tail=True)
+        z[:count+rows+1] = original[:count+rows+1]
     mesh = section(contour,rows,first,growth)
     g.initialize([],readConfigFiles=False)
     try:
@@ -268,10 +295,13 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
         if grade_span:
             wall_nodes = mesh.nodes[mesh.face_nodes[mesh.face_tag==1]]
             protected = max(.65,np.linalg.norm(wall_nodes-[.5,0.],axis=2).max()+.11)
-            ease_outer_planes(points,z,count,protected,mesh)
+            ease_outer_planes(points,original,count,protected,mesh,target=z if thin_tail else None)
         deform(points,span/chord,ratio,shift/chord,angle,rise/chord)
         if relax_tip:
             center = np.array([shift,rise])/chord + .5*ratio*np.array([np.cos(angle),np.sin(angle)])
+            if thin_tail:
+                edge = 2*center-np.array([shift,rise])/chord
+                spread_edge(points,z[count+rows],edge,ratio)
             spread_tip(points,z[count+rows],z[-1],center)
         points *= chord
         points[:,:2] += origin
@@ -308,14 +338,14 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
                  wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
-                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip)
+                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip,thin_tail=thin_tail)
         print(case,sizes,flush=True)
         return case
     finally:
         g.finalize()
 
 
-def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False):
+def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -333,7 +363,7 @@ def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, com
             np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
                                  str(Path(__file__).resolve().parents[1]),str(root),str(count),source,
-                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span))],
+                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span)),str(int(thin_tail))],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
@@ -348,4 +378,4 @@ def worker():
             geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"]),*data["plan"]
     print(generate(sys.argv[2],int(sys.argv[3]),geometry,rows=int(sys.argv[5]),
                    first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8])),
-                   relax_tip=bool(int(sys.argv[9])),grade_span=bool(int(sys.argv[10]))))
+                   relax_tip=bool(int(sys.argv[9])),grade_span=bool(int(sys.argv[10])),thin_tail=bool(int(sys.argv[11]))))
