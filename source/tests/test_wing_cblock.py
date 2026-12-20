@@ -339,3 +339,41 @@ def test_e30_keeps_first_row_and_topology(tmp_path):
         mask, marked, total = det.load(case, mesh, os.environ["WING_FOAM"], print)
         assert marked.sum() == mask.sum() and total.sum() == len(mesh.q)
         assert mask.mean() < .011
+
+
+def test_cap_balance_preserves_contour_and_normal_spacing(tmp_path):
+    for package in ("gmsh", "vtkmodules", "OCP"):
+        pytest.importorskip(package)
+    from pathlib import Path
+    from aero2d import wing_cad as cad, wing_determinants as det
+    from aero2d.wing_view import Volume
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_twisted.step"
+    geo = cad.planform_section(cad.load(step).bodies[0])
+    base = cb.generate(tmp_path, count=32, geometry=geo, match_section=True)
+    case = cb.generate(tmp_path, count=32, geometry=geo, match_cap=True)
+    with np.load(base/"cblock.npz") as a, np.load(case/"cblock.npz") as b:
+        assert not a["match_cap"] and b["match_cap"] and b["match_section"]
+        np.testing.assert_array_equal(a["z"], b["z"])
+    with np.load(base/"preview.npz") as a, np.load(case/"preview.npz") as b:
+        for name in ("wall", "cells", "prisms"):
+            np.testing.assert_array_equal(a[name], b[name])
+        old, new = a["points"], b["points"]
+        np.testing.assert_array_equal(old[:, 2], new[:, 2])
+        wall = a["wall"]
+        planar = (old[wall, 2] == geo[3]).all(axis=1)
+        sides = np.unique(wall[~planar])
+        np.testing.assert_array_equal(old[sides], new[sides])
+        assert np.any(old[wall[planar]] != new[wall[planar]])
+        np.testing.assert_array_equal(old[old[:, 2] < geo[3]], new[old[:, 2] < geo[3]])
+    mesh = Volume(case/"preview.npz")
+    assert mesh.volumes.min() > 0
+    assert mesh.metrics["Volume change"].max() < 4.25
+    assert mesh.metrics["Non-orthogonality, °"].max() < 50
+    if os.getenv("WING_FOAM"):
+        def flagged(folder, grid):
+            fo.convert(folder, os.environ["WING_FOAM"])
+            return det.load(folder, grid, os.environ["WING_FOAM"], print)[1]
+        previous = flagged(base, Volume(base/"preview.npz"))
+        actual = flagged(case, mesh)
+        np.testing.assert_array_equal(previous[:2], actual[:2])
+        assert actual[2].sum() < previous[2].sum()

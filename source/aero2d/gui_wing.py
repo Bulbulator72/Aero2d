@@ -177,7 +177,7 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Рост высоты ряда, раз","cb_growth","1.3")
         self.cb_info = note(grid,"")
         self.cb_mode = tk.IntVar(self,value=0)
-        self.cb_modes = ("Обычный шаг","Уменьшить вытянутость по Z","Укрупнять за законцовкой","Согласовать шаг по размаху","Разредить за торцом у задней кромки","Согласовать стык в сечении (E30)")
+        self.cb_modes = ("Обычный шаг","Уменьшить вытянутость по Z","Укрупнять за законцовкой","Согласовать шаг по размаху","Разредить за торцом у задней кромки","Согласовать стык в сечении (E30)","E30 + согласовать торец")
         self.cb_buttons = []
         for mode,title in enumerate(self.cb_modes):
             choice = tk.Radiobutton(grid,text=title,variable=self.cb_mode,value=mode,
@@ -186,7 +186,7 @@ class WingWindow(tk.Toplevel):
             choice.pack(fill="x")
             self.inputs.append(choice)
             self.cb_buttons.append(choice)
-        note(grid,"12–40 интервалов по размаху. У профиля шаг в % местной хорды, на торце — корневой. Согласование шага включает укрупнение за торцом и плавное разрежение рядов вдали от крыла. E30 выравнивает площади на стыке треугольников и четырёхугольников. Первый ряд сохраняется. Для сравнения с примером задайте 32 интервала.")
+        note(grid,"12–40 интервалов по размаху. У профиля шаг в % местной хорды, на торце — корневой. Согласование шага включает укрупнение за торцом и плавное разрежение рядов вдали от крыла. E30 выравнивает площади на стыке треугольников и четырёхугольников. В режиме «E30 + согласовать торец» могут сдвигаться внутренние узлы торца. Контур и высота рядов сохраняются. Для сравнения с примером задайте 32 интервала.")
         for key in ("cb_rows","cb_first","cb_growth"):
             self.values[key].trace_add("write",self.update_cb)
         self.update_cb()
@@ -799,7 +799,7 @@ class WingWindow(tk.Toplevel):
         h = wall_levels(rows,first,growth)
         return dict(rows=rows,first=first,growth=growth,compact=self.cb_mode.get()!=0,
                     relax_tip=self.cb_mode.get()>=2,grade_span=self.cb_mode.get()>=3,thin_tail=self.cb_mode.get()>=4,
-                    match_section=self.cb_mode.get()==5),h
+                    match_section=self.cb_mode.get()>=5,match_cap=self.cb_mode.get()==6),h
 
     def update_cb(self,*_):
         try:

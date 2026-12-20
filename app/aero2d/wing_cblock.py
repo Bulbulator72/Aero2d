@@ -245,7 +245,7 @@ def spread_tip(points, start, end, center, *, gain=2.):
     points[mask,:2] += xy*(gain*depth*weight)[:,None]
 
 
-def spread_edge(points, start, edge, ratio):
+def spread_edge(points, start, edge, ratio, *, end=None):
     """Dilate the trailing-edge columns locally before the global tip expansion."""
     # The compact support stays inside the cylinder. Smoothly taper to zero
     # displacement and slope at the rim, scaling lengths by the tip chord.
@@ -257,10 +257,14 @@ def spread_edge(points, start, edge, ratio):
     r = np.linalg.norm(xy,axis=1)/radius
     weight = np.maximum(0.,1-r*r)**2/(1+(5.6*r)**2)**.48
     depth = points[mask,2]-start
+    if end is not None:
+        # Expand earlier to avoid stretching columns after cap adjustment.
+        # Taper the extra expansion to zero at the end of the cylinder.
+        weight *= 1 + .18*(1 - depth/(end-start))
     points[mask,:2] += xy*(weight*(-np.expm1(-depth/.42)))[:,None]
 
 
-def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False):
+def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False):
     import gmsh as g
     import tempfile
     import shutil
@@ -270,6 +274,7 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
     angle,rise = geometry[6:] if geometry is not None and len(geometry)>6 else (0.,0.)
     if ratio<=0 or max(abs(shift),abs(rise),abs(shift+(ratio-1)*chord))>=3*chord:
         raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
+    match_section = match_section or match_cap
     thin_tail = thin_tail or match_section
     grade_span = grade_span or thin_tail
     relax_tip = relax_tip or grade_span
@@ -297,6 +302,9 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
         g.option.setNumber("General.Terminal",0)
         g.option.setNumber("General.NumThreads",1)
         extra,cap = tip(g,mesh,.012 if geometry is not None else .014)
+        if match_cap:
+            from .wing_matching import balance_cap
+            extra = balance_cap(mesh,extra,cap)
         points,blocks = sweep(mesh,extra,cap,z,count)
         if grade_span:
             wall_nodes = mesh.nodes[mesh.face_nodes[mesh.face_tag==1]]
@@ -307,12 +315,12 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
             center = np.array([shift,rise])/chord + .5*ratio*np.array([np.cos(angle),np.sin(angle)])
             if thin_tail:
                 edge = 2*center-np.array([shift,rise])/chord
-                spread_edge(points,z[count+rows],edge,ratio)
+                spread_edge(points,z[count+rows],edge,ratio,end=z[-1] if match_cap else None)
             if match_section:
                 protected_end = count*len(mesh.nodes)+(rows+1)*(len(mesh.nodes)+len(extra))
                 spread_tip(points[:protected_end],z[count+rows],z[-1],center)
                 spread_tip(points[protected_end:],z[count+rows],z[-1],center,gain=1.8)
-                match_tail(points,z,count,rows,mesh,cap)
+                match_tail(points,z,count,rows,mesh,cap,power=.35 if match_cap else .65)
             else:
                 spread_tip(points,z[count+rows],z[-1],center)
         points *= chord
@@ -350,14 +358,14 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
                  wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
-                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip,thin_tail=thin_tail,match_section=match_section)
+                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip,thin_tail=thin_tail,match_section=match_section,match_cap=match_cap)
         print(case,sizes,flush=True)
         return case
     finally:
         g.finalize()
 
 
-def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False):
+def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -375,7 +383,7 @@ def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, com
             np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
                                  str(Path(__file__).resolve().parents[1]),str(root),str(count),source,
-                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span)),str(int(thin_tail)),str(int(match_section))],
+                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span)),str(int(thin_tail)),str(int(match_section)),str(int(match_cap))],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
@@ -391,4 +399,4 @@ def worker():
     print(generate(sys.argv[2],int(sys.argv[3]),geometry,rows=int(sys.argv[5]),
                    first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8])),
                    relax_tip=bool(int(sys.argv[9])),grade_span=bool(int(sys.argv[10])),thin_tail=bool(int(sys.argv[11])),
-                   match_section=bool(int(sys.argv[12]))))
+                   match_section=bool(int(sys.argv[12])),match_cap=bool(int(sys.argv[13]))))

@@ -96,7 +96,7 @@ def match_profile(mesh):
     return _match(mesh, mesh.nodes)[0]
 
 
-def match_tail(points, z, count, rows, mesh, cap):
+def match_tail(points, z, count, rows, mesh, cap, *, power=.65):
     """Propagate the final section correction only outside all tip layers."""
     tail = points[count*len(mesh.nodes):].reshape(len(z)-count, -1, 3)[rows+1:]
     ref = tail[-1, :, :2].copy()
@@ -108,4 +108,57 @@ def match_tail(points, z, count, rows, mesh, cap):
     for plane, u in zip(tail, depth):
         local = _min_edge(plane[:, :2], edges)
         factor = np.clip(local[active]/np.maximum(shortest[active], 1.e-30), .1, 2.)
-        plane[active, :2] += delta*(u**.65*factor[:, None])
+        plane[active, :2] += delta*(u**power*factor[:, None])
+
+
+def balance_cap(mesh, extra, cap):
+    """Redistribute free cap vertices without changing the boundary or Z spacing."""
+    fixed = len(mesh.nodes)
+    raw = np.vstack((mesh.nodes, extra))
+    xy = raw.copy()
+    quads = np.array([cell for cell in mesh.cells if len(cell) == 4])
+    areas = _geometry(raw, quads)[1]
+    wall = {tuple(sorted(e)) for e in mesh.face_nodes[mesh.face_tag == 1]}
+    border = {}
+    for cell, area in zip(quads, areas):
+        for edge in zip(cell, np.roll(cell, -1)):
+            key = tuple(sorted(edge))
+            if key in wall:
+                border[key] = area
+
+    # The base is a fixed contour segment. Only the normal component
+    # of the opposite vertex sets the triangle's area. Leave a margin
+    # below a 4:1 jump for the deformation of the swept columns.
+    tri_area = _geometry(xy, cap)[1]
+    joints = []
+    for j, tri in enumerate(cap):
+        for a, b, apex in (tri, tri[[1, 2, 0]], tri[[2, 0, 1]]):
+            area = border.get(tuple(sorted((a, b))))
+            if area is None:
+                continue
+            joints.append((j, area))
+            if apex < fixed:
+                continue
+            target = np.clip(tri_area[j], area/3.95, area*3.95)
+            if target == tri_area[j]:
+                continue
+            dx, dy = xy[b] - xy[a]
+            normal = np.array([-dy, dx])/np.hypot(dx, dy)
+            height = normal @ (xy[apex] - xy[a])
+            xy[apex] += normal*height*(target/tri_area[j] - 1.)
+
+    # Reject folds and avoid worsening the peak border ratio on other profiles.
+    if not joints:
+        return extra
+    idx, ref = map(np.asarray, zip(*joints))
+    def peak(values):
+        ratio = values[idx]/ref
+        return np.maximum(ratio, 1./ratio).max()
+
+    jac, before, _ = _geometry(raw, cap)
+    for scale in (1., .5, .25, .125):
+        trial = raw + scale*(xy-raw)
+        new_jac, after, _ = _geometry(trial, cap)
+        if np.all(new_jac*jac >= .5*jac**2) and peak(after) <= peak(before):
+            return trial[fixed:]
+    return extra
