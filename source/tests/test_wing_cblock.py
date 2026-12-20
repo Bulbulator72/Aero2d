@@ -305,3 +305,37 @@ def test_thin_tail_preserves_cap_and_reduces_cells(tmp_path):
             counts.append(det.load(folder,m,os.environ["WING_FOAM"],print)[1])
         np.testing.assert_array_equal(counts[0][:2],counts[1][:2])
         assert counts[1][2].sum()<counts[0][2].sum()
+
+
+def test_e30_keeps_first_row_and_topology(tmp_path):
+    for package in ("gmsh", "vtkmodules", "OCP"):
+        pytest.importorskip(package)
+    from pathlib import Path
+    from aero2d import wing_cad as cad, wing_determinants as det
+    from aero2d.wing_view import Volume
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_twisted.step"
+    geo = cad.planform_section(cad.load(step).bodies[0])
+    base = cb.generate(tmp_path, count=32, geometry=geo, grade_span=True)
+    case = cb.generate(tmp_path, count=32, geometry=geo, match_section=True)
+    with np.load(case/"cblock.npz") as settings:
+        assert settings["match_section"] and settings["grade_span"]
+    with np.load(base/"preview.npz") as old, np.load(case/"preview.npz") as new:
+        for key in ("cells", "prisms", "wall"):
+            np.testing.assert_array_equal(old[key], new[key])
+        skin = np.unique(old["wall"])
+        hexes, prisms = old["cells"], old["prisms"]
+        sides = hexes[np.isin(hexes, skin).sum(axis=1) >= 4]
+        cap = prisms[np.isin(prisms[:, :3], skin).all(axis=1)]
+        assert len(sides)*2 + len(cap) == len(old["wall"])
+        nodes = np.unique(np.r_[sides.ravel(), cap.ravel()])
+        np.testing.assert_array_equal(old["points"][nodes], new["points"][nodes])
+        assert not np.array_equal(old["points"], new["points"])
+    mesh = Volume(case/"preview.npz")
+    assert mesh.volumes.min() > 0
+    assert mesh.metrics["Volume change"].max() < 4.7
+    assert mesh.metrics["Non-orthogonality, °"].max() < 50
+    if os.getenv("WING_FOAM"):
+        fo.convert(case, os.environ["WING_FOAM"])
+        mask, marked, total = det.load(case, mesh, os.environ["WING_FOAM"], print)
+        assert marked.sum() == mask.sum() and total.sum() == len(mesh.q)
+        assert mask.mean() < .011
