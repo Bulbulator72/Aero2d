@@ -65,7 +65,7 @@ def _expand(distance, first, count, limit):
     return widths(hi)
 
 
-def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, growth=1.3, compact=False):
+def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False):
     if not (np.isfinite([span,clearance]).all() and span>0 and clearance>0
             and isinstance(count,int) and 12<=count<=40):
         raise ValueError("Число интервалов по полуразмаху должно быть целым от 12 до 40")
@@ -74,6 +74,11 @@ def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, grow
     remaining = clearance-h[-1]
     if remaining<last:
         raise ValueError("Недостаточный отступ за законцовкой")
+    if relax_tip:
+        # A constant step in log(1+k*d)/k grows with distance d past the wall rows.
+        compact = True
+        k = .30
+        remaining = np.log1p(k*remaining)/k
     n = int(np.ceil(np.log1p(.32*remaining/last)/np.log(1.32)))
     limit = clearance if outer_limit is None else outer_limit
     if not last<=limit<=clearance:
@@ -82,7 +87,9 @@ def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, grow
         raise ValueError("Слишком много рядов за торцом. Увеличьте шаг по Z.")
     while np.minimum(last*1.32**np.arange(n),limit).sum()<remaining:
         n += 1
-    tail = _expand(remaining,last,n,limit)
+    tail = np.cumsum(_expand(remaining,last,n,limit))
+    if relax_tip:
+        tail = np.expm1(k*tail)/k
     # A coarse span grid may need a slightly larger step just inside the tip.
     start = max(h[0],span*.5/(1.5**count-1)*1.001)
     limit = span*.34 if count<18 else 2.4*span/count
@@ -100,7 +107,7 @@ def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, grow
                 hi = mid
         limit = hi
     inside = _expand(span,start,count,limit)
-    z = np.r_[0.,np.cumsum(inside[::-1]),span+h,span+h[-1]+np.cumsum(tail)]
+    z = np.r_[0.,np.cumsum(inside[::-1]),span+h,span+h[-1]+tail]
     z[count],z[-1] = span,span+clearance
     return z
 
@@ -156,7 +163,25 @@ def deform(points, span, ratio, offset, angle=0., rise=0.):
     xy += blend[:,None]*(tip_xy-xy)
 
 
-def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False):
+def spread_tip(points, start, end, center):
+    """Expand fine columns past the last cap layer, in root-chord coordinates."""
+    # The cylinder is centred on the root mid-chord. Limit the displacement
+    # to an inscribed disk even when the tip has large sweep.
+    radius = min(4.3,4.95-np.linalg.norm(center-[.5,0.]))
+    if radius<=0 or end<=start:
+        raise ValueError("Недостаточно места для расширения сетки за торцом")
+    mask = points[:,2]>start
+    xy = points[mask,:2]-center
+    r = np.linalg.norm(xy,axis=1)
+    # Bound radial compression. For g=r/(1+(r/a)^4)^.25, 0<=g<=a and
+    # g' >= 0. The final radial derivative is at least 1-4*a/radius.
+    a = min(.65,.155*radius)
+    weight = np.maximum(0.,1-(r/radius)**2)/(1+(r/a)**4)**.25
+    depth = (points[mask,2]-start)/(end-start)
+    points[mask,:2] += xy*(2*depth*weight)[:,None]
+
+
+def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False):
     import gmsh as g
     import tempfile
     import shutil
@@ -166,8 +191,9 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
     angle,rise = geometry[6:] if geometry is not None and len(geometry)>6 else (0.,0.)
     if ratio<=0 or max(abs(shift),abs(rise),abs(shift+(ratio-1)*chord))>=3*chord:
         raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
+    compact = compact or relax_tip
     limit = .14*min(1.,ratio) if compact else (.32*min(1.,ratio) if geometry is not None else None)
-    z = planes(span/chord,4.,count,limit,rows=rows,first=first,growth=growth,compact=compact)
+    z = planes(span/chord,4.,count,limit,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip)
     mesh = section(contour,rows,first,growth)
     g.initialize([],readConfigFiles=False)
     try:
@@ -176,6 +202,9 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
         extra,cap = tip(g,mesh,.012 if geometry is not None else .014)
         points,blocks = sweep(mesh,extra,cap,z,count)
         deform(points,span/chord,ratio,shift/chord,angle,rise/chord)
+        if relax_tip:
+            center = np.array([shift,rise])/chord + .5*ratio*np.array([np.cos(angle),np.sin(angle)])
+            spread_tip(points,z[count+rows],z[-1],center)
         points *= chord
         points[:,:2] += origin
         z *= chord
@@ -211,14 +240,14 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
                  wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
-                 farfield=sizes[3,2]+sizes[3,3],z=z,rows=rows,first=first,growth=growth,compact=compact)
+                 farfield=sizes[3,2]+sizes[3,3],z=z,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip)
         print(case,sizes,flush=True)
         return case
     finally:
         g.finalize()
 
 
-def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False):
+def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -236,7 +265,7 @@ def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, com
             np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
                                  str(Path(__file__).resolve().parents[1]),str(root),str(count),source,
-                                 str(rows),str(first),str(growth),str(int(compact))],
+                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip))],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
@@ -250,4 +279,5 @@ def worker():
         with np.load(sys.argv[4]) as data:
             geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"]),*data["plan"]
     print(generate(sys.argv[2],int(sys.argv[3]),geometry,rows=int(sys.argv[5]),
-                   first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8]))))
+                   first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8])),
+                   relax_tip=bool(int(sys.argv[9]))))

@@ -186,3 +186,30 @@ def test_thin_first_row_with_standard_span_budget():
     z = cb.planes(2,4,24,.224,first=.0001)
     assert np.all(np.diff(z)>0)
     assert z[25]-z[24]==pytest.approx(.0001)
+
+
+def test_relaxed_tip_keeps_cap_and_cylinder():
+    old = cb.planes(2,4,24,.098,compact=True)
+    z = cb.planes(2,4,24,.098,relax_tip=True)
+    np.testing.assert_array_equal(z[:33],old[:33])
+    assert len(z)<len(old) and z[-1]==old[-1]
+    assert np.all(np.diff(z)>0)
+    center = np.array([.9,.05])
+    xyz = np.array([[.91,.05,level] for level in z]+[[5.5,0.,6.],[-4.5,0.,6.]])
+    initial = xyz.copy()
+    cb.spread_tip(xyz,z[32],z[-1],center)
+    np.testing.assert_array_equal(xyz[:33],initial[:33])
+    np.testing.assert_array_equal(xyz[-2:],initial[-2:])
+    np.testing.assert_array_equal(xyz[:,2],initial[:,2])
+    assert np.all(np.diff(xyz[32:-2,0])>0)
+
+
+def test_relaxed_tip_grid(tmp_path):
+    pytest.importorskip("gmsh")
+    case = cb.generate(tmp_path,relax_tip=True)
+    with np.load(case/"preview.npz") as mesh:
+        assert np.min(mesh["volumes"])>0
+        assert np.min(mesh["quality"])>0
+        assert mesh["points"][:,2].max()==6
+    if os.getenv("WING_FOAM"):
+        fo.convert(case,os.environ["WING_FOAM"])
