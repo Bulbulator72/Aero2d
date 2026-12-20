@@ -9,7 +9,8 @@ from queue import Queue, Empty
 import re
 from threading import Thread
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, messagebox
+from . import wing_cases
 from tkinter.scrolledtext import ScrolledText
 
 import numpy as np
@@ -46,6 +47,11 @@ class WingWindow(tk.Toplevel):
         self.events = Queue()
         self.busy = False
         self.doc = self.shape = self.case = self.folder = None
+        self.case_settings = Path(app.SETTINGS).with_name(".aero2d_wing_cases.json")
+        self.case_root = wing_cases.load(self.case_settings)
+        self.grid_kind = None
+        self.grid_revision = 0
+        self.stale = False
         self.ready = False
         self.values = {}
         self.buttons = []
@@ -152,6 +158,8 @@ class WingWindow(tk.Toplevel):
         button(line,"Закрыть отверстие…",self.preview,lambda:self.loop.current()>=0)
         button(row(geo),"Экспорт копии STEP…",self.export,lambda:self.shape is not None)
         button(row(geo),"Перейти к сетке  →",lambda:self.tab(1),lambda:self.ready,True)
+        button(row(grid),"Папка кейсов…",self.choose_root)
+        self.root_label = note(grid,str(self.case_root or "Выберите папку при первом построении"))
         heading(grid,"Файлы сетки · Gmsh 2.2")
         line = row(grid)
         button(line,"Импорт…",self.import_grid)
@@ -286,11 +294,14 @@ class WingWindow(tk.Toplevel):
         self.tip.pack(side="bottom",fill="x",pady=5)
         self.view = View(main)
         self.view.pack(fill="both",expand=True)
-        for key in ("far","margin","downstream","transition"):
-            self.values[key].trace_add("write",self.invalidate)
+        for key in ("span_count","cb_rows","cb_first","cb_growth"):
+            self.values[key].trace_add("write",self.cb_changed)
+        self.last_cb_mode = self.cb_mode.get()
+        self.cb_mode.trace_add("write",self.mode_changed)
+        for key in ("far","margin","downstream","transition","layers","first","growth","near",*LOCAL_KEYS):
+            self.values[key].trace_add("write",self.gmsh_changed)
         for key in ("layers","first","growth","near",*LOCAL_KEYS):
             self.values[key].trace_add("write",self.update_layer)
-            self.values[key].trace_add("write",self.invalidate)
         self.values["profile"].trace_add("write",self.reset_check)
         for key in ("angle","chord","area"):
             self.values[key].trace_add("write",lambda *_:self.result.configure(text=""))
@@ -337,7 +348,8 @@ class WingWindow(tk.Toplevel):
         self.result.configure(text="")
         if self.folder:
             self.quality.configure(text=self.metrics+"\nТребуется проверка OpenFOAM")
-        self.check_text.configure(text="Проверьте сетку в OpenFOAM." if self.folder else "Сначала постройте сетку.")
+        self.check_text.configure(text="Проверьте сетку в OpenFOAM." if self.folder else
+                                  "Параметры изменились, перестройте сетку" if self.stale else "Сначала постройте сетку.")
         self.refresh()
 
     def layer_args(self):
@@ -382,12 +394,39 @@ class WingWindow(tk.Toplevel):
         for key,value in self.defaults.items():
             self.values[key].set(value)
 
+    def choose_root(self):
+        self.invalidate()
+        return self.case_directory(choose=True)
+
+    def case_directory(self,choose=False):
+        root = None if choose else self.case_root
+        while True:
+            if not root:
+                root = filedialog.askdirectory(parent=self,mustexist=True,
+                    title="Папка кейсов OpenFOAM · латиница без пробелов")
+                if not root:
+                    self.write("Папка не выбрана. Для расчёта постройте сетку.")
+                    return None
+            try:
+                root = wing_cases.validate(root)
+                if root!=self.case_root:
+                    wing_cases.save(self.case_settings,root)
+            except (OSError,ValueError,RuntimeError) as exc:
+                reason = "Папка не найдена" if isinstance(exc,FileNotFoundError) else (
+                    "Нет доступа для записи" if isinstance(exc,PermissionError) else str(exc))
+                if not messagebox.askretrycancel("Папка кейсов",
+                        f"{root}\n{reason}\nВыбрать другую папку?",parent=self):
+                    return None
+                root = None
+                continue
+            self.case_root = root
+            self.root_label.configure(text=str(root))
+            return root
+
     def import_grid(self):
         source = filedialog.askopenfilename(parent=self,title="Aero2D 3D · Gmsh ASCII 2.2 · метры",filetypes=[("Gmsh","*.msh")])
         if source:
-            root = filedialog.askdirectory(parent=self,title="Папка нового кейса OpenFOAM")
-            if root:
-                self.mesh(root,Path(source))
+            self.mesh(source=Path(source))
 
     def export_grid(self):
         path = filedialog.asksaveasfilename(parent=self,defaultextension=".msh",filetypes=[("Gmsh ASCII 2.2","*.msh")])
@@ -412,9 +451,27 @@ class WingWindow(tk.Toplevel):
         elif self.view.mode==MODEL:
             self.switch(WALL)
 
-    def invalidate(self,*_):
-        if self.imported:
+    def mode_changed(self,*_):
+        mode = self.cb_mode.get()
+        if mode!=self.last_cb_mode:
+            self.last_cb_mode = mode
+            self.cb_changed()
+
+    def cb_changed(self,*_):
+        if self.grid_kind=="cblock":
+            self.invalidate(changed=True)
+
+    def gmsh_changed(self,*_):
+        if self.grid_kind=="gmsh":
+            self.invalidate(changed=True)
+
+    def invalidate(self,*,changed=False):
+        self.grid_revision += 1
+        self.stale = changed
+        if self.imported or (self.grid_kind=="cblock" and self.folder is not None):
             self.view.set_model(self.previous_model)
+        self.grid_kind = None
+        if self.imported:
             self.generator.pack(after=self.source,fill="x")
             self.imported = False
         self.source.configure(text="Генератор Aero2D · 3D")
@@ -426,6 +483,11 @@ class WingWindow(tk.Toplevel):
         self.quality.configure(text="Сетка не построена или параметры изменились.")
         self.switch(MODEL)
         self.reset_check()
+        if changed:
+            text = "Параметры изменились, перестройте сетку"
+            self.quality.configure(text=text)
+            self.source.configure(text=text)
+            self.write(text)
 
     def switch(self,mode):
         if self.view.mode==TIP and mode!=TIP:
@@ -471,11 +533,11 @@ class WingWindow(tk.Toplevel):
         x = xy[:,0].max()
         chord = np.ptp(xy[:,0])
         y = xy[xy[:,0]>=x-.002*chord,1]
-        length = self.number("length")/chord if not self.imported and self.number("wake") else 1.
+        length = self.number("length")/chord if self.grid_kind=="gmsh" and self.number("wake") else 1.
         self.view.fit()
         self.view.anchor = np.array([x+(.5*length-.1)*chord,(y.min()+y.max())/2,self.view.z])
         self.view.zoom = 1/(length+.4)
-        if self.imported:
+        if self.grid_kind!="gmsh":
             self.write("Сечение за крылом")
             return
         self.write("След вдоль +X   ·   "+("заданный шаг "+self.values["wake"].get()+" м" if self.number("wake") else "сгущение отключено"))
@@ -691,6 +753,7 @@ class WingWindow(tk.Toplevel):
             self.cb_info.configure(text=str(exc) if str(exc).startswith("C-блок") else "Введите числа, количество рядов — целое",fg="#ffb28e")
 
     def demo_cblock(self,from_step=False):
+        self.invalidate()
         try:
             count = int(self.values["span_count"].get())
             if not 12<=count<=40:
@@ -703,11 +766,13 @@ class WingWindow(tk.Toplevel):
         except ValueError:
             self.write("Ошибка · "+self.cb_info.cget("text"))
             return
-        root = filedialog.askdirectory(parent=self,title="Новый кейс C-блока · латиница без пробелов")
+        root = self.case_directory()
         if not root:
             return
         shape = self.shape if from_step else None
         name = self.doc.source.name if from_step else "NACA 0012"
+        self.grid_kind = "cblock"
+        revision = self.grid_revision
         mode_name = self.cb_modes[self.cb_mode.get()]
         def build_demo():
             from .wing_cblock import demo
@@ -716,6 +781,8 @@ class WingWindow(tk.Toplevel):
             return case, Volume(case/"preview.npz"), geometry
 
         def ready(result):
+            if revision!=self.grid_revision:
+                return
             from .wing_cblock import reference_lengths
             case,mesh,geometry = result
             chord,span,ratio,shift = geometry[2:6] if from_step else (1.,2.,1.,0.)
@@ -740,18 +807,22 @@ class WingWindow(tk.Toplevel):
         self.run(build_demo,ready)
 
     def build(self):
-        root = filedialog.askdirectory(parent=self,title="Папка кейсов OpenFOAM · латиница без пробелов")
-        if root:
-            self.mesh(root)
+        self.mesh()
 
-    def mesh(self,root,source=None):
+    def mesh(self,root=None,source=None):
+        self.invalidate()
+        if root is None:
+            root = self.case_directory()
+            if not root:
+                return
+        revision = self.grid_revision
         if source is not None:
             def read():
                 case = foam.import_mesh(source,root,self.report)
                 return case, Volume(case/"preview.npz")
-            self.run(read,lambda result:self.grid_ready(result,source))
+            self.run(read,lambda result:self.grid_ready(result,source) if revision==self.grid_revision else None)
             return
-        self.invalidate()
+        self.grid_kind = "gmsh"
         try:
             layers = self.layer_args()
             layers.update({key:self.number(key) for key in LOCAL_KEYS})
@@ -764,15 +835,16 @@ class WingWindow(tk.Toplevel):
             case = foam.generate(self.shape,root,*sizes,report=self.report,cylinder=True,**layers)
             return case, Volume(case/"preview.npz")
 
-        self.run(generate,self.grid_ready)
+        self.run(generate,lambda result:self.grid_ready(result) if revision==self.grid_revision else None)
 
     def grid_ready(self,result,source=None):
         if source is not None:
-            self.invalidate()
             self.previous_model = self.view.model
-            self.imported = True
-            self.generator.pack_forget()
-            self.source.configure(text="Импорт · "+source.name)
+            if self.grid_kind!="cblock":
+                self.grid_kind = "import"
+                self.imported = True
+                self.generator.pack_forget()
+                self.source.configure(text="Импорт · "+source.name)
             self.view.set_model(result[1].wall)
         self.table.load(result[1])
         self.folder, self.view.mesh = result
@@ -791,6 +863,7 @@ class WingWindow(tk.Toplevel):
         lines += [f"Мин. объём   {mesh.volumes.min():.4g} м³"]
         self.metrics = "\n".join(lines).replace(",", " ")
         self.quality.configure(text=self.metrics)
+        self.write("Кейс · "+str(self.folder))
         self.write(self.metrics)
         self.switch(WALL)
         self.tab(1)
@@ -798,6 +871,9 @@ class WingWindow(tk.Toplevel):
 
 
     def check_mesh(self):
+        if self.folder is None or self.busy:
+            return
+        revision = self.grid_revision
         profile = self.values["profile"].get()
         folder = self.folder
         self.reset_check()
@@ -811,9 +887,10 @@ class WingWindow(tk.Toplevel):
                 return False,str(exc)
 
         def finish(result):
+            if revision!=self.grid_revision or folder!=self.folder or profile!=self.values["profile"].get():
+                return
             passed,log = result
             if passed:
-                self.case = folder
                 def metric(pattern):
                     m = re.search(pattern,log)
                     return f"{float(m[1]):.3g}" if m else "—"
@@ -828,6 +905,7 @@ class WingWindow(tk.Toplevel):
                     if bad:
                         summary += f"\n⚠ Малый детерминант   {bad} ячеек"
                         self.write(f"Расширенная проверка · {bad} ячеек с детерминантом ниже 0,001. См. {details}")
+                self.case = folder
                 self.write(log[-950:])
                 self.write("Базовый checkMesh пройден   ·   "+("Есть замечания" if "⚠" in summary else "Расчёт доступен"))
             else:
@@ -864,6 +942,8 @@ class WingWindow(tk.Toplevel):
         self.run(read,display)
 
     def solve(self):
+        if self.busy or self.case is None or self.case!=self.folder:
+            return
         try:
             args = [self.number(k) for k in ("angle","chord","area")]
         except ValueError:
