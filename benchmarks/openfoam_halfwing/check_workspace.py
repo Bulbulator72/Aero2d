@@ -131,7 +131,20 @@ def check(app_dir):
                 win.refresh()
                 solve = next(b for b,_,_ in win.buttons if b["text"]=="Рассчитать")
                 assert solve["state"]=="normal" and win.generator.winfo_manager()
+                # No polyMesh in this job. Exercise rendering with an explicit synthetic mask.
+                from aero2d import wing_determinants as det
+                mask = np.arange(len(mesh.centers))%17==0
+                counts = det.summarize(mesh,mask,mesh.span+.04)
+                with patch.object(det,"load",return_value=(mask,*counts)), \
+                     patch.object(win,"run",side_effect=lambda work,done:done(work())):
+                    win.map_button.invoke()
+                assert win.view.foam_mask is mask and win.case==win.folder
+                for mode in (DOMAIN,SLICE,TIP,SYM,WALL):
+                    win.switch(mode)
+                    win.view.draw()
+                print("Synthetic OpenFOAM overlay OK",flush=True)
                 win.cb_buttons[0].invoke()
+                assert win.view.foam_mask is None and not win.map_on.get()
                 assert win.case is win.folder is None and solve["state"]=="disabled"
                 assert "перестройте сетку" in win.check_text["text"]
                 reopened = WingWindow(root)
