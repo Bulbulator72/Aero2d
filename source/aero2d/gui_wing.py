@@ -128,6 +128,9 @@ class WingWindow(tk.Toplevel):
             taper = example.with_name("wing_swept.step")
             if taper.is_file():
                 button(row(geo),"Пример · стреловидная трапеция",lambda:self.load(taper))
+            twisted = example.with_name("wing_twisted.step")
+            if twisted.is_file():
+                button(row(geo),"Пример · трапеция с круткой",lambda:self.load(twisted))
             self.demo_file = example.parent/"result/fields40.zip"
             if self.demo_file.is_file():
                 button(row(geo),"Посмотреть готовый расчёт 3D",lambda:self.show_results(self.demo_file))
@@ -163,7 +166,7 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Интервалов по полуразмаху","span_count","24")
         note(grid,"12–40 интервалов. На торце 8 рядов, рост 1,3 раза.")
         button(row(grid),"C-блок из STEP…",lambda:self.demo_cblock(True),lambda:self.ready,True)
-        note(grid,"Прямое или трапециевидное крыло без крутки. Хорды вдоль X, размах вдоль +Z. Первый ряд у профиля — 0,2 % местной хорды.")
+        note(grid,"Подобные профили с прямыми образующими. Корневая хорда вдоль X, размах вдоль +Z. Первый ряд у профиля — 0,2 % местной хорды.")
         button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
         note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
         self.grid_inputs = len(self.inputs)
@@ -676,13 +679,15 @@ class WingWindow(tk.Toplevel):
         def ready(result):
             from .wing_cblock import reference_lengths
             case,mesh,geometry = result
-            chord,span,ratio,shift = geometry[2:] if from_step else (1.,2.,1.,0.)
-            mac,area = reference_lengths(chord,span,ratio)
+            chord,span,ratio,shift = geometry[2:6] if from_step else (1.,2.,1.,0.)
+            angle = geometry[6] if from_step and len(geometry)>6 else 0.
+            mac,area = reference_lengths(chord,span,ratio,angle)
             self.values["chord"].set(f"{mac:.9g}")
             self.values["area"].set(f"{area:.9g}")
             self.grid_ready((case,mesh),Path(name))
             self.source.configure(text=f"C-блок · {name} · {count} интервалов\n"
                                   f"Хорды {chord:.4g} / {chord*ratio:.4g} м · сдвиг {shift:.4g} м\n"
+                                  f"Поворот торца от X к Y {np.degrees(angle):+.2f}°\n"
                                   f"САХ {mac:.4g} м · площадь {area:.4g} м²")
             self.switch(SYM)
             edge = mesh.wall.reshape(-1,3)

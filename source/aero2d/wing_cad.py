@@ -236,7 +236,7 @@ def straight_section(shape):
 
 
 def planform_section(shape):
-    """Validate a linear loft of similar, untwisted profiles. SI coordinates."""
+    """Verify a ruled loft of similar profiles. SI coordinates, rotation in radians."""
     import numpy as np
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
@@ -262,20 +262,35 @@ def planform_section(shape):
     chord = X-x
     if chord<=tol or tX-tx<=tol:
         raise ValueError("Не удалось определить хорды")
-    ratio = (tX-tx)/chord
-    shift = tx-x
-    if abs(shift)<tol and abs(ratio-1)*chord<tol:
-        ratio,shift = 1.,0.
+    def frame(face):
+        # The difference of principal directions also works for cambered sections.
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face,props,1.e-10)
+        m = props.MatrixOfInertia()
+        theta = .5*np.arctan2(-2*m.Value(1,2),m.Value(2,2)-m.Value(1,1))
+        return props.Mass(),np.array(props.CentreOfMass().Coord()),theta
+
+    area0,c0,a0 = frame(roots[0])
+    area1,c1,a1 = frame(tips[0])
+    angle = (a1-a0+np.pi/2)%np.pi-np.pi/2
+    if abs(angle)<1.e-9:
+        angle = 0.
+    ratio = np.sqrt(area1/area0)
+    cs,sn = np.cos(angle),np.sin(angle)
+    rot = np.array([[cs,-sn],[sn,cs]])
+    delta = c1[:2]-ratio*(rot@c0[:2])
+    if not angle and np.linalg.norm(delta)<tol and abs(ratio-1)*chord<tol:
+        ratio = 1.
+        delta[:] = 0.
         swept = BRepPrimAPI_MakePrism(roots[0],gp_Vec(0,0,Z)).Shape()
     else:
         from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
-        # Construct the expected tip from the root, not from arbitrary tip edges.
-        # Compare the entire resulting ruled solid with the CAD volume below.
+        from OCP.gp import gp_Ax1, gp_Dir
         wire = TopoDS.Wire_s(wires[0])
         tr = gp_Trsf()
-        tr.SetScale(gp_Pnt(0,0,0),ratio)
-        dy = .5*(ty+tY-ratio*(y+Y))
-        tr.SetTranslationPart(gp_Vec(tx-ratio*x,dy,Z))
+        tr.SetRotation(gp_Ax1(gp_Pnt(0,0,0),gp_Dir(0,0,1)),float(angle))
+        tr.SetScaleFactor(float(ratio))
+        tr.SetTranslationPart(gp_Vec(*delta,c1[2]-c0[2]))
         end = TopoDS.Wire_s(BRepBuilderAPI_Transform(wire,tr,True).Shape())
         loft = BRepOffsetAPI_ThruSections(True,True)
         loft.AddWire(wire)
@@ -288,7 +303,7 @@ def planform_section(shape):
     v = measure(body,True)
     if (not overlap.IsDone() or abs(abs(measure(swept,True))-v)>1.e-6*v
             or abs(abs(measure(overlap.Shape(),True))-v)>1.e-6*v):
-        raise ValueError("Требуются подобные профили, линейная стреловидность и сужение без крутки")
+        raise ValueError("Требуются подобные профили с прямыми образующими между корнем и законцовкой")
     walk = BRepTools_WireExplorer(TopoDS.Wire_s(wires[0]))
     pts = []
     while walk.More():
@@ -330,6 +345,11 @@ def planform_section(shape):
         raise ValueError("Сечение недостаточно точно передаёт площадь профиля. Выберите Gmsh.")
     center = (a[-1]+b[-1])/2
     contour = np.column_stack((np.r_[u[::-1],u[1:]],np.r_[a[::-1],b[1:]]-center))
-    if (ratio!=1 or shift!=0) and abs(dy-(1-ratio)*center*chord)>2*tol:
-        raise ValueError("Требуется крыло без поперечного V и крутки")
-    return contour,np.array([x,center*chord]),chord,Z,ratio,shift
+    origin = np.array([x,center*chord])
+    shift,rise = ratio*(rot@origin)+delta-origin
+    result = contour,origin,chord,Z,ratio,shift
+    if angle:
+        return (*result,angle,rise)
+    if abs(rise)>2*tol:
+        raise ValueError("Требуется крыло без поперечного V")
+    return result

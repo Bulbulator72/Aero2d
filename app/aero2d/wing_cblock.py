@@ -109,20 +109,25 @@ def sweep(mesh, extra, cap, z, count):
     return np.vstack(points),elements
 
 
-def reference_lengths(chord,span,ratio):
+def reference_lengths(chord,span,ratio,angle=0.):
     """Mean aerodynamic chord and projected area of one trapezoidal half-wing."""
+    ratio *= np.cos(angle)  # Planform projection onto XZ.
     return (2*chord*(1+ratio+ratio**2)/(3*(1+ratio)),span*chord*(1+ratio)/2)
 
 
-def deform(points, span, ratio, offset):
+def deform(points, span, ratio, offset, angle=0., rise=0.):
     """Work in root chords. Freeze the tip shape beyond the wing and the cylinder rim."""
-    if ratio==1 and offset==0:
+    if ratio==1 and offset==0 and angle==0 and rise==0:
         return
     xy = points[:,:2]
     r = np.linalg.norm(xy-[.5,0],axis=1)
     u = np.clip((r-1.6)/3.2,0.,1.)
     blend = (1-u*u*(3-2*u))*np.minimum(points[:,2]/span,1.)
-    xy += blend[:,None]*((ratio-1)*xy+[offset,0.])
+    # Interpolate homologous points along the actual CAD rulings. Interpolating
+    # incidence alone would put intermediate sections off the STEP surface.
+    cs,sn = np.cos(angle),np.sin(angle)
+    tip_xy = ratio*(xy @ np.array([[cs,sn],[-sn,cs]]))+[offset,rise]
+    xy += blend[:,None]*(tip_xy-xy)
 
 
 def generate(parent, count=24, geometry=None):
@@ -131,8 +136,9 @@ def generate(parent, count=24, geometry=None):
     import shutil
     from .wing_foam import TEMPLATE
     contour,origin,chord,span = geometry[:4] if geometry is not None else (None,np.zeros(2),1.,2.)
-    ratio,shift = geometry[4:] if geometry is not None and len(geometry)>4 else (1.,0.)
-    if ratio<=0 or max(abs(shift),abs(shift+(ratio-1)*chord))>=3*chord:
+    ratio,shift = geometry[4:6] if geometry is not None and len(geometry)>4 else (1.,0.)
+    angle,rise = geometry[6:] if geometry is not None and len(geometry)>6 else (0.,0.)
+    if ratio<=0 or max(abs(shift),abs(rise),abs(shift+(ratio-1)*chord))>=3*chord:
         raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
     mesh = section(contour)
     z = planes(span/chord,4.,count,.32*min(1.,ratio) if geometry is not None else None)
@@ -142,7 +148,7 @@ def generate(parent, count=24, geometry=None):
         g.option.setNumber("General.NumThreads",1)
         extra,cap = tip(g,mesh,.012 if geometry is not None else .014)
         points,blocks = sweep(mesh,extra,cap,z,count)
-        deform(points,span/chord,ratio,shift/chord)
+        deform(points,span/chord,ratio,shift/chord,angle,rise/chord)
         points *= chord
         points[:,:2] += origin
         z *= chord
@@ -175,7 +181,7 @@ def generate(parent, count=24, geometry=None):
         sides = group(1,3)
         skin = np.vstack((group(1,2),sides[:,[0,1,2]],sides[:,[0,2,3]]))
         np.savez(case/"preview.npz",points=points,cells=group(4,5),prisms=group(4,6),
-                 wall=skin,quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
+                 wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
                  farfield=sizes[3,2]+sizes[3,3],z=z)
