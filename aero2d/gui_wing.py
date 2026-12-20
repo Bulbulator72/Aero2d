@@ -49,6 +49,7 @@ class WingWindow(tk.Toplevel):
         self.doc = self.shape = self.case = self.folder = None
         self.case_settings = Path(app.SETTINGS).with_name(".aero2d_wing_cases.json")
         self.case_root = wing_cases.load(self.case_settings)
+        self.paired = False
         self.grid_kind = None
         self.grid_revision = 0
         self.stale = False
@@ -137,13 +138,16 @@ class WingWindow(tk.Toplevel):
             twisted = example.with_name("wing_twisted.step")
             if twisted.is_file():
                 button(row(geo),"Пример · трапеция с круткой",lambda:self.load(twisted))
+            flap = example.with_name("wing_flap.step")
+            if flap.is_file():
+                button(row(geo),"Пример · крыло с закрылком",lambda:self.load(flap,paired=True))
             self.demo_file = example.parent/"result/fields40.zip"
             if self.demo_file.is_file():
                 button(row(geo),"Посмотреть готовый расчёт 3D",lambda:self.show_results(self.demo_file))
         self.filename = note(geo,"X по хорде  ·  Y вверх  ·  Z по размаху\nКорень на Z = 0, крыло в +Z")
         line = row(geo)
         label(line,"Тело / оболочка").pack(side="left")
-        self.body = ttk.Combobox(line,width=7,state="readonly")
+        self.body = ttk.Combobox(line,width=15,state="readonly")
         self.body.pack(side="right")
         self.body.bind("<<ComboboxSelected>>", lambda _: self.select())
         self.info = note(geo,"")
@@ -151,12 +155,12 @@ class WingWindow(tk.Toplevel):
         entry(geo,"Допуск сшивки, мм  (≤ 0,1)", "tol", ".01")
         line = row(geo)
         button(line,"Проверить",self.inspect,lambda:self.shape is not None)
-        button(line,"Сшить",self.sew,lambda:self.shape is not None and not self.ready)
+        button(line,"Сшить",self.sew,lambda:self.shape is not None and not self.ready and not self.paired)
         line = row(geo)
         self.loop = ttk.Combobox(line,width=4,state="readonly")
         self.loop.pack(side="left",padx=(0,6))
         button(line,"Закрыть отверстие…",self.preview,lambda:self.loop.current()>=0)
-        button(row(geo),"Экспорт копии STEP…",self.export,lambda:self.shape is not None)
+        button(row(geo),"Экспорт копии STEP…",self.export,lambda:self.shape is not None and not self.paired)
         button(row(geo),"Перейти к сетке  →",lambda:self.tab(1),lambda:self.ready,True)
         button(row(grid),"Папка кейсов…",self.choose_root)
         self.root_label = note(grid,str(self.case_root or "Выберите папку при первом построении"))
@@ -169,24 +173,27 @@ class WingWindow(tk.Toplevel):
         self.source = note(grid,"Генератор Aero2D · 3D")
         self.generator = tk.Frame(grid,bg=PANEL)
         self.generator.pack(fill="x")
-        grid = self.generator
+        heading(self.generator,"Сеткопостроитель")
+        self.builder = ttk.Combobox(self.generator,state="readonly",
+            values=("C-блок 3D","Gmsh · тетраэдры и призмы"))
+        self.builder.pack(fill="x",pady=4)
+        self.builder.current(0)
+        self.builder.bind("<<ComboboxSelected>>",self.choose_builder)
+        self.cb_panel = grid = tk.Frame(self.generator,bg=PANEL)
+        grid.pack(fill="x")
         heading(grid,"C-блок 3D · эксперимент")
         entry(grid,"Интервалов по полуразмаху","span_count","24")
         entry(grid,"Рядов у крыла и торца","cb_rows","8")
         entry(grid,"Первый ряд, % хорды","cb_first","0.2")
         entry(grid,"Рост высоты ряда, раз","cb_growth","1.3")
         self.cb_info = note(grid,"")
-        self.cb_mode = tk.IntVar(self,value=0)
         self.cb_modes = ("Обычный шаг","Уменьшить вытянутость по Z","Укрупнять за законцовкой","Согласовать шаг по размаху","Разредить за торцом у задней кромки","Согласовать стык в сечении (E30)","E30 + согласовать торец")
-        self.cb_buttons = []
-        for mode,title in enumerate(self.cb_modes):
-            choice = tk.Radiobutton(grid,text=title,variable=self.cb_mode,value=mode,
-                                    anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
-                                    activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
-            choice.pack(fill="x")
-            self.inputs.append(choice)
-            self.cb_buttons.append(choice)
-        note(grid,"12–40 интервалов по размаху. У профиля шаг в % местной хорды, на торце — корневой. Согласование шага включает укрупнение за торцом и плавное разрежение рядов вдали от крыла. E30 выравнивает площади на стыке треугольников и четырёхугольников. В режиме «E30 + согласовать торец» могут сдвигаться внутренние узлы торца. Контур и высота рядов сохраняются. Для сравнения с примером задайте 32 интервала.")
+        self.cb_choice = ttk.Combobox(grid,state="readonly",values=("Авто · по качеству сетки",*self.cb_modes))
+        self.cb_choice.pack(fill="x",pady=4)
+        self.cb_choice.current(0)
+        self.cb_choice.bind("<<ComboboxSelected>>",self.mode_changed)
+        self.applied_mode = "Авто"
+        note(grid,"Авто проверяет зоны и при необходимости сравнивает две сетки. Ручной режим можно выбрать из списка. 12–40 интервалов. Первый шаг у профиля в % местной хорды, на торце — корневой.")
         for key in ("cb_rows","cb_first","cb_growth"):
             self.values[key].trace_add("write",self.update_cb)
         self.update_cb()
@@ -195,6 +202,7 @@ class WingWindow(tk.Toplevel):
         button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
         note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
         self.grid_inputs = len(self.inputs)
+        self.gmsh_panel = grid = tk.Frame(self.generator,bg=PANEL)
         heading(grid,"Gmsh из STEP · размеры ячеек")
         entry(grid,"У поверхности, м","near","0.06")
         entry(grid,"Вдали от крыла, м","far","1")
@@ -204,6 +212,7 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Первый ряд, мм","first","0.8")
         entry(grid,"Рост ряда, раз","growth","1.2")
         self.thickness = note(grid,"")
+        self.local_panel = grid = row(self.gmsh_panel)
         heading(grid,"Локальное сгущение")
         line = row(grid)
         button(line,"Сгустить",lambda:self.refinement(True),lambda:not self.imported)
@@ -223,6 +232,8 @@ class WingWindow(tk.Toplevel):
         self.inputs.append(check)
         self.targets = note(grid,"")
         self.update_layer()
+        grid = self.gmsh_panel
+        self.domain_panel = grid = row(grid)
         heading(grid,"Цилиндр · ось Z")
         entry(grid,"Радиус, м","margin","5")
         entry(grid,"За законцовкой, м","downstream","4")
@@ -274,7 +285,7 @@ class WingWindow(tk.Toplevel):
         bar.pack(fill="x")
         self.modes = {}
         for mode in (MODEL,WALL,SYM,SLICE,TIP,DOMAIN):
-            btn = action(bar,mode,lambda mode=mode:self.switch(mode))
+            btn = action(bar,"Торец · 50 % X" if mode==TIP else mode,lambda mode=mode:self.switch(mode))
             btn.pack(side="left",padx=2)
             self.modes[mode]=btn
         action(bar,"Вписать",lambda:self.view.fit()).pack(side="right",padx=2)
@@ -304,8 +315,7 @@ class WingWindow(tk.Toplevel):
         self.view.pack(fill="both",expand=True)
         for key in ("span_count","cb_rows","cb_first","cb_growth"):
             self.values[key].trace_add("write",self.cb_changed)
-        self.last_cb_mode = self.cb_mode.get()
-        self.cb_mode.trace_add("write",self.mode_changed)
+        self.last_cb_mode = self.cb_choice.current()
         for key in ("far","margin","downstream","transition","layers","first","growth","near",*LOCAL_KEYS):
             self.values[key].trace_add("write",self.gmsh_changed)
         for key in ("layers","first","growth","near",*LOCAL_KEYS):
@@ -459,8 +469,18 @@ class WingWindow(tk.Toplevel):
         elif self.view.mode==MODEL:
             self.switch(WALL)
 
+    def choose_builder(self,*_):
+        if self.paired:
+            self.builder.current(1)
+        panel, other = ((self.cb_panel,self.gmsh_panel) if self.builder.current()==0
+                        else (self.gmsh_panel,self.cb_panel))
+        if not panel.winfo_manager():
+            other.pack_forget()
+            panel.pack(fill="x")
+            self.invalidate(changed=self.grid_kind is not None)
+
     def mode_changed(self,*_):
-        mode = self.cb_mode.get()
+        mode = self.cb_choice.current()
         if mode!=self.last_cb_mode:
             self.last_cb_mode = mode
             self.cb_changed()
@@ -520,7 +540,7 @@ class WingWindow(tk.Toplevel):
             self.view.cut = cut_plane(mesh.grid,mesh.mid_x,along_x=True)
             self.view.anchor = np.array([mesh.mid_x,mesh.mid_y,mesh.span])
             self.view.zoom = 5.
-            self.tip.configure(text="Сечение через середину концевой хорды · по горизонтали Z, по вертикали Y")
+            self.tip.configure(text=f"Разрез Y–Z при X = {mesh.mid_x:.4g} м · 50 % проекции концевой хорды · по горизонтали Z")
         self.domain.configure(state="normal" if mode in (SLICE,SYM,TIP) else "disabled")
         for key,btn in self.modes.items():
             btn.configure(bg=FIELD if key!=mode else "#265366",fg=TEXT if key!=mode else ACCENT,
@@ -616,7 +636,7 @@ class WingWindow(tk.Toplevel):
             mask,marked,total = result
             def fraction(n,d):
                 return f"{n:,} / {d:,}  ({100*n/d:.2f} %)".replace(","," ") if d else "нет ячеек"
-            lines = [self.cb_modes[self.cb_mode.get()],"Всего   "+fraction(marked.sum(),total.sum())]
+            lines = [self.applied_mode,"Всего   "+fraction(marked.sum(),total.sum())]
             for zone,m,t in zip(det.ZONES,marked,total):
                 lines.append(zone+"   "+fraction(m.sum(),t.sum()))
                 for name,n,d in zip(("Гекс.","Призмы"),m,t):
@@ -637,6 +657,8 @@ class WingWindow(tk.Toplevel):
             widget.configure(state="normal" if on else "disabled",bg=ACCENT if primary and on else FIELD)
         for field in self.inputs:
             field.configure(state="disabled" if self.busy or (self.imported and field in self.grid_inputs) else "normal")
+        self.builder.configure(state="disabled" if self.busy or self.paired else "readonly")
+        self.cb_choice.configure(state="disabled" if self.busy else "readonly")
         for combo in (self.body,self.loop):
             combo.configure(state="disabled" if self.busy else "readonly")
 
@@ -697,7 +719,8 @@ class WingWindow(tk.Toplevel):
         if path:
             self.load(path)
 
-    def load(self,path):
+    def load(self,path,paired=False):
+        self.paired = False
         self.invalidate()
         self.view.set_model(None)
         self.info.configure(text="")
@@ -721,13 +744,27 @@ class WingWindow(tk.Toplevel):
             count = len(self.doc.bodies)
             self.write(f"{path} · {self.doc.unit} · тел и оболочек {count}")
             self.filename.configure(text=f"{self.doc.source.name} · {self.doc.unit} · тел / оболочек {count}")
-            self.body.configure(values=list(range(1,count+1)))
-            self.body.current(0)
+            self.body.configure(values=[*range(1,count+1)]+(["1 + 2 · вместе"] if count==2 else []))
+            if paired and count==2:
+                self.refinement(False)
+                for key,value in dict(near=".02",far="1",transition="3",layers="6",first="0.6",
+                                      growth="1.2",margin="5",downstream="4",chord="1",area="2").items():
+                    self.values[key].set(value)
+            self.body.current(2 if paired and count==2 else 0)
             self.select()
         self.run(read,show)
 
     def select(self):
-        self.shape = self.doc.bodies[self.body.current()]
+        self.paired = self.body.current()==len(self.doc.bodies)
+        if self.paired:
+            self.local_panel.pack_forget()
+        elif not self.local_panel.winfo_manager():
+            self.local_panel.pack(fill="x",pady=3,before=self.domain_panel)
+        if self.paired:
+            self.shape = tuple(self.doc.bodies)
+            self.choose_builder()
+        else:
+            self.shape = self.doc.bodies[self.body.current()]
         self.inspect()
 
     def inspect(self):
@@ -737,7 +774,15 @@ class WingWindow(tk.Toplevel):
         self.loop.set("")
         self.loop.configure(values=())
         self.invalidate()
-        self.run(lambda: (*self.cad.diagnose(self.shape), self.cad.surface(self.shape)), self.inspected)
+        if self.paired:
+            def inspect_pair():
+                data = [self.cad.diagnose(body) for body in self.shape]
+                text = "Два тела · общий расчёт Gmsh. Силы суммарные. Проверьте площадь и хорду.\n"
+                text += "\n".join(f"{i+1} · {d[0]}" for i,d in enumerate(data))
+                return text,0,all(d[2] for d in data),np.vstack([self.cad.surface(b) for b in self.shape])
+            self.run(inspect_pair,self.inspected)
+        else:
+            self.run(lambda: (*self.cad.diagnose(self.shape), self.cad.surface(self.shape)), self.inspected)
 
     def inspected(self,result):
         text,count,self.ready,triangles = result
@@ -797,9 +842,7 @@ class WingWindow(tk.Toplevel):
         first = self.number("cb_first")/100
         growth = self.number("cb_growth")
         h = wall_levels(rows,first,growth)
-        return dict(rows=rows,first=first,growth=growth,compact=self.cb_mode.get()!=0,
-                    relax_tip=self.cb_mode.get()>=2,grade_span=self.cb_mode.get()>=3,thin_tail=self.cb_mode.get()>=4,
-                    match_section=self.cb_mode.get()>=5,match_cap=self.cb_mode.get()==6),h
+        return dict(rows=rows,first=first,growth=growth),h
 
     def update_cb(self,*_):
         try:
@@ -809,6 +852,9 @@ class WingWindow(tk.Toplevel):
             self.cb_info.configure(text=str(exc) if str(exc).startswith("C-блок") else "Введите числа, количество рядов — целое",fg="#ffb28e")
 
     def demo_cblock(self,from_step=False):
+        if self.paired:
+            self.write("Для двух тел выберите Gmsh")
+            return
         self.invalidate()
         try:
             count = int(self.values["span_count"].get())
@@ -829,18 +875,23 @@ class WingWindow(tk.Toplevel):
         name = self.doc.source.name if from_step else "NACA 0012"
         self.grid_kind = "cblock"
         revision = self.grid_revision
-        mode_name = self.cb_modes[self.cb_mode.get()]
+        mode = self.cb_choice.current()-1
         def build_demo():
             from .wing_cblock import demo
             geometry = self.cad.planform_section(shape) if from_step else None
-            case = demo(root,count,geometry,**settings)
-            return case, Volume(case/"preview.npz"), geometry
+            from . import wing_auto
+            if mode<0:
+                case,mesh,chosen,info = wing_auto.build(root,count,geometry,settings,self.report)
+                return case,mesh,geometry,"Авто · "+self.cb_modes[chosen]+"\n"+info
+            case = demo(root,count,geometry,**settings,**wing_auto.settings(mode))
+            return case, Volume(case/"preview.npz"), geometry, self.cb_modes[mode]
 
         def ready(result):
             if revision!=self.grid_revision:
                 return
             from .wing_cblock import reference_lengths
-            case,mesh,geometry = result
+            case,mesh,geometry,mode_name = result
+            self.applied_mode = mode_name.splitlines()[0]
             chord,span,ratio,shift = geometry[2:6] if from_step else (1.,2.,1.,0.)
             angle = geometry[6] if from_step and len(geometry)>6 else 0.
             mac,area = reference_lengths(chord,span,ratio,angle)
@@ -879,9 +930,12 @@ class WingWindow(tk.Toplevel):
             self.run(read,lambda result:self.grid_ready(result,source) if revision==self.grid_revision else None)
             return
         self.grid_kind = "gmsh"
+        if self.paired:
+            self.source.configure(text="Крыло + закрылок · общий патч wing. Силы по обоим телам.")
         try:
             layers = self.layer_args()
-            layers.update({key:self.number(key) for key in LOCAL_KEYS})
+            if not self.paired:
+                layers.update({key:self.number(key) for key in LOCAL_KEYS})
             sizes = [self.number(k) for k in ("near","far","margin","downstream","transition")]
         except ValueError:
             self.write("Ошибка · введите числовые параметры сетки")
