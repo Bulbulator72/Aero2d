@@ -11,7 +11,7 @@ from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
 from OCP.Interface import Interface_Static
 
 
-def wing():
+def profile_wire():
     # Coordinates in mm. Add a quadratic wedge of total thickness 20 mm at TE.
     p = TColgp_HArray1OfPnt(1, 81)
     for i in range(-40, 41):
@@ -22,7 +22,11 @@ def wing():
     fit.Perform()
     wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(fit.Curve()).Edge(),
                                    BRepBuilderAPI_MakeEdge(fit.Curve().EndPoint(), fit.Curve().StartPoint()).Edge())
-    return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(wire.Wire(), True).Face(), gp_Vec(0,0,2000)).Shape()
+    return wire.Wire()
+
+
+def wing():
+    return BRepPrimAPI_MakePrism(BRepBuilderAPI_MakeFace(profile_wire(), True).Face(), gp_Vec(0,0,2000)).Shape()
 
 
 if __name__ == "__main__":

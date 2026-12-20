@@ -71,3 +71,40 @@ def test_blunt_step(tmp_path):
     assert ((x>1.01)&(x<1.05)&(abs(y)<.008)&(z<2)).any()
     if os.getenv("WING_FOAM"):
         fo.convert(case,os.environ["WING_FOAM"])
+
+
+def test_swept_tip_and_fixed_cylinder(tmp_path):
+    pytest.importorskip("OCP")
+    pytest.importorskip("gmsh")
+    pytest.importorskip("vtkmodules")
+    from aero2d import wing_cad as cad
+    from aero2d.wing_view import Volume
+    from pathlib import Path
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_swept.step"
+    geo = cad.planform_section(cad.load(step).bodies[0])
+    _,origin,c,span,ratio,shift = geo
+    np.testing.assert_allclose([c,span,ratio,shift],[1.,2.,.7,.55],atol=1.e-6)
+    np.testing.assert_allclose(cb.reference_lengths(c,span,ratio),[.8588235294,1.7],atol=1.e-6)
+    case = cb.generate(tmp_path,geometry=geo)
+    mesh = Volume(case/"preview.npz")
+    assert mesh.swept and (mesh.q>0).all()
+    for fraction in (0.,.5,1.):
+        xy = mesh.wall_cut(span*fraction) if fraction<1 else mesh.wall[mesh.wall[:,:,2]==mesh.span][:,:2]
+        np.testing.assert_allclose([xy[:,0].min(),xy[:,0].max()],
+                                   [.55*fraction,1+.25*fraction],atol=2.e-6)
+    for faces,_ in mesh.boundary["farfield"]:
+        side = faces[faces[:,:,2]<span+3.99]
+        if len(side):
+            np.testing.assert_allclose(np.linalg.norm(side[:,:2]-origin-[c/2,0],axis=1),5*c,atol=1.e-6)
+    if os.getenv("WING_FOAM"):
+        fo.convert(case,os.environ["WING_FOAM"])
+
+
+@pytest.mark.parametrize("ratio,offset",[(1.,.4),(.7,0.),(.85,-.2)])
+def test_planform_mapping(ratio,offset):
+    xyz = np.array([[.2,0.,0.],[1.,.1,1.],[1.,.1,2.],[1.,.1,4.],[5.5,0.,2.]])
+    cb.deform(xyz,2.,ratio,offset)
+    np.testing.assert_allclose(xyz[0],[.2,0.,0.])
+    np.testing.assert_allclose(xyz[1],[(1+ratio+offset)/2,.05*(1+ratio),1.])
+    np.testing.assert_allclose(xyz[2:4,:2],[[ratio+offset,.1*ratio]]*2)
+    np.testing.assert_allclose(xyz[-1],[5.5,0.,2.])

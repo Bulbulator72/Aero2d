@@ -1,4 +1,4 @@
-"""Experimental straight half-wing. Run in its own process (Gmsh owns global state)."""
+"""Experimental swept half-wing. Run in its own process (Gmsh owns global state)."""
 from pathlib import Path
 import numpy as np
 
@@ -109,20 +109,40 @@ def sweep(mesh, extra, cap, z, count):
     return np.vstack(points),elements
 
 
+def reference_lengths(chord,span,ratio):
+    """Mean aerodynamic chord and projected area of one trapezoidal half-wing."""
+    return (2*chord*(1+ratio+ratio**2)/(3*(1+ratio)),span*chord*(1+ratio)/2)
+
+
+def deform(points, span, ratio, offset):
+    """Work in root chords. Freeze the tip shape beyond the wing and the cylinder rim."""
+    if ratio==1 and offset==0:
+        return
+    xy = points[:,:2]
+    r = np.linalg.norm(xy-[.5,0],axis=1)
+    u = np.clip((r-1.6)/3.2,0.,1.)
+    blend = (1-u*u*(3-2*u))*np.minimum(points[:,2]/span,1.)
+    xy += blend[:,None]*((ratio-1)*xy+[offset,0.])
+
+
 def generate(parent, count=24, geometry=None):
     import gmsh as g
     import tempfile
     import shutil
     from .wing_foam import TEMPLATE
-    contour,origin,chord,span = geometry if geometry is not None else (None,np.zeros(2),1.,2.)
+    contour,origin,chord,span = geometry[:4] if geometry is not None else (None,np.zeros(2),1.,2.)
+    ratio,shift = geometry[4:] if geometry is not None and len(geometry)>4 else (1.,0.)
+    if ratio<=0 or max(abs(shift),abs(shift+(ratio-1)*chord))>=3*chord:
+        raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
     mesh = section(contour)
-    z = planes(span/chord,4.,count,.32 if geometry is not None else None)
+    z = planes(span/chord,4.,count,.32*min(1.,ratio) if geometry is not None else None)
     g.initialize([],readConfigFiles=False)
     try:
         g.option.setNumber("General.Terminal",0)
         g.option.setNumber("General.NumThreads",1)
         extra,cap = tip(g,mesh,.012 if geometry is not None else .014)
         points,blocks = sweep(mesh,extra,cap,z,count)
+        deform(points,span/chord,ratio,shift/chord)
         points *= chord
         points[:,:2] += origin
         z *= chord
@@ -179,8 +199,8 @@ def demo(parent, count=24, geometry=None):
         source = ""
         if geometry is not None:
             source = str(Path(work)/"section.npz")
-            contour,origin,chord,span = geometry
-            np.savez(source,contour=contour,origin=origin,chord=chord,span=span)
+            contour,origin,chord,span = geometry[:4]
+            np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
                                  str(Path(__file__).resolve().parents[1]),str(root),str(count),source],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
@@ -194,5 +214,5 @@ def worker():
     geometry = None
     if sys.argv[4]:
         with np.load(sys.argv[4]) as data:
-            geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"])
+            geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"]),*data["plan"]
     print(generate(sys.argv[2],int(sys.argv[3]),geometry))

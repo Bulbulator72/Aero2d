@@ -228,7 +228,15 @@ def surface(shape):
 
 
 def straight_section(shape):
-    """Check that the selected solid equals its root swept along Z. SI units."""
+    """Compatibility entry point for the constant-section generator."""
+    result = planform_section(shape)
+    if result[4:] != (1.,0.):
+        raise ValueError("Требуется прямое крыло постоянного сечения")
+    return result[:4]
+
+
+def planform_section(shape):
+    """Validate a linear loft of similar, untwisted profiles. SI coordinates."""
     import numpy as np
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
@@ -246,12 +254,41 @@ def straight_section(shape):
     wires = list(parts(roots[0],TopAbs_WIRE)) if len(roots)==1 else []
     if len(wires)!=1:
         raise ValueError("Нужна одна корневая грань без отверстий")
-    swept = BRepPrimAPI_MakePrism(roots[0],gp_Vec(0,0,Z)).Shape()
+    tips = [f for f in parts(body,TopAbs_FACE) if abs(bounds(f)[2]-Z)<=2*tol]
+    if len(tips)!=1 or len(list(parts(tips[0],TopAbs_WIRE)))!=1:
+        raise ValueError("Нужна плоская законцовка без отверстий")
+    x,y,_,X,Y,_ = bounds(roots[0])
+    tx,ty,_,tX,tY,_ = bounds(tips[0])
+    chord = X-x
+    if chord<=tol or tX-tx<=tol:
+        raise ValueError("Не удалось определить хорды")
+    ratio = (tX-tx)/chord
+    shift = tx-x
+    if abs(shift)<tol and abs(ratio-1)*chord<tol:
+        ratio,shift = 1.,0.
+        swept = BRepPrimAPI_MakePrism(roots[0],gp_Vec(0,0,Z)).Shape()
+    else:
+        from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+        # Construct the expected tip from the root, not from arbitrary tip edges.
+        # Compare the entire resulting ruled solid with the CAD volume below.
+        wire = TopoDS.Wire_s(wires[0])
+        tr = gp_Trsf()
+        tr.SetScale(gp_Pnt(0,0,0),ratio)
+        dy = .5*(ty+tY-ratio*(y+Y))
+        tr.SetTranslationPart(gp_Vec(tx-ratio*x,dy,Z))
+        end = TopoDS.Wire_s(BRepBuilderAPI_Transform(wire,tr,True).Shape())
+        loft = BRepOffsetAPI_ThruSections(True,True)
+        loft.AddWire(wire)
+        loft.AddWire(end)
+        loft.Build()
+        if not loft.IsDone():
+            raise ValueError("Не удалось проверить трапециевидное крыло")
+        swept = loft.Shape()
     overlap = BRepAlgoAPI_Common(body,swept)
     v = measure(body,True)
     if (not overlap.IsDone() or abs(abs(measure(swept,True))-v)>1.e-6*v
             or abs(abs(measure(overlap.Shape(),True))-v)>1.e-6*v):
-        raise ValueError("C-блок требует прямое крыло постоянного сечения с плоским торцом")
+        raise ValueError("Требуются подобные профили, линейная стреловидность и сужение без крутки")
     walk = BRepTools_WireExplorer(TopoDS.Wire_s(wires[0]))
     pts = []
     while walk.More():
@@ -293,4 +330,6 @@ def straight_section(shape):
         raise ValueError("Сечение недостаточно точно передаёт площадь профиля. Выберите Gmsh.")
     center = (a[-1]+b[-1])/2
     contour = np.column_stack((np.r_[u[::-1],u[1:]],np.r_[a[::-1],b[1:]]-center))
-    return contour,np.array([x,center*chord]),chord,Z
+    if (ratio!=1 or shift!=0) and abs(dy-(1-ratio)*center*chord)>2*tol:
+        raise ValueError("Требуется крыло без поперечного V и крутки")
+    return contour,np.array([x,center*chord]),chord,Z,ratio,shift

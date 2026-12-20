@@ -28,10 +28,10 @@ def measure(mesh):
     mesh.boundary = {"wing":[],"symmetryRoot":[],"farfield":[]}
     swept = t.shape[1]==8
     if swept:
-        # Parallel extrusion, corner Jacobian ratios equal those of the XY base.
-        xy = p[t[:,:4],:2]
-        a,b = np.roll(xy,-1,1)-xy,np.roll(xy,1,1)-xy
-        jac = a[:,:,0]*b[:,:,1]-a[:,:,1]*b[:,:,0]
+        # Both end faces lie in constant-Z planes. The common dz cancels.
+        xy = p[t,:2].reshape(len(t),2,4,2)
+        a,b = np.roll(xy,-1,2)-xy,np.roll(xy,1,2)-xy
+        jac = (a[...,0]*b[...,1]-a[...,1]*b[...,0]).reshape(len(t),8)
         det[:len(t)] = jac.min(1)/jac.max(1)
     for size in (3,4):
         if size==4 and not len(r):

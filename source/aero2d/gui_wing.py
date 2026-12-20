@@ -125,6 +125,9 @@ class WingWindow(tk.Toplevel):
             example = Path(__file__).resolve().parents[2]/"source/benchmarks/openfoam_halfwing/wing_mm.step"
         if example.exists():
             button(row(geo),"Загрузить пример полукрыла",lambda:self.load(example))
+            taper = example.with_name("wing_swept.step")
+            if taper.is_file():
+                button(row(geo),"Пример · стреловидная трапеция",lambda:self.load(taper))
             self.demo_file = example.parent/"result/fields40.zip"
             if self.demo_file.is_file():
                 button(row(geo),"Посмотреть готовый расчёт 3D",lambda:self.show_results(self.demo_file))
@@ -160,7 +163,7 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Интервалов по полуразмаху","span_count","24")
         note(grid,"12–40 интервалов. На торце 8 рядов, рост 1,3 раза.")
         button(row(grid),"C-блок из STEP…",lambda:self.demo_cblock(True),lambda:self.ready,True)
-        note(grid,"Прямое полукрыло постоянного сечения. Хорда вдоль X, корень на Z = 0. Высота первого ряда — 0,2 % хорды.")
+        note(grid,"Прямое или трапециевидное крыло без крутки. Хорды вдоль X, размах вдоль +Z. Первый ряд у профиля — 0,2 % местной хорды.")
         button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
         note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
         self.grid_inputs = len(self.inputs)
@@ -425,7 +428,7 @@ class WingWindow(tk.Toplevel):
             self.view.cut = cut_plane(mesh.grid,mesh.mid_x,along_x=True)
             self.view.anchor = np.array([mesh.mid_x,mesh.mid_y,mesh.span])
             self.view.zoom = 5.
-            self.tip.configure(text="Сечение по середине хорды · по горизонтали Z, по вертикали Y")
+            self.tip.configure(text="Сечение через середину концевой хорды · по горизонтали Z, по вертикали Y")
         self.domain.configure(state="normal" if mode in (SLICE,SYM,TIP) else "disabled")
         for key,btn in self.modes.items():
             btn.configure(bg=FIELD if key!=mode else "#265366",fg=TEXT if key!=mode else ACCENT,
@@ -446,7 +449,7 @@ class WingWindow(tk.Toplevel):
             self.write("Нет крыла в сечении. Измените Z.")
             return
         x = xy[:,0].max()
-        chord = np.ptp(mesh.wall[:,:,0])
+        chord = np.ptp(xy[:,0])
         y = xy[xy[:,0]>=x-.002*chord,1]
         length = self.number("length")/chord if not self.imported and self.number("wake") else 1.
         self.view.fit()
@@ -666,18 +669,24 @@ class WingWindow(tk.Toplevel):
         name = self.doc.source.name if from_step else "NACA 0012"
         def build_demo():
             from .wing_cblock import demo
-            geometry = self.cad.straight_section(shape) if from_step else None
+            geometry = self.cad.planform_section(shape) if from_step else None
             case = demo(root,count,geometry)
-            return case, Volume(case/"preview.npz")
+            return case, Volume(case/"preview.npz"), geometry
+
         def ready(result):
-            mesh = result[1]
-            chord = np.ptp(mesh.wall[:,:,0])
-            self.values["chord"].set(f"{chord:.9g}")
-            self.values["area"].set(f"{chord*mesh.span:.9g}")
-            self.grid_ready(result,Path(name))
-            self.source.configure(text=f"C-блок · {name} · {count} интервалов · торец 8 рядов от {2*chord:.4g} мм")
+            from .wing_cblock import reference_lengths
+            case,mesh,geometry = result
+            chord,span,ratio,shift = geometry[2:] if from_step else (1.,2.,1.,0.)
+            mac,area = reference_lengths(chord,span,ratio)
+            self.values["chord"].set(f"{mac:.9g}")
+            self.values["area"].set(f"{area:.9g}")
+            self.grid_ready((case,mesh),Path(name))
+            self.source.configure(text=f"C-блок · {name} · {count} интервалов\n"
+                                  f"Хорды {chord:.4g} / {chord*ratio:.4g} м · сдвиг {shift:.4g} м\n"
+                                  f"САХ {mac:.4g} м · площадь {area:.4g} м²")
             self.switch(SYM)
             edge = mesh.wall.reshape(-1,3)
+            edge = edge[edge[:,2]==0]
             edge = edge[edge[:,0]>=edge[:,0].max()-chord*1e-6]
             self.view.anchor = np.array([edge[:,0].max(),edge[:,1].mean(),0.])
             self.view.zoom = 3.
@@ -727,7 +736,7 @@ class WingWindow(tk.Toplevel):
                  f"Тетраэдров {n:,}   ·   SICN мин. {mesh.q[:n].min():.3g}"]
         if mesh.swept:
             lines[1] = f"Гексаэдров {n:,}   ·   призм {len(mesh.prisms):,}"
-            lines.append("Сечение постоянно до законцовки. Экспорт для Gmsh, без обратного импорта в Aero2D.")
+            lines.append("Слои следуют за сечениями крыла. Экспорт для Gmsh, без обратного импорта в Aero2D.")
         elif len(mesh.prisms):
             lines += [f"Стык Vmax/Vmin   медиана {np.median(mesh.jump):.3g}   макс. {mesh.jump.max():.3g}",
                       f"Призм {len(mesh.prisms):,}   ·   SICN мин. {mesh.q[n:].min():.3g}",

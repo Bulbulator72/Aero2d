@@ -90,17 +90,22 @@ def check(app_dir):
                 win.values["layers"].set("0")
                 assert "Только тетраэдры" in win.thickness["text"]
                 assert win.view.mesh is None and win.view.mode == MODEL
+                win.load(ROOT/"benchmarks/openfoam_halfwing/wing_swept.step")
+            elif n==4:
+                assert win.ready
                 from unittest.mock import patch
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work):
                     win.demo_cblock(True)
-            elif n==4:
+            elif n==5:
                 mesh = win.view.mesh
                 assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
                 assert win.view.mode==SYM and len(mesh.cells)>0 and len(mesh.prisms)>0
                 assert len(mesh.boundary["wing"])==2 and mesh.volumes.min()>0
+                assert abs(win.number("area")-1.7)<1.e-5
+                assert abs(win.number("chord")-.8588235294)<1.e-5
                 win.switch(TIP)
                 assert win.view.cut and win.view.mode==TIP
-                assert all(abs(f[:,:,0]-.5).max()<1.e-6 for f,_ in win.view.cut if len(f))
+                assert all(abs(f[:,:,0]-.9).max()<1.e-6 for f,_ in win.view.cut if len(f))
                 win.view.draw()
                 win.switch(SLICE)
                 win.view.draw()
