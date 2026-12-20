@@ -155,3 +155,34 @@ def test_reverse_rotation():
     assert np.degrees(np.arctan2(*xyz[0,1::-1]))==pytest.approx(-2.5)
     assert np.degrees(np.arctan2(*xyz[1,1::-1]))==pytest.approx(-5)
     np.testing.assert_allclose(xyz[2],[5.5,0.,1.])
+
+
+@pytest.mark.parametrize("count",[12,16,24,40])
+def test_custom_layers(count):
+    z = cb.planes(2,4,count,.098,rows=10,first=.0015,growth=1.2,compact=True)
+    dz = np.diff(z)
+    assert z[count]==2 and z[-1]==6
+    np.testing.assert_allclose(dz[count:count+10],.0015*1.2**np.arange(10))
+    assert dz[count:].max()<=.09800001
+    assert (dz>0).all()
+    if count==24:
+        assert dz[:count].max()<.138
+
+
+@pytest.mark.parametrize("args",[(0,.002,1.3),(25,.002,1.3),(8,0,1.2),
+                                 (8,np.nan,1.2),(8,.002,1.6),(24,.005,1.3)])
+def test_bad_wall_settings(args):
+    with pytest.raises(ValueError):
+        cb.wall_levels(*args)
+
+
+def test_custom_section():
+    pytest.importorskip("gmsh")
+    mesh = cb.section(rows=10,first=.0015,growth=1.2)
+    assert mesh.wall_layer_counts==(10,)
+
+
+def test_thin_first_row_with_standard_span_budget():
+    z = cb.planes(2,4,24,.224,first=.0001)
+    assert np.all(np.diff(z)>0)
+    assert z[25]-z[24]==pytest.approx(.0001)

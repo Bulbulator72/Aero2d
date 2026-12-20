@@ -164,9 +164,22 @@ class WingWindow(tk.Toplevel):
         grid = self.generator
         heading(grid,"C-блок 3D · эксперимент")
         entry(grid,"Интервалов по полуразмаху","span_count","24")
-        note(grid,"12–40 интервалов. На торце 8 рядов, рост 1,3 раза.")
+        entry(grid,"Рядов у крыла и торца","cb_rows","8")
+        entry(grid,"Первый ряд, % хорды","cb_first","0.2")
+        entry(grid,"Рост высоты ряда, раз","cb_growth","1.3")
+        self.cb_info = note(grid,"")
+        self.cb_compact = tk.BooleanVar(self,value=False)
+        check = tk.Checkbutton(grid,text="Уменьшить вытянутость по Z",variable=self.cb_compact,
+                               anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
+                               activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
+        check.pack(fill="x")
+        self.inputs.append(check)
+        note(grid,"12–40 интервалов по размаху. Галочка добавляет ячейки за торцом. У профиля шаг в % местной хорды, на торце — корневой.")
+        for key in ("cb_rows","cb_first","cb_growth"):
+            self.values[key].trace_add("write",self.update_cb)
+        self.update_cb()
         button(row(grid),"C-блок из STEP…",lambda:self.demo_cblock(True),lambda:self.ready,True)
-        note(grid,"Подобные профили с прямыми образующими. Корневая хорда вдоль X, размах вдоль +Z. Первый ряд у профиля — 0,2 % местной хорды.")
+        note(grid,"Подобные профили с прямыми образующими. Корневая хорда вдоль X, размах вдоль +Z.")
         button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
         note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
         self.grid_inputs = len(self.inputs)
@@ -657,6 +670,21 @@ class WingWindow(tk.Toplevel):
         if name:
             self.run(lambda: self.cad.export(self.shape,name,self.doc.source),lambda _: self.write(name))
 
+    def cb_settings(self):
+        from .wing_cblock import wall_levels
+        rows = int(self.values["cb_rows"].get())
+        first = self.number("cb_first")/100
+        growth = self.number("cb_growth")
+        h = wall_levels(rows,first,growth)
+        return dict(rows=rows,first=first,growth=growth,compact=self.cb_compact.get()),h
+
+    def update_cb(self,*_):
+        try:
+            settings,h = self.cb_settings()
+            self.cb_info.configure(text=f"На торце в % хорды · слой {100*h[-1]:.3g} · последний ряд {100*(h[-1]-h[-2]):.3g}",fg=ACCENT)
+        except ValueError as exc:
+            self.cb_info.configure(text=str(exc) if str(exc).startswith("C-блок") else "Введите числа, количество рядов — целое",fg="#ffb28e")
+
     def demo_cblock(self,from_step=False):
         try:
             count = int(self.values["span_count"].get())
@@ -664,6 +692,11 @@ class WingWindow(tk.Toplevel):
                 raise ValueError
         except ValueError:
             self.write("Ошибка · введите целое число интервалов по полуразмаху от 12 до 40")
+            return
+        try:
+            settings,h = self.cb_settings()
+        except ValueError:
+            self.write("Ошибка · "+self.cb_info.cget("text"))
             return
         root = filedialog.askdirectory(parent=self,title="Новый кейс C-блока · латиница без пробелов")
         if not root:
@@ -673,7 +706,7 @@ class WingWindow(tk.Toplevel):
         def build_demo():
             from .wing_cblock import demo
             geometry = self.cad.planform_section(shape) if from_step else None
-            case = demo(root,count,geometry)
+            case = demo(root,count,geometry,**settings)
             return case, Volume(case/"preview.npz"), geometry
 
         def ready(result):
@@ -688,6 +721,8 @@ class WingWindow(tk.Toplevel):
             self.source.configure(text=f"C-блок · {name} · {count} интервалов\n"
                                   f"Хорды {chord:.4g} / {chord*ratio:.4g} м · сдвиг {shift:.4g} м\n"
                                   f"Поворот торца от X к Y {np.degrees(angle):+.2f}°\n"
+                                  f"Рядов {len(h)} · первый у корня {1000*h[0]*chord:.4g} мм\n"
+                                  f"Слой на торце {1000*h[-1]*chord:.4g} мм · рост {settings['growth']:g}\n"
                                   f"САХ {mac:.4g} м · площадь {area:.4g} м²")
             self.switch(SYM)
             edge = mesh.wall.reshape(-1,3)

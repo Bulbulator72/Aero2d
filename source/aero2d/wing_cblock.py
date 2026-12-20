@@ -3,12 +3,26 @@ from pathlib import Path
 import numpy as np
 
 
-def section(contour=None):
+def wall_levels(rows,first,growth):
+    from .wing_layers import levels
+    if not (4<=rows<=24 and .0001<=first<=.005 and 1<=growth<=1.5):
+        raise ValueError("C-блок · 4–24 ряда, первый 0,01–0,5 % хорды, рост 1–1,5")
+    h = levels(rows,first,growth)
+    if h[-1]>.10:
+        raise ValueError("C-блок · толщина превышает 10 % хорды, уменьшите рост или число рядов")
+    return h
+
+
+def section(contour=None,rows=8,first=.002,growth=1.3):
     from .cblock import build_cblock_mesh
     from .geometry import Airfoil, naca4
     profile = naca4("0012",60) if contour is None else Airfoil(*contour.T)
-    return build_cblock_mesh([profile],1.,.002,1.3,.047,5.,1.,
-                             [],.035,.035,.42,flow_alpha=0.,layer_count=8,blunt_step=.004)
+    thickness = wall_levels(rows,first,growth)[-1]
+    # Preserve the original rounded profile thickness for the legacy preset.
+    if (rows,first,growth)==(8,.002,1.3):
+        thickness = .047
+    return build_cblock_mesh([profile],1.,first,growth,thickness,5.,1.,
+                             [],.035,.035,.42,flow_alpha=0.,layer_count=rows,blunt_step=.004)
 
 
 def tip(g, mesh, size=.014):
@@ -51,14 +65,11 @@ def _expand(distance, first, count, limit):
     return widths(hi)
 
 
-def planes(span, clearance, count, outer_limit=None):
-    from .wing_layers import levels
+def planes(span, clearance, count, outer_limit=None, *, rows=8, first=.002, growth=1.3, compact=False):
     if not (np.isfinite([span,clearance]).all() and span>0 and clearance>0
             and isinstance(count,int) and 12<=count<=40):
         raise ValueError("Число интервалов по полуразмаху должно быть целым от 12 до 40")
-    # Keep eight normal rows on the tip. Continue each level through the
-    # exterior so that all lateral faces have exactly one matching neighbour.
-    h = levels(8,.002,1.3)
+    h = wall_levels(rows,first,growth)
     last = h[-1]-h[-2]
     remaining = clearance-h[-1]
     if remaining<last:
@@ -67,12 +78,27 @@ def planes(span, clearance, count, outer_limit=None):
     limit = clearance if outer_limit is None else outer_limit
     if not last<=limit<=clearance:
         raise ValueError("Недопустимый внешний шаг")
+    if remaining>limit*150:
+        raise ValueError("Слишком много рядов за торцом. Увеличьте шаг по Z.")
     while np.minimum(last*1.32**np.arange(n),limit).sum()<remaining:
         n += 1
     tail = _expand(remaining,last,n,limit)
     # A coarse span grid may need a slightly larger step just inside the tip.
     start = max(h[0],span*.5/(1.5**count-1)*1.001)
     limit = span*.34 if count<18 else 2.4*span/count
+    if compact:
+        limit = 1.65*span/count
+    possible = start*1.5**np.arange(count)
+    if np.minimum(possible,limit).sum()<span:
+        # Keep the cap feasible even for short row budgets and thin first layers.
+        lo,hi = span/count,span
+        for _ in range(45):
+            mid = (lo+hi)/2
+            if np.minimum(possible,mid).sum()<span:
+                lo = mid
+            else:
+                hi = mid
+        limit = hi
     inside = _expand(span,start,count,limit)
     z = np.r_[0.,np.cumsum(inside[::-1]),span+h,span+h[-1]+np.cumsum(tail)]
     z[count],z[-1] = span,span+clearance
@@ -130,7 +156,7 @@ def deform(points, span, ratio, offset, angle=0., rise=0.):
     xy += blend[:,None]*(tip_xy-xy)
 
 
-def generate(parent, count=24, geometry=None):
+def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False):
     import gmsh as g
     import tempfile
     import shutil
@@ -140,8 +166,9 @@ def generate(parent, count=24, geometry=None):
     angle,rise = geometry[6:] if geometry is not None and len(geometry)>6 else (0.,0.)
     if ratio<=0 or max(abs(shift),abs(rise),abs(shift+(ratio-1)*chord))>=3*chord:
         raise ValueError("Смещение выходит за диапазон цилиндрической области C-блока")
-    mesh = section(contour)
-    z = planes(span/chord,4.,count,.32*min(1.,ratio) if geometry is not None else None)
+    limit = .14*min(1.,ratio) if compact else (.32*min(1.,ratio) if geometry is not None else None)
+    z = planes(span/chord,4.,count,limit,rows=rows,first=first,growth=growth,compact=compact)
+    mesh = section(contour,rows,first,growth)
     g.initialize([],readConfigFiles=False)
     try:
         g.option.setNumber("General.Terminal",0)
@@ -184,14 +211,14 @@ def generate(parent, count=24, geometry=None):
                  wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
-                 farfield=sizes[3,2]+sizes[3,3],z=z)
+                 farfield=sizes[3,2]+sizes[3,3],z=z,rows=rows,first=first,growth=growth,compact=compact)
         print(case,sizes,flush=True)
         return case
     finally:
         g.finalize()
 
 
-def demo(parent, count=24, geometry=None):
+def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -208,7 +235,8 @@ def demo(parent, count=24, geometry=None):
             contour,origin,chord,span = geometry[:4]
             np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
-                                 str(Path(__file__).resolve().parents[1]),str(root),str(count),source],
+                                 str(Path(__file__).resolve().parents[1]),str(root),str(count),source,
+                                 str(rows),str(first),str(growth),str(int(compact))],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
@@ -221,4 +249,5 @@ def worker():
     if sys.argv[4]:
         with np.load(sys.argv[4]) as data:
             geometry = data["contour"],data["origin"],float(data["chord"]),float(data["span"]),*data["plan"]
-    print(generate(sys.argv[2],int(sys.argv[3]),geometry))
+    print(generate(sys.argv[2],int(sys.argv[3]),geometry,rows=int(sys.argv[5]),
+                   first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8]))))
