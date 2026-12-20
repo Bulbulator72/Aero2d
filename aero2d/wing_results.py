@@ -36,14 +36,14 @@ def field(obj,key,n=1,points=False):
     return values
 
 
-def last_step(case):
+def last_step(case, at=None):
     steps = []
     for path in case.iterdir():
         try:
             t = float(path.name)
         except ValueError:
             continue
-        if path.is_dir() and math.isfinite(t) and t>0:
+        if path.is_dir() and math.isfinite(t) and t>0 and (at is None or t==at):
             steps.append((t,path))
     if not steps:
         raise ValueError("Нет записанного решения. Дождитесь записи полей U и p.")
@@ -61,12 +61,12 @@ def last_step(case):
 
 
 class Results:
-    def __init__(self,path):
+    def __init__(self,path,at=None):
         path = Path(path).resolve()
         if path.suffix.lower()!=".foam" or not path.is_file():
             raise ValueError("Выберите wing.foam в папке расчёта")
         self.name = path.parent.name
-        self.step,folder = last_step(path.parent)
+        self.step,folder = last_step(path.parent,at)
         counts = foam.patches(path.parent)
         reader = vtkOpenFOAMReader()
         errors = []
@@ -111,7 +111,7 @@ class Results:
         self.grid.GetCellData().AddArray(speeds)
         field(self.grid,"U",3,points=True)
         self.grid.GetPointData().SetActiveVectors("U")
-        self.lines,self.line_speed,self.arrows = streamlines(self.grid,self.wall)
+        self.lines,self.line_speed,self.arrows = streamlines(self.grid,self.wall) if at is None else ([],[],[])
 
     def section(self,z):
         return cut_plane(self.grid,z,"speed")
