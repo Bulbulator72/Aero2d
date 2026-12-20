@@ -168,13 +168,17 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Первый ряд, % хорды","cb_first","0.2")
         entry(grid,"Рост высоты ряда, раз","cb_growth","1.3")
         self.cb_info = note(grid,"")
-        self.cb_compact = tk.BooleanVar(self,value=False)
-        check = tk.Checkbutton(grid,text="Уменьшить вытянутость по Z",variable=self.cb_compact,
-                               anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
-                               activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
-        check.pack(fill="x")
-        self.inputs.append(check)
-        note(grid,"12–40 интервалов по размаху. Галочка добавляет ячейки за торцом. У профиля шаг в % местной хорды, на торце — корневой.")
+        self.cb_mode = tk.IntVar(self,value=0)
+        self.cb_modes = ("Обычный шаг","Уменьшить вытянутость по Z","Укрупнять за законцовкой")
+        self.cb_buttons = []
+        for mode,title in enumerate(self.cb_modes):
+            choice = tk.Radiobutton(grid,text=title,variable=self.cb_mode,value=mode,
+                                    anchor="w",bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
+                                    activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
+            choice.pack(fill="x")
+            self.inputs.append(choice)
+            self.cb_buttons.append(choice)
+        note(grid,"12–40 интервалов по размаху. У профиля шаг в % местной хорды, на торце — корневой. Укрупнение начинается после последнего ряда на торце.")
         for key in ("cb_rows","cb_first","cb_growth"):
             self.values[key].trace_add("write",self.update_cb)
         self.update_cb()
@@ -676,7 +680,8 @@ class WingWindow(tk.Toplevel):
         first = self.number("cb_first")/100
         growth = self.number("cb_growth")
         h = wall_levels(rows,first,growth)
-        return dict(rows=rows,first=first,growth=growth,compact=self.cb_compact.get()),h
+        return dict(rows=rows,first=first,growth=growth,compact=self.cb_mode.get()!=0,
+                    relax_tip=self.cb_mode.get()==2),h
 
     def update_cb(self,*_):
         try:
@@ -703,6 +708,7 @@ class WingWindow(tk.Toplevel):
             return
         shape = self.shape if from_step else None
         name = self.doc.source.name if from_step else "NACA 0012"
+        mode_name = self.cb_modes[self.cb_mode.get()]
         def build_demo():
             from .wing_cblock import demo
             geometry = self.cad.planform_section(shape) if from_step else None
@@ -719,6 +725,7 @@ class WingWindow(tk.Toplevel):
             self.values["area"].set(f"{area:.9g}")
             self.grid_ready((case,mesh),Path(name))
             self.source.configure(text=f"C-блок · {name} · {count} интервалов\n"
+                                  f"{mode_name}\n"
                                   f"Хорды {chord:.4g} / {chord*ratio:.4g} м · сдвиг {shift:.4g} м\n"
                                   f"Поворот торца от X к Y {np.degrees(angle):+.2f}°\n"
                                   f"Рядов {len(h)} · первый у корня {1000*h[0]*chord:.4g} мм\n"
