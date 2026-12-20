@@ -161,6 +161,7 @@ def rotation(yaw, pitch):
 class View(tk.Canvas):
     def __init__(self, parent):
         super().__init__(parent, bg=BG, highlightthickness=0, width=500,height=400)
+        self.foam_mask = None
         self.model = self.mesh = self.pending = self.image = None
         self.mode = MODEL
         self.whole = False
@@ -298,6 +299,43 @@ class View(tk.Canvas):
         self.create_line(w-24-spacing*scale,h-28,w-24,h-28,fill=TEXT,width=2)
         self.create_text(w-24,h-42,text=f"{spacing:g} м",anchor="e",fill=TEXT)
 
+    def set_foam_mask(self,mask):
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+        if self.mesh is not None and (mask is not None or self.foam_mask is not None):
+            data = self.mesh.grid.GetCellData()
+            data.RemoveArray("foamSmall")
+            if mask is not None:
+                array = numpy_to_vtk(mask.astype(np.uint8),deep=True)
+                array.SetName("foamSmall")
+                data.AddArray(array)
+        self.foam_mask = mask
+        self.schedule()
+
+    def draw_marked(self,pen,R,mid,center,scale,w,h):
+        mesh = self.mesh
+        if self.mode in (SLICE,TIP):
+            tip = self.mode==TIP
+            groups = cut_plane(mesh.grid,mesh.mid_x if tip else self.z,"foamSmall",along_x=tip)
+        else:
+            key = "wing" if self.mode==WALL else "symmetryRoot"
+            groups = [(p,self.foam_mask[i]) for p,i in mesh.boundary[key]]
+        for faces,bad in groups:
+            rgb = np.tile([86,122,147],(len(faces),1))
+            self.paint(pen,faces,rgb,R,mid,center,scale,w,h,True)
+            marked = faces[bad.astype(bool)]
+            # Keep thin flagged slivers visible even below one pixel.
+            self.paint(pen,marked,np.tile([255,76,108],(len(marked),1)),R,mid,center,scale,w,h,False)
+        if self.mode in (SYM,SLICE,TIP):
+            # Draw the wall intersection last, including the vertical tip cap.
+            axis = 0 if self.mode==TIP else 2
+            level = mesh.mid_x if axis==0 else self.z if self.mode==SLICE else 0.
+            a,b = mesh.wall.reshape(-1,3),np.roll(mesh.wall,-1,axis=1).reshape(-1,3)
+            hit = (a[:,axis]>level)!=(b[:,axis]>level)
+            a,b = a[hit],b[hit]
+            xy = a+(b-a)*((level-a[:,axis])/(b[:,axis]-a[:,axis]))[:,None]
+            for line in (((xy@R[:,:2]-mid)*scale+center)*2).reshape(-1,4):
+                pen.line(line.tolist(),fill="#ffdc84",width=4)
+
     def draw_scene(self,pen,R,mid,center,scale,w,h):
         if self.mode==DOMAIN:
             for faces,_ in self.mesh.boundary["symmetryRoot"]:
@@ -305,7 +343,13 @@ class View(tk.Canvas):
             for faces,_ in self.mesh.boundary["farfield"]:
                 for poly in ((faces@R[:,:2]-mid)*scale+center)*2:
                     pen.polygon(poly.ravel().tolist(),outline="#58778d")
+            if self.foam_mask is not None:
+                xy = ((self.mesh.centers[self.foam_mask]@R[:,:2]-mid)*scale+center)*2
+                for x,y in xy:
+                    pen.ellipse((x-2,y-2,x+2,y+2),fill="#ff4c6c")
             self.paint(pen,self.mesh.wall,np.tile([255,191,82],(len(self.mesh.wall),1)),R,mid,center,scale,w,h,False)
+        elif self.foam_mask is not None and self.mode!=MODEL:
+            self.draw_marked(pen,R,mid,center,scale,w,h)
         elif self.mode in (WALL,SLICE,SYM,TIP):
             if self.mode in (SLICE,TIP):
                 groups = self.cut
@@ -326,6 +370,14 @@ class View(tk.Canvas):
             self.paint(pen,faces,shade.astype(np.uint8),R,mid,center,scale,w,h,self.mode==WALL)
 
     def legend(self):
+        if self.foam_mask is not None and self.mode!=MODEL:
+            title = {SLICE:f"Z = {self.z:.4g} м",SYM:"Z = 0 м",TIP:f"X = {self.mesh.mid_x:.4g} м",
+                     DOMAIN:"Проекция центров",WALL:"У стенки"}[self.mode]
+            self.create_rectangle(7,7,315,66,fill=BG,outline="#385169")
+            self.create_text(17,23,text=title+"  ·  OpenFOAM",anchor="w",fill=TEXT)
+            self.create_rectangle(18,42,30,54,fill="#ff4c6c",outline="")
+            self.create_text(39,48,text="Малый определитель  < 0,001",anchor="w",fill=TEXT)
+            return
         if self.mode==DOMAIN:
             self.create_text(16,16,text="Бирюзовый — симметрия Z = 0   ·   Жёлтый — крыло",anchor="nw",fill=TEXT)
         elif self.mode in (WALL,SYM,SLICE,TIP):

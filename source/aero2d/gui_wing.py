@@ -233,6 +233,14 @@ class WingWindow(tk.Toplevel):
         button(row(grid),"Построить сетку…",self.build,lambda:self.ready and not self.imported,True)
         grid = self.generator.master
         heading(grid,"Качество сетки")
+        self.map_panel = tk.Frame(grid,bg=PANEL)
+        self.map_on = tk.BooleanVar(self)
+        self.map_button = tk.Checkbutton(self.map_panel,text="Ячейки с малым определителем OpenFOAM",
+            variable=self.map_on,command=self.toggle_map,anchor="w",bg=PANEL,fg=TEXT,
+            selectcolor=FIELD,activebackground=PANEL,activeforeground=ACCENT,
+            wraplength=286,justify="left",font=("Segoe UI",10))
+        self.map_button.pack(fill="x")
+        self.map_info = note(self.map_panel,"")
         self.quality = note(grid,"После построения здесь появятся показатели Gmsh и проверки OpenFOAM.")
         line = row(grid)
         button(line,"К слою",self.focus_layer,lambda:self.view.mesh is not None and len(self.view.mesh.heights)>0)
@@ -466,6 +474,8 @@ class WingWindow(tk.Toplevel):
             self.invalidate(changed=True)
 
     def invalidate(self,*,changed=False):
+        self.clear_map()
+        self.map_panel.pack_forget()
         self.grid_revision += 1
         self.stale = changed
         if self.imported or (self.grid_kind=="cblock" and self.folder is not None):
@@ -576,7 +586,52 @@ class WingWindow(tk.Toplevel):
             self.write(f"Худшая   ·   {mesh.metric} {mesh.metrics[mesh.metric].min() if LIMITS[mesh.metric][0]>=0 else mesh.metrics[mesh.metric].max():.4g}   ·   XYZ " +
                        "  ".join(f"{n:.5g}" for n in mesh.worst))
 
+    def clear_map(self):
+        self.map_on.set(False)
+        self.map_info.configure(text="")
+        self.view.set_foam_mask(None)
+
+    def toggle_map(self):
+        if not self.map_on.get():
+            self.clear_map()
+            return
+        from . import wing_determinants as det
+        folder,mesh = self.folder,self.view.mesh
+        profile = self.values["profile"].get()
+        self.map_info.configure(text="Сопоставление ячеек OpenFOAM…")
+        def read():
+            try:
+                return det.load(folder,mesh,profile,self.report)
+            except Exception as exc:
+                return str(exc) or type(exc).__name__
+
+        def show(result):
+            if self.folder!=folder or self.view.mesh is not mesh:
+                return
+            if isinstance(result,str):
+                self.clear_map()
+                self.map_info.configure(text="Карта недоступна · "+result,fg="#ffb28e")
+                self.write("Карта OpenFOAM · "+result)
+                return
+            mask,marked,total = result
+            def fraction(n,d):
+                return f"{n:,} / {d:,}  ({100*n/d:.2f} %)".replace(","," ") if d else "нет ячеек"
+            lines = [self.cb_modes[self.cb_mode.get()],"Всего   "+fraction(marked.sum(),total.sum())]
+            for zone,m,t in zip(det.ZONES,marked,total):
+                lines.append(zone+"   "+fraction(m.sum(),t.sum()))
+                for name,n,d in zip(("Гекс.","Призмы"),m,t):
+                    lines.append("    "+name+"   "+fraction(n,d))
+            self.map_info.configure(text="\n".join(lines),fg=TEXT)
+            self.view.set_foam_mask(mask)
+            if self.view.mode==MODEL:
+                self.switch(DOMAIN)
+            self.write("OpenFOAM · "+lines[1]+" · красным отмечены ячейки underdeterminedCells")
+            self.after_idle(lambda:self.scroller.yview_moveto(
+                self.map_panel.winfo_y()/max(1,self.map_panel.master.winfo_height())))
+        self.run(read,show)
+
     def refresh(self):
+        self.map_button.configure(state="disabled" if self.busy else "normal")
         for widget, enabled, primary in self.buttons:
             on = not self.busy and enabled()
             widget.configure(state="normal" if on else "disabled",bg=ACCENT if primary and on else FIELD)
@@ -848,6 +903,8 @@ class WingWindow(tk.Toplevel):
             self.view.set_model(result[1].wall)
         self.table.load(result[1])
         self.folder, self.view.mesh = result
+        if self.grid_kind=="cblock":
+            self.map_panel.pack(before=self.quality,fill="x")
         mesh = self.view.mesh
         self.slider.configure(to=round(100*mesh.points[:,2].max()/mesh.span,1)-.1)
         n = len(mesh.cells)
@@ -877,6 +934,7 @@ class WingWindow(tk.Toplevel):
         profile = self.values["profile"].get()
         folder = self.folder
         self.reset_check()
+        self.clear_map()
         self.check_text.configure(text="Проверка OpenFOAM…")
         self.quality.configure(text=self.metrics+"\nПроверка OpenFOAM…")
         def verify():

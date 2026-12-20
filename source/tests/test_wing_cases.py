@@ -113,3 +113,20 @@ def test_failed_naca_rebuild_does_not_restore_case(window,tmp_path):
         win.poll()
     assert not win.busy and win.case is win.folder is None
     assert button["state"]=="disabled"
+
+
+def test_failed_map_cannot_grant_or_revoke_check(window,tmp_path):
+    win = window
+    button = checked(win,tmp_path)
+    for case in (tmp_path,None):
+        win.case = case
+        with patch.object(win,"run") as run:
+            win.map_on.set(True)
+            win.toggle_map()
+            read,finish = run.call_args.args
+            finish(read())
+        win.refresh()
+        assert win.case==case
+        assert button["state"]==("normal" if case else "disabled")
+        assert "Нет polyMesh" in win.map_info["text"]
+        assert not win.map_on.get()

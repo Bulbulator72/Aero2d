@@ -32,6 +32,8 @@ def invoke(case, app, profile, extra=()):
     else:
         cmd, env = bridge.command(case, app, bashrc=str(profile), extra=extra), None
     suffix = ".full" if "-allGeometry" in extra else ".yPlus" if "-postProcess" in extra else ""
+    if app=="checkMesh" and "-writeSets" in extra:
+        suffix = ".cellSet"
     return execute(case, app, cmd, env, suffix)
 
 
