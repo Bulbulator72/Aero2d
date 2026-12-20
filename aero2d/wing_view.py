@@ -29,6 +29,7 @@ class Volume:
         from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid, VTK_TETRA, VTK_WEDGE, VTK_HEXAHEDRON
 
         with np.load(path) as data:
+            self.twist = data["twist"] if "twist" in data else (1.,0.)
             self.points, self.cells = data["points"], data["cells"]
             self.skin_ids = data["wall"]
             self.wall = self.points[self.skin_ids]
@@ -74,6 +75,11 @@ class Volume:
         types = np.repeat([VTK_HEXAHEDRON if self.swept else VTK_TETRA,VTK_WEDGE],counts).astype(np.uint8)
         self.grid.SetCells(numpy_to_vtk(types, deep=True), cells)
         self.grid.GetCellData().SetScalars(numpy_to_vtk(self.q, deep=True))
+
+    def section_rotation(self,z):
+        ratio,angle = self.twist
+        t = z/self.span
+        return np.degrees(np.arctan2(t*ratio*np.sin(angle),1-t+t*ratio*np.cos(angle)))
 
     def wall_cut(self,z):
         tri = self.wall
@@ -276,6 +282,10 @@ class View(tk.Canvas):
         if self.marker is not None:
             self.create_oval(center[0]-10,center[1]-10,center[0]+10,center[1]+10,outline="white",width=2)
         self.legend()
+        if self.mode==SLICE and isinstance(self.mesh,Volume) and self.mesh.twist[1] and 0<=self.z<=self.mesh.span:
+            angle = self.mesh.section_rotation(self.z)
+            self.create_rectangle(w-247,7,w-7,37,fill=BG,outline="#385169")
+            self.create_text(w-17,22,text=f"Поворот от корня {angle:+.2f}°",anchor="e",fill=TEXT)
         if section:
             self.create_rectangle(7,h-107,106,h-6,fill=BG,outline="#385169")
             self.create_rectangle(w-40-spacing*scale,h-58,w-9,h-13,fill=BG,outline="#385169")

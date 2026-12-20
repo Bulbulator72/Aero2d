@@ -108,3 +108,50 @@ def test_planform_mapping(ratio,offset):
     np.testing.assert_allclose(xyz[1],[(1+ratio+offset)/2,.05*(1+ratio),1.])
     np.testing.assert_allclose(xyz[2:4,:2],[[ratio+offset,.1*ratio]]*2)
     np.testing.assert_allclose(xyz[-1],[5.5,0.,2.])
+
+
+def test_twisted_step_sections(tmp_path):
+    pytest.importorskip("OCP")
+    pytest.importorskip("gmsh")
+    pytest.importorskip("vtkmodules")
+    from pathlib import Path
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Section
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.gp import gp_Pln, gp_Pnt, gp_Dir
+    from aero2d import wing_cad as cad
+    from aero2d.wing_view import Volume
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_twisted.step"
+    body = cad.load(step).bodies[0]
+    geo = cad.planform_section(body)
+    _,_,c,span,ratio,shift,angle,rise = geo
+    a = np.radians(4.)
+    np.testing.assert_allclose([ratio,angle,shift,rise],
+                               [.7,a,.55+.175*(1-np.cos(a)),-.175*np.sin(a)],atol=1.e-6)
+    case = cb.generate(tmp_path,geometry=geo)
+    mesh = Volume(case/"preview.npz")
+    assert mesh.section_rotation(0.)==0.
+    assert mesh.section_rotation(span)==pytest.approx(4.)
+    for z in (.2,1.,1.8):
+        section = BRepAlgoAPI_Section(body,gp_Pln(gp_Pnt(0,0,z),gp_Dir(0,0,1))).Shape()
+        segments = mesh.wall_cut(z).reshape(-1,2,2)
+        start = segments[:,0]
+        d = segments[:,1]-start
+        distances = []
+        for edge in cad.parts(section,cad.TopAbs_EDGE):
+            curve = BRepAdaptor_Curve(cad.TopoDS.Edge_s(edge))
+            for u in np.linspace(curve.FirstParameter(),curve.LastParameter(),401):
+                p = np.array(curve.Value(u).Coord()[:2])
+                t = np.clip(((p-start)*d).sum(1)/np.maximum((d*d).sum(1),1.e-24),0,1)
+                distances.append(np.linalg.norm(p-start-d*t[:,None],axis=1).min())
+        print("Z",z,"max sampled deviation",max(distances))
+        assert max(distances)<.001
+    if os.getenv("WING_FOAM"):
+        fo.convert(case,os.environ["WING_FOAM"])
+
+
+def test_reverse_rotation():
+    xyz = np.array([[1.,0.,1.],[1.,0.,2.],[5.5,0.,1.]])
+    cb.deform(xyz,2.,1.,0.,np.radians(-5))
+    assert np.degrees(np.arctan2(*xyz[0,1::-1]))==pytest.approx(-2.5)
+    assert np.degrees(np.arctan2(*xyz[1,1::-1]))==pytest.approx(-5)
+    np.testing.assert_allclose(xyz[2],[5.5,0.,1.])
