@@ -267,3 +267,41 @@ def test_span_grading_on_twisted_wing(tmp_path):
         fo.convert(case,os.environ["WING_FOAM"])
         mask,marked,total = det.load(case,mesh,os.environ["WING_FOAM"],print)
         assert marked.sum()==mask.sum() and total.sum()==len(mesh.q)
+
+
+def test_thin_tail_preserves_cap_and_reduces_cells(tmp_path):
+    for package in ("gmsh","vtkmodules","OCP"):
+        pytest.importorskip(package)
+    from pathlib import Path
+    from aero2d import wing_cad as cad, wing_determinants as det
+    from aero2d.wing_view import Volume
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_twisted.step"
+    geo = cad.planform_section(cad.load(step).bodies[0])
+    base = cb.generate(tmp_path,geometry=geo,grade_span=True)
+    case = cb.generate(tmp_path,geometry=geo,thin_tail=True)
+    with np.load(base/"cblock.npz") as a, np.load(case/"cblock.npz") as b:
+        assert b["thin_tail"] and b["grade_span"] and not a["thin_tail"]
+        np.testing.assert_array_equal(a["z"][:33],b["z"][:33])
+        assert len(b["z"])<len(a["z"]) and b["z"][-1]==a["z"][-1]
+        end = a["z"][32]
+    with np.load(base/"preview.npz") as a, np.load(case/"preview.npz") as b:
+        np.testing.assert_array_equal(a["wall"],b["wall"])
+        # Include every connected node up to and including the last tip row.
+        for key in ("cells","prisms"):
+            ids = a[key]
+            nodes = np.unique(ids[np.all(a["points"][ids,2]<=end,axis=1)])
+            assert len(nodes)>0
+            np.testing.assert_array_equal(a["points"][nodes],b["points"][nodes])
+            assert len(b[key])<len(ids)
+    mesh = Volume(case/"preview.npz")
+    assert mesh.volumes.min()>0 and mesh.metrics["Volume change"].max()<5
+    assert mesh.metrics["Non-orthogonality, °"].max()<60
+    assert mesh.metrics["Determinant 3×3"].min()>.3
+    if os.getenv("WING_FOAM"):
+        counts = []
+        for folder in (base,case):
+            fo.convert(folder,os.environ["WING_FOAM"])
+            m = Volume(folder/"preview.npz")
+            counts.append(det.load(folder,m,os.environ["WING_FOAM"],print)[1])
+        np.testing.assert_array_equal(counts[0][:2],counts[1][:2])
+        assert counts[1][2].sum()<counts[0][2].sum()
