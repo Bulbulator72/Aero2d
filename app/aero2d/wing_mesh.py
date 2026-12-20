@@ -13,10 +13,19 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
         occ = m.occ
         m.add("halfwing")
         wing, = occ.importShapes("wing.brep")
-        if wing[0] != 3:
+        from pathlib import Path
+        tools = [wing]
+        if Path("flap.brep").is_file():
+            flap, = occ.importShapes("flap.brep")
+            tools.append(flap)
+        if any(part[0] != 3 for part in tools):
             raise ValueError("Нужно одно тело")
         occ.synchronize()
-        x,y,z,X,Y,Z = m.getBoundingBox(*wing)
+        bounds = np.array([m.getBoundingBox(*part) for part in tools])
+        x,y,z = bounds[:,:3].min(axis=0)
+        X,Y,Z = bounds[:,3:].max(axis=0)
+        if len(tools)==2 and (abs(bounds[0,5]-bounds[1,5])>1.e-6 or np.max(np.abs(bounds[:,2]))>1.e-6):
+            raise ValueError("Для двух тел нужны общий корень Z=0 и одинаковый полуразмах")
         c = X-x
         if cylinder:
             # Cylinder and wake settings in the UI are physical metres.
@@ -45,10 +54,11 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
         eps = 1.e-6
         if abs(z)>eps or Z <= eps or c <= eps:
             raise ValueError("Корень должен лежать на Z=0, размах вдоль +Z")
-        root = [s for s in m.getBoundary([wing], oriented=False)
+        for part in tools:
+            root = [s for s in m.getBoundary([part], oriented=False)
                 if m.getType(*s) == "Plane" and abs(m.getBoundingBox(*s)[5]) < eps]
-        if len(root) != 1:
-            raise ValueError("Нужна одна плоская корневая грань на Z=0")
+            if len(root) != 1:
+                raise ValueError("Нужна одна плоская корневая грань на Z=0")
         box = (x-margin*c,y-margin*c,0,X+downstream*c,Y+margin*c,Z+margin*c)
         lengths = [box[i+3]-box[i] for i in range(3)]
         if cylinder:
@@ -56,7 +66,9 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
             outer = occ.addCylinder((X+x)/2,(Y+y)/2,0,0,0,height,radius)
         else:
             outer = occ.addBox(*box[:3], *lengths)
-        air, _ = occ.cut([(3,outer)], [wing])
+        if len(tools)==2 and occ.getDistance(*tools[0],*tools[1])[0] <= eps:
+            raise ValueError("Крыло и закрылок пересекаются или касаются")
+        air, _ = occ.cut([(3,outer)], tools)
         occ.synchronize()
         if len(air)!=1 or not 0 < occ.getMass(*air[0]) < (math.pi*radius**2*height if cylinder else math.prod(lengths)):
             raise ValueError("Ошибка вычитания тела из области воздуха")
@@ -71,7 +83,7 @@ def generate(near, far, margin=4., downstream=8., transition=3., layers=0, first
                         if abs(b[2]-height)<eps or b[5]>Z+eps else "wing")
             groups[name].append(surf[1])
         sym, = groups["symmetryRoot"]
-        if len(occ.getCurveLoops(sym)[0]) != 2:
+        if len(occ.getCurveLoops(sym)[0]) != 1+len(tools):
             raise ValueError("Корень крыла не вырезан из симметрии")
         for name, ids in groups.items():
             if not ids:

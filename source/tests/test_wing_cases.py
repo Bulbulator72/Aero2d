@@ -58,9 +58,11 @@ def test_stale_case(window,tmp_path):
         win.values["near"].set("0.04")
         assert win.case==tmp_path
         if key=="mode":
-            win.cb_buttons[0].invoke()
+            win.cb_choice.current(0)
+            win.mode_changed()
             assert win.case==tmp_path
-            win.cb_buttons[2].invoke()
+            win.cb_choice.current(3)
+            win.mode_changed()
         else:
             win.values[key].set("12")
         assert win.folder is win.case is None
@@ -130,3 +132,11 @@ def test_failed_map_cannot_grant_or_revoke_check(window,tmp_path):
         assert button["state"]==("normal" if case else "disabled")
         assert "Нет polyMesh" in win.map_info["text"]
         assert not win.map_on.get()
+
+
+def test_change_builder_blocks_calculation(window, tmp_path):
+    button = checked(window, tmp_path)
+    window.builder.current(1)
+    window.choose_builder()
+    assert window.case is window.folder is None
+    assert button["state"] == "disabled"

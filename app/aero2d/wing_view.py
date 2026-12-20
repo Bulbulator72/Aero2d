@@ -347,7 +347,13 @@ class View(tk.Canvas):
                 xy = ((self.mesh.centers[self.foam_mask]@R[:,:2]-mid)*scale+center)*2
                 for x,y in xy:
                     pen.ellipse((x-2,y-2,x+2,y+2),fill="#ff4c6c")
-            self.paint(pen,self.mesh.wall,np.tile([255,191,82],(len(self.mesh.wall),1)),R,mid,center,scale,w,h,False)
+            # Draw actual boundary polygons, not the triangulated CAD skin.
+            # Sort triangles and quads together so the tip does not show through.
+            projected = [faces @ R for faces, _ in self.mesh.boundary["wing"]]
+            depth = np.concatenate([p[:, :, 2].mean(1) for p in projected])
+            polygons = [face for p in projected for face in ((p[:, :, :2]-mid)*scale+center)*2]
+            for i in np.argsort(depth):
+                pen.polygon(polygons[i].ravel().tolist(), fill="#ffc65d", outline="#503719")
         elif self.foam_mask is not None and self.mode!=MODEL:
             self.draw_marked(pen,R,mid,center,scale,w,h)
         elif self.mode in (WALL,SLICE,SYM,TIP):

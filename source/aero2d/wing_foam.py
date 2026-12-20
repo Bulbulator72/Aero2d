@@ -155,7 +155,10 @@ def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transiti
     from .wing_layers import levels
     heights = levels(layers, first, growth)
     from .wing_cad import solid, write_brep, surface
-    body = solid(shape)
+    paired = isinstance(shape,tuple)
+    if paired and (len(shape)!=2 or local):
+        raise ValueError("Для пары тел отключите локальное сгущение кнопкой «Сбросить»")
+    body = solid(shape[0] if paired else shape)
     if not 0 < near <= far < math.inf:
         raise ValueError("Нужно 0 < шаг у крыла ≤ дальний шаг в метрах")
     if not (0 < margin < math.inf and 0 < downstream < math.inf and 1 < transition < math.inf):
@@ -166,6 +169,8 @@ def generate(shape, parent, near=.06, far=1., margin=4., downstream=8., transiti
     report(str(case))
     shutil.copytree(TEMPLATE, case, dirs_exist_ok=True)
     write_brep(body, case/"wing.brep")
+    if paired:
+        write_brep(solid(shape[1]), case/"flap.brep")
     if local:
         import numpy as np
         np.save(case/"stations.npy",stations(surface(body)))

@@ -43,6 +43,8 @@ def check(app_dir):
                 win.view.draw()
                 win.values["profile"].set("missing-OpenFOAM")
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work) as pick:
+                    win.builder.current(1)
+                    win.choose_builder()
                     win.build()
                     pick.assert_called_once()
                 assert win.case_root==Path(work).resolve()
@@ -103,7 +105,10 @@ def check(app_dir):
                     win.values["cb_rows"].set("10")
                     win.values["cb_first"].set("0,15")
                     win.values["cb_growth"].set("1.2")
-                    win.cb_buttons[6].invoke()
+                    win.builder.current(0)
+                    win.choose_builder()
+                    win.cb_choice.current(7)
+                    win.mode_changed()
                     win.demo_cblock(True)
             elif n==5:
                 mesh = win.view.mesh
@@ -143,7 +148,8 @@ def check(app_dir):
                     win.switch(mode)
                     win.view.draw()
                 print("Synthetic OpenFOAM overlay OK",flush=True)
-                win.cb_buttons[0].invoke()
+                win.cb_choice.current(1)
+                win.mode_changed()
                 assert win.view.foam_mask is None and not win.map_on.get()
                 assert win.case is win.folder is None and solve["state"]=="disabled"
                 assert "перестройте сетку" in win.check_text["text"]

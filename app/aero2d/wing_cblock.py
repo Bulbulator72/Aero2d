@@ -13,7 +13,7 @@ def wall_levels(rows,first,growth):
     return h
 
 
-def section(contour=None,rows=8,first=.002,growth=1.3):
+def section(contour=None,rows=8,first=.002,growth=1.3, *, refine_outer=False):
     from .cblock import build_cblock_mesh
     from .geometry import Airfoil, naca4
     profile = naca4("0012",60) if contour is None else Airfoil(*contour.T)
@@ -22,7 +22,7 @@ def section(contour=None,rows=8,first=.002,growth=1.3):
     if (rows,first,growth)==(8,.002,1.3):
         thickness = .047
     return build_cblock_mesh([profile],1.,first,growth,thickness,5.,1.,
-                             [],.035,.035,.42,flow_alpha=0.,layer_count=rows,blunt_step=.004)
+                             [],.035,.035,.28 if refine_outer else .42,flow_alpha=0.,layer_count=rows,blunt_step=.004)
 
 
 def tip(g, mesh, size=.014):
@@ -264,7 +264,7 @@ def spread_edge(points, start, edge, ratio, *, end=None):
     points[mask,:2] += xy*(weight*(-np.expm1(-depth/.42)))[:,None]
 
 
-def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False):
+def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False, refine_outer=False):
     import gmsh as g
     import tempfile
     import shutil
@@ -291,7 +291,7 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
     if thin_tail and not match_section:
         z = planes(span/chord,4.,count,limit,**spacing,thin_tail=True)
         z[:count+rows+1] = original[:count+rows+1]
-    mesh = section(contour,rows,first,growth)
+    mesh = section(contour,rows,first,growth,refine_outer=refine_outer)
     if match_section:
         from .wing_matching import match_profile, match_tail
         # The temporary section supplies connectivity and points only. All
@@ -358,14 +358,14 @@ def generate(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3,
                  wall=skin,twist=[ratio,angle],quality=np.concatenate(qualities),volumes=np.concatenate(volumes))
         np.savez(case/"cblock.npz",hexes=sizes[4,5],prisms=sizes[4,6],
                  wing=sizes[1,2]+sizes[1,3],symmetryRoot=sizes[2,2]+sizes[2,3],
-                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip,thin_tail=thin_tail,match_section=match_section,match_cap=match_cap)
+                 farfield=sizes[3,2]+sizes[3,3],z=z,grade_span=grade_span,rows=rows,first=first,growth=growth,compact=compact,relax_tip=relax_tip,thin_tail=thin_tail,match_section=match_section,match_cap=match_cap,refine_outer=refine_outer)
         print(case,sizes,flush=True)
         return case
     finally:
         g.finalize()
 
 
-def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False):
+def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, compact=False, relax_tip=False, grade_span=False, thin_tail=False, match_section=False, match_cap=False, refine_outer=False):
     """Keep process-wide Gmsh state outside Tk, including on Windows."""
     import subprocess
     import sys
@@ -383,7 +383,7 @@ def demo(parent, count=24, geometry=None, *, rows=8, first=.002, growth=1.3, com
             np.savez(source,contour=contour,origin=origin,chord=chord,span=span,plan=geometry[4:])
         result = subprocess.run([sys.executable,"-I","-X","utf8","-c",code,
                                  str(Path(__file__).resolve().parents[1]),str(root),str(count),source,
-                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span)),str(int(thin_tail)),str(int(match_section)),str(int(match_cap))],
+                                 str(rows),str(first),str(growth),str(int(compact)),str(int(relax_tip)),str(int(grade_span)),str(int(thin_tail)),str(int(match_section)),str(int(match_cap)),str(int(refine_outer))],
                                 capture_output=True,encoding="utf8",errors="replace",timeout=180)
     if result.returncode:
         raise ValueError("C-блок 3D · "+result.stderr[-700:])
@@ -399,4 +399,5 @@ def worker():
     print(generate(sys.argv[2],int(sys.argv[3]),geometry,rows=int(sys.argv[5]),
                    first=float(sys.argv[6]),growth=float(sys.argv[7]),compact=bool(int(sys.argv[8])),
                    relax_tip=bool(int(sys.argv[9])),grade_span=bool(int(sys.argv[10])),thin_tail=bool(int(sys.argv[11])),
-                   match_section=bool(int(sys.argv[12])),match_cap=bool(int(sys.argv[13]))))
+                   match_section=bool(int(sys.argv[12])),match_cap=bool(int(sys.argv[13])),
+                   refine_outer=bool(int(sys.argv[14]))))
