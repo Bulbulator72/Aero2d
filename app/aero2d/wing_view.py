@@ -57,6 +57,7 @@ class Volume:
             if not np.all(self.first>0):
                 raise ValueError("Неверное направление призм у стенки")
         self.span = self.wall[:,:,2].max()
+        self.mid_x,self.mid_y = ((self.wall.min((0,1))+self.wall.max((0,1)))/2)[:2]
         from .wing_quality import measure
         measure(self)
         self.grid = vtkUnstructuredGrid()
@@ -318,7 +319,7 @@ class View(tk.Canvas):
             self.create_text(16,16,text="Бирюзовый — симметрия Z = 0   ·   Жёлтый — крыло",anchor="nw",fill=TEXT)
         elif self.mode in (WALL,SYM,SLICE,TIP):
             key = self.mesh.metric
-            title = ("X = 0,5 м" if self.mode==TIP else "Z = 0 м" if self.mode==SYM else f"Z = {self.z:.4g} м" if self.mode==SLICE else "Крыло")
+            title = (f"X = {self.mesh.mid_x:.4g} м" if self.mode==TIP else "Z = 0 м" if self.mode==SYM else f"Z = {self.z:.4g} м" if self.mode==SLICE else "Крыло")
             self.create_rectangle(7,7,277,78,fill=BG,outline="#385169")
             self.create_text(16,16,text=f"{title}   ·   {key}",anchor="nw",fill=TEXT)
             for i,rgb in enumerate(colors(np.linspace(0,1,100))):

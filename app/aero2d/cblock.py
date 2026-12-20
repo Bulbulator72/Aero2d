@@ -338,7 +338,7 @@ def _wall_layers(h0, ratio, thickness, layer_count):
 
 
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, flow_dir=(1.0, 0.0),
-            smooth=None, wake_h1_growth=None, corner_repair=False, *, layer_count=0, corner_fan=False):
+            smooth=None, wake_h1_growth=None, corner_repair=False, *, layer_count=0, corner_fan=False, blunt_step=None):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у кромки над разрезом — вогнутый угол)."""
     xx, yy = np.asarray(x, float), np.asarray(y, float)
@@ -413,7 +413,7 @@ def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), wake_size=0.008, f
         # PyAero) — O-обход углов торца с 5–17 точками на торце выворачивался
         from . import _cblock_slot
         b = _cblock_slot.c_block(x, y, h0, ratio, t, smin, 1.5 * t, obstacles,
-                                 layer_count=layer_count)
+                                 layer_count=layer_count, te_min=blunt_step)
         b["out_size"] = _matched_sizes(b["nodes"], b["quads"], b["outline"])
         return annotated(b)
     err = None
@@ -753,7 +753,7 @@ def _crosses(A, B):
 def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes, wake_size, smin, growth,
                       wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None, corner_repair=False,
                       capture_layers=False, wake_band=None, upper_zone=None, *, layer_count=0,
-                      corner_fan=False):
+                      corner_fan=False, blunt_step=None):
     # wake_len — длина блока следа в хордах (0 — без блока следа, только короткий разрез)
     """Сетка: С-блоки у элементов + треугольники gmsh снаружи (см. описание модуля)."""
     import gmsh
@@ -770,7 +770,7 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
             obst = np.concatenate([p for k, p in enumerate(polys) if k != i]) if len(elements) > 1 else []
             blocks.append(c_block(e.x, e.y, h0, ratio, t, smin, scale[i] * wake_len * chord, obst,
                                   wake_size * chord, fd, wake_h1_growth=wake_h1_growth,
-                                  corner_repair=corner_repair, layer_count=layer_count, corner_fan=corner_fan))
+                                  corner_repair=corner_repair, layer_count=layer_count, corner_fan=corner_fan, blunt_step=blunt_step))
         # контуры блоков не должны пересекаться: блок следа, задевший соседа, — короче
         outl = [b["nodes"][b["outline"]] for b in blocks]
         clash = set()

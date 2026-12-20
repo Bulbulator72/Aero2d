@@ -209,13 +209,13 @@ def _seg_dist(p, segs):
 
 
 def c_block(x, y, h0, ratio, t, smin, wake_len, obstacles=(), clearance=0.0, wake_growth=1.15,
-            smooth=None, *, layer_count=0):
+            smooth=None, *, layer_count=0, te_min=None):
     """См. _c_block; smooth=None — сглаживание нормалей подбирается: самое слабое, при
     котором блок не выворачивается (у острой кромки над разрезом — вогнутый угол)."""
     err = None
     for sm in ((smooth,) if smooth is not None else (10, 30, 60, 120, 250)):
         try:
-            b = _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles, clearance, wake_growth, sm,
+            b = _c_block(x, y, h0, ratio, t, smin, wake_len, obstacles, clearance, wake_growth, sm, te_min,
                          layer_count=layer_count)
             b["smooth"] = sm
             return b
