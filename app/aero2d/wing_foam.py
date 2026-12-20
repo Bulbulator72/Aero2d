@@ -14,7 +14,7 @@ TEMPLATE = Path(__file__).parent/"data"/"halfwing"
 PATCHES = {"wing":"wall", "symmetryRoot":"symmetryPlane", "farfield":"patch"}
 
 
-def invoke(case, app, profile, extra=()):
+def invoke(case, app, profile, extra=(), *, feed=None):
     if os.name == "nt":
         if not profile:
             raise ValueError("Укажите OpenFOAM-MSYS2.bat в поле OpenFOAM v2312")
@@ -34,14 +34,29 @@ def invoke(case, app, profile, extra=()):
     suffix = ".full" if "-allGeometry" in extra else ".yPlus" if "-postProcess" in extra else ""
     if app=="checkMesh" and "-writeSets" in extra:
         suffix = ".cellSet"
-    return execute(case, app, cmd, env, suffix)
+    return execute(case, app, cmd, env, suffix, feed)
 
 
-def execute(case, app, cmd, env=None, suffix=""):
+def execute(case, app, cmd, env=None, suffix="", feed=None):
     path = case/("log."+app+suffix)
     with path.open("wb") as stream:
-        result = subprocess.run(cmd, cwd=case, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                                timeout=1800, creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        options = dict(cwd=case, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                       creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        if feed is None:
+            result = subprocess.run(cmd, timeout=1800, **options)
+        else:
+            with path.open("rb") as reader, subprocess.Popen(cmd, **options) as result:
+                try:
+                    while result.poll() is None:
+                        try:
+                            result.wait(timeout=.25)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        feed(reader.read().decode("ascii",errors="replace"))
+                    feed(reader.read().decode("ascii",errors="replace")+"\n")
+                except BaseException:
+                    result.kill()
+                    raise
     log = path.read_text(encoding="utf-8", errors="replace")
     if result.returncode or (app != "gmsh" and not re.search(r"OPENFOAM=2312\b|Version:\s+2312\b",log)):
         hint = "Проверьте путь OpenFOAM v2312"
@@ -223,7 +238,11 @@ def wall_yplus(log):
     return f"y⁺ крыла   {low:.3g}–{high:.3g}   ·   среднее {mean:.3g}"
 
 
-def solve(case, profile="", angle=4., chord=1., area=2., report=print):
+def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settings=None, feed=None):
+    from .wing_run import Conditions
+    settings = settings or Conditions(re=chord*1e6)
+    speed,nu,k,nut,omega = settings.flow(chord)
+    steps = int(settings.steps)
     if not (-90 < angle < 90 and 0 < chord < math.inf and 0 < area < math.inf):
         raise ValueError("Проверьте угол, хорду и площадь полукрыла")
     if (case/"log.simpleFoam").exists() or (case/"postProcessing").exists():
@@ -234,21 +253,27 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print):
     drag = f"({x:.15g} {y:.15g} 0)"
     lift = f"({-y:.15g} {x:.15g} 0)"
     control = (TEMPLATE/"system/controlDict").read_text()
-    for key,value in dict(liftDir=lift, dragDir=drag, lRef=chord, Aref=area, endTime=40).items():
+    for key,value in dict(liftDir=lift, dragDir=drag, lRef=chord, Aref=area, magUInf=speed, endTime=steps).items():
         control = re.sub(rf"\b{key}\s+[^;]+;", f"{key} {value};", control)
-    (case/"system/controlDict").write_text(control.replace("writeInterval 25;", "writeInterval 40;"))
+    (case/"system/controlDict").write_text(control.replace("writeInterval 25;", f"writeInterval {int(settings.interval or steps)};\npurgeWrite 3;"))
     velocity = (TEMPLATE/"0/U").read_text()
-    (case/"0/U").write_text(re.sub(r"uniform \([^)]+\)", "uniform "+drag, velocity))
-    report(f"simpleFoam SST · U = {drag} м/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
-    log = invoke(case, "simpleFoam", profile)
+    u = f"({speed*x:.15g} {speed*y:.15g} 0)"
+    (case/"0/U").write_text(re.sub(r"uniform \([^)]+\)", "uniform "+u, velocity))
+    prop = "constant/transportProperties"
+    (case/prop).write_text((TEMPLATE/prop).read_text().replace("1e-06;",f"{nu:.15g};"))
+    for name,old,value in (("k","1.5e-06",k),("omega","15",omega),("nut","1e-07",nut)):
+        field = (TEMPLATE/"0"/name).read_text()
+        (case/"0"/name).write_text(field.replace(f"uniform {old};",f"uniform {value:.15g};"))
+    report(f"simpleFoam SST · Re {settings.re:g} · M {settings.mach:g} · U = {u} м/с · ν {nu:.6g} м²/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
+    log = invoke(case, "simpleFoam", profile, feed=feed)
     row = bridge.read_coefficients(case)[-1]
-    if row["Time"] != 40 or not re.search(r"(?m)^End\s*$",log):
-        raise ValueError("Расчёт прерван до шага 40")
+    if row["Time"] != steps or not re.search(r"(?m)^End\s*$",log):
+        raise ValueError(f"Расчёт прерван до шага {steps}")
     count = int(re.search(r"\bcells:\s+(\d+)", (case/"log.checkMesh").read_text())[1])
     for key,n in (("U",3),("p",1)):
-        verify_field(case/"40"/key,count,n)
+        verify_field(case/str(steps)/key,count,n)
     (case/"wing.foam").touch()
-    report(f"40 итераций · Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g}\n{case/'wing.foam'}")
+    report(f"{steps} итераций · Cl = {row['Cl']:.7g} · Cd = {row['Cd']:.7g}\n{case/'wing.foam'}")
     if (case/"log.checkMesh.full").exists():
         try:
             stats = invoke(case,"simpleFoam",profile,("-postProcess","-func","yPlus","-latestTime"))

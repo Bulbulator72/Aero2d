@@ -144,8 +144,10 @@ class ResultsWindow(tk.Toplevel):
         top = tk.Frame(self,bg=BASE)
         top.pack(fill="x",pady=(0,10))
         label(top,"Aero2D   /   Поле течения",ACCENT,14,True).pack(side="left")
-        label(top,f"Шаг {data.step:g}    ·    {len(data.speed):,} ячеек".replace(","," "),TEXT,11).pack(side="right")
-        label(top,"     "+data.name,MUTED).pack(side="left")
+        self.stamp = label(top,f"Шаг {data.step:g}    ·    {len(data.speed):,} ячеек".replace(","," "),TEXT,11)
+        self.stamp.pack(side="right")
+        self.origin = label(top,"     "+data.name,MUTED)
+        self.origin.pack(side="left")
         bar = tk.Frame(self,bg=PANEL,padx=7,pady=7)
         bar.pack(fill="x")
         self.tabs = {}
@@ -190,6 +192,17 @@ class ResultsWindow(tk.Toplevel):
         self.view.bind("<Leave>",lambda e:self.value.configure(text=""))
         self.select(PRESSURE)
         self.lift()
+
+    def update_fields(self,data):
+        self.title(f"Aero2D   ·   Поле течения   ·   {data.name}")
+        self.origin.configure(text="     "+data.name)
+        self.stamp.configure(text=f"Шаг {data.step:g}    ·    {len(data.speed):,} ячеек".replace(","," "))
+        self.view.mesh = data
+        self.tabs[YPLUS].configure(state="normal" if data.yplus is not None else "disabled",
+                                   text=YPLUS if data.yplus is not None else "y⁺ нет поля")
+        self.tabs[STREAM].configure(state="normal" if len(data.lines) else "disabled")
+        key = self.view.field
+        self.select(key if self.tabs[key]["state"]=="normal" else PRESSURE)
 
     def orient(self,angles):
         self.view.yaw,self.view.pitch = angles

@@ -41,6 +41,17 @@ def check(app_dir):
                 assert win.ready and len(win.view.model)>0 and win.view.mode==MODEL
                 visited.append("STEP")
                 win.view.draw()
+                from aero2d.wing_run import History
+                win.tab(2)
+                win.values["mach"].set("0,15")
+                assert win.conditions()[0].flow(1)[0]==51
+                win.tab(3)
+                win.update_idletasks()
+                History(win.charts.rows.append).feed((ROOT/"benchmarks/openfoam_halfwing/result/log.simpleFoam").read_text()+"\n")
+                win.charts.redraw()
+                assert len(win.charts.rows)==40 and len(win.charts.find_all())>20
+                win.tab(1)
+                print("Residual charts OK",flush=True)
                 win.values["profile"].set("missing-OpenFOAM")
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work) as pick:
                     win.builder.current(1)
@@ -170,6 +181,7 @@ def check(app_dir):
                     assert result.view.field==field and result.view.image
                     if field==SPEED:
                         result.slide(75.)
+                        result.update_fields(data)
                         assert abs(result.view.z-1.5)<1.e-6 and len(result.view.cut)>0
                     elif field==STREAM:
                         assert len(data.lines)>1000 and data.arrows.any()
