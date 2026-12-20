@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def check(app_dir):
+    import numpy as np
     sys.path.insert(0,str(app_dir.resolve()))
     from aero2d import gui, wing_start
     from aero2d.gui_wing import WingWindow
@@ -95,10 +96,17 @@ def check(app_dir):
                 assert win.ready
                 from unittest.mock import patch
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work):
+                    win.values["cb_rows"].set("10")
+                    win.values["cb_first"].set("0,15")
+                    win.values["cb_growth"].set("1.2")
+                    win.cb_compact.set(True)
                     win.demo_cblock(True)
             elif n==5:
                 mesh = win.view.mesh
                 assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
+                with np.load(win.folder/"cblock.npz") as params:
+                    assert params["rows"]==10 and params["compact"]
+                    assert abs(params["z"][25]-params["z"][24]-.0015)<1.e-7
                 assert win.view.mode==SYM and len(mesh.cells)>0 and len(mesh.prisms)>0
                 assert len(mesh.boundary["wing"])==2 and mesh.volumes.min()>0
                 assert abs(mesh.section_rotation(mesh.span)-4)<1.e-5
