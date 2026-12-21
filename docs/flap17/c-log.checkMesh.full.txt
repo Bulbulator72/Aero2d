@@ -1,0 +1,107 @@
+/*---------------------------------------------------------------------------*\
+| =========                 |                                                 |
+| \\      /  F ield         | OpenFOAM: The Open Source CFD Toolbox           |
+|  \\    /   O peration     | Version:  2312                                  |
+|   \\  /    A nd           | Website:  www.openfoam.com                      |
+|    \\/     M anipulation  |                                                 |
+\*---------------------------------------------------------------------------*/
+Build  : _9a9aeb73-20260127 OPENFOAM=2312 patch=260127 version=2312
+Arch   : "LSB;label=32;scalar=64"
+Exec   : checkMesh -case /dev/shm/wing_pair_3oohfrha -allGeometry
+Date   : Dec 21 2026
+Time   : 06:13:41
+I/O    : uncollated
+Case   : /dev/shm/wing_pair_3oohfrha
+nProcs : 1
+trapFpe: Floating point exception trapping enabled (FOAM_SIGFPE).
+fileModificationChecking : Monitoring run-time modified files using timeStampMaster (fileModificationSkew 5, maxFileModificationPolls 20)
+allowSystemOperations : Allowing user-supplied system call operations
+
+// * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * //
+Create time
+
+Create mesh for time = 0
+
+Check mesh...
+    Enabling all geometry checks.
+
+Time = 0
+
+Mesh stats
+    points:           226394
+    faces:            892956
+    internal faces:   870364
+    cells:            332176
+    faces per cell:   5.30839073262
+    boundary patches: 4
+    point zones:      0
+    face zones:       0
+    cell zones:       1
+
+Overall number of cells of each type:
+    hexahedra:     102440
+    prisms:        229736
+    wedges:        0
+    pyramids:      0
+    tet wedges:    0
+    tetrahedra:    0
+    polyhedra:     0
+
+Checking topology...
+    Boundary definition OK.
+    Cell to face addressing OK.
+    Point usage OK.
+    Upper triangular ordering OK.
+    Face vertices OK.
+    Number of regions: 1 (OK).
+
+Checking patch topology for multiply connected surfaces...
+    Patch               Faces    Points     Surface topology  Bounding box
+    wing                5299     4647     ok (non-closed singly connected)   (-5.91801940794e-15 -0.0609448205143 0) (1 0.0609448205143 2)
+    symmetryRoot        4127     2981     ok (non-closed singly connected)   (-4.5 -5 0) (5.5 5 0)
+    farfield            10224    8013     ok (non-closed singly connected)   (-4.5 -5 0) (5.5 5 6)
+    flap                2942     2726     ok (non-closed singly connected)   (1.05 -0.11554349101 0) (1.34055420502 -0.0285276390065 2)
+    ".*"                22592    18106    ok (closed singly connected)       (-4.5 -5 0) (5.5 5 6)
+
+
+Checking faceZone topology for multiply connected surfaces...
+    No faceZones found.
+
+Checking basic cellZone addressing...
+    CellZone            Cells        Points       Volume       BoundingBox
+    air                 332176       226394       470.289712161 (-4.5 -5 0) (5.5 5 6)
+
+Checking basic pointZone addressing...
+    No pointZones found.
+
+Checking geometry...
+    Overall domain bounding box (-4.5 -5 0) (5.5 5 6)
+    Mesh has 3 geometric (non-empty/wedge) directions (1 1 1)
+    Mesh has 3 solution (non-empty) directions (1 1 1)
+    Boundary openness (2.89592603893e-18 1.11388275261e-19 7.93858615827e-16) OK.
+    Max cell openness = 1.07658084988e-15 OK.
+    Max aspect ratio = 102.774744923 OK.
+    Minimum face area = 2.55430461394e-06. Maximum face area = 0.548843192291.  Face area magnitudes OK.
+    Min volume = 5.10860922788e-09. Max volume = 0.136346330547.  Total volume = 470.289712161.  Cell volumes OK.
+    Mesh non-orthogonality Max: 53.3262865921 average: 7.95162932476
+    Non-orthogonality check OK.
+    Face pyramids OK.
+    Max skewness = 2.21474184345 OK.
+    Coupled point location match (average 0) OK.
+    Face tets OK.
+    Min/max edge length = 0.00184721718997 1.29065978813 OK.
+    All angles in faces OK.
+    Face flatness (1 = flat, 0 = butterfly) : min = 0.996562998428  average = 0.999997725654
+    All face flatness OK.
+    Cell determinant (wellposedness) : minimum: 2.86930512815e-06 average: 0.145175991669
+ ***Cells with small determinant (< 0.001) found, number of cells: 6494
+  <<Writing 6494 under-determined cells to set underdeterminedCells
+    Concave cell check OK.
+    Face interpolation weight : minimum: 0.159554408627 average: 0.456844015607
+    Face interpolation weight check OK.
+    Face volume ratio : minimum: 0.253164556955 average: 0.848125058468
+    Face volume ratio check OK.
+
+Failed 1 mesh checks.
+
+End

@@ -640,10 +640,10 @@ def copy_prepared_case(source, dest, *, stable_start=False, cfl=None, numerics=N
     return dest
 
 
-def read_coefficients(case):
+def read_coefficients(case, function="aeroCoeffs"):
     # Different releases call the file coefficient.dat or forceCoeffs.dat.
     data = {}
-    for path in sorted((Path(case)/"postProcessing/aeroCoeffs").glob("*/*.dat")):
+    for path in sorted((Path(case)/"postProcessing"/function).glob("*/*.dat")):
         names = None
         for line in path.read_text(errors="replace").splitlines():
             s = line.strip()

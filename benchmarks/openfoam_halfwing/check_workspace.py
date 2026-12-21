@@ -174,6 +174,26 @@ def check(app_dir):
                 assert reopened.case_root==Path(work).resolve()
                 reopened.destroy()
                 print("Case folder and stale mesh guard OK",flush=True)
+                win.load(ROOT/"benchmarks/openfoam_halfwing/wing_flap.step",paired=True)
+            elif n==6:
+                assert win.ready and win.paired and win.builder.current()==1
+                win.tab(1)
+                win.builder.current(0)
+                win.choose_builder()
+                for key,value in dict(span_count="32",cb_rows="8",cb_growth="1.3",cb_first="0.2",gap_mm="3").items():
+                    win.values[key].set(value)
+                win.demo_cblock(True)
+            elif n==7:
+                mesh = win.view.mesh
+                assert mesh is not None and mesh.swept,win.log.get("1.0","end")[-900:]
+                with np.load(win.folder/"cblock.npz") as data:
+                    assert data["flap"]>0 and data["wing"]>0 and mesh.volumes.min()>0
+                win.switch(SLICE)
+                win.slide(50)
+                win.view.draw()
+                print("C-block flap OK",len(mesh.q),flush=True)
+                win.values["gap_mm"].set("4")
+                assert win.folder is None and win.case is None
                 win.show_results(win.demo_file)
             else:
                 result, = [w for w in win.winfo_children() if isinstance(w,ResultsWindow)]
