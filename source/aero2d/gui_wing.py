@@ -189,6 +189,8 @@ class WingWindow(tk.Toplevel):
         entry(grid,"Первый ряд, % хорды","cb_first","0.2")
         entry(grid,"Рост высоты ряда, раз","cb_growth","1.3")
         self.cb_info = note(grid,"")
+        self.single_options = grid = tk.Frame(self.cb_panel,bg=PANEL)
+        grid.pack(fill="x")
         self.cb_modes = ("Обычный шаг","Уменьшить вытянутость по Z","Укрупнять за законцовкой","Согласовать шаг по размаху","Разредить за торцом у задней кромки","Согласовать стык в сечении (E30)","E30 + согласовать торец")
         self.cb_choice = ttk.Combobox(grid,state="readonly",values=("Авто · по качеству сетки",*self.cb_modes))
         self.cb_choice.pack(fill="x",pady=4)
@@ -203,6 +205,10 @@ class WingWindow(tk.Toplevel):
         note(grid,"Подобные профили с прямыми образующими. Корневая хорда вдоль X, размах вдоль +Z.")
         button(row(grid),"Пример NACA 0012 без STEP…",self.demo_cblock)
         note(grid,"Пример имеет хорду 1 м и полуразмах 2 м.")
+        self.pair_options = grid = tk.Frame(self.cb_panel,bg=PANEL)
+        entry(grid,"Шаг в щели, мм","gap_mm","3")
+        note(grid,"Только wing_flap.step · 15°. Шаг в щели 1–12 мм. Первый ряд задан от хорды 1 м для обоих тел. Боковой слой ограничен 21 мм. Для сравнения задайте 32 интервала.")
+        button(row(grid),"Построить крыло + закрылок",lambda:self.demo_cblock(True),lambda:self.ready and self.paired,True)
         self.grid_inputs = len(self.inputs)
         self.gmsh_panel = grid = tk.Frame(self.generator,bg=PANEL)
         heading(grid,"Gmsh из STEP · размеры ячеек")
@@ -379,7 +385,7 @@ class WingWindow(tk.Toplevel):
         self.polar_plot.bind("<Configure>",lambda _:draw_polar(self.polar_plot,self.polar_rows))
         self.charts = Charts(main)
         self.mesh_bar = bar
-        for key in ("span_count","cb_rows","cb_first","cb_growth"):
+        for key in ("span_count","cb_rows","cb_first","cb_growth","gap_mm"):
             self.values[key].trace_add("write",self.cb_changed)
         self.last_cb_mode = self.cb_choice.current()
         for key in ("far","margin","downstream","transition","layers","first","growth","near",*LOCAL_KEYS):
@@ -548,8 +554,6 @@ class WingWindow(tk.Toplevel):
             self.switch(WALL)
 
     def choose_builder(self,*_):
-        if self.paired:
-            self.builder.current(1)
         panel, other = ((self.cb_panel,self.gmsh_panel) if self.builder.current()==0
                         else (self.gmsh_panel,self.cb_panel))
         if not panel.winfo_manager():
@@ -735,7 +739,7 @@ class WingWindow(tk.Toplevel):
             widget.configure(state="normal" if on else "disabled",bg=ACCENT if primary and on else FIELD)
         for field in self.inputs:
             field.configure(state="disabled" if self.busy or (self.imported and field in self.grid_inputs) else "normal")
-        self.builder.configure(state="disabled" if self.busy or self.paired else "readonly")
+        self.builder.configure(state="disabled" if self.busy else "readonly")
         self.cb_choice.configure(state="disabled" if self.busy else "readonly")
         for combo in (self.body,self.loop):
             combo.configure(state="disabled" if self.busy else "readonly")
@@ -790,6 +794,8 @@ class WingWindow(tk.Toplevel):
                         mark = {"stopped":"×","converged":"●","limit":"○"}[row["status"]]
                         self.summary.configure(state="normal")
                         self.summary.insert("end",f"{mark}{angle:5g} {row['Cl']:10.5f} {row['Cd']:10.6f}\n")
+                        for part,forces in row.get("components",{}).items():
+                            self.summary.insert("end",f" {part:5} {forces['Cl']:10.5f} {forces['Cd']:10.6f}\n")
                         self.summary.see("end")
                         self.summary.configure(state="disabled")
                     if data is not None:
@@ -867,9 +873,16 @@ class WingWindow(tk.Toplevel):
             self.local_panel.pack_forget()
         elif not self.local_panel.winfo_manager():
             self.local_panel.pack(fill="x",pady=3,before=self.domain_panel)
+        mode = self.builder.current()
+        label = "C-блок: крыло + закрылок" if self.paired else "C-блок 3D"
+        self.builder.configure(values=(label,"Gmsh · тетраэдры и призмы"))
+        self.builder.current(1 if self.paired else mode)
+        self.single_options.pack_forget()
+        self.pair_options.pack_forget()
+        (self.pair_options if self.paired else self.single_options).pack(fill="x")
+        self.choose_builder()
         if self.paired:
             self.shape = tuple(self.doc.bodies)
-            self.choose_builder()
         else:
             self.shape = self.doc.bodies[self.body.current()]
         self.inspect()
@@ -884,7 +897,7 @@ class WingWindow(tk.Toplevel):
         if self.paired:
             def inspect_pair():
                 data = [self.cad.diagnose(body) for body in self.shape]
-                text = "Два тела · общий расчёт Gmsh. Силы суммарные. Проверьте площадь и хорду.\n"
+                text = "Два тела · Gmsh или опытный C-блок с раздельными силами. Проверьте площадь и хорду.\n"
                 text += "\n".join(f"{i+1} · {d[0]}" for i,d in enumerate(data))
                 return text,0,all(d[2] for d in data),np.vstack([self.cad.surface(b) for b in self.shape])
             self.run(inspect_pair,self.inspected)
@@ -959,8 +972,8 @@ class WingWindow(tk.Toplevel):
             self.cb_info.configure(text=str(exc) if str(exc).startswith("C-блок") else "Введите числа, количество рядов — целое",fg="#ffb28e")
 
     def demo_cblock(self,from_step=False):
-        if self.paired:
-            self.write("Для двух тел выберите Gmsh")
+        if self.paired and (not from_step or self.builder.current()!=0):
+            self.write("Выберите C-блок для двух тел")
             return
         self.invalidate()
         try:
@@ -975,6 +988,15 @@ class WingWindow(tk.Toplevel):
         except ValueError:
             self.write("Ошибка · "+self.cb_info.cget("text"))
             return
+        pair_source = self.doc.source if self.paired else None
+        if pair_source:
+            try:
+                gap = self.number("gap_mm")/1000
+                if not .001<=gap<=.012:
+                    raise ValueError
+            except ValueError:
+                self.write("Ошибка · введите шаг в щели от 1 до 12 мм")
+                return
         root = self.case_directory()
         if not root:
             return
@@ -984,6 +1006,11 @@ class WingWindow(tk.Toplevel):
         revision = self.grid_revision
         mode = self.cb_choice.current()-1
         def build_demo():
+            if pair_source:
+                from . import wing_flap
+                case = wing_flap.demo(root,pair_source,count,gap,**settings)
+                info = f"Крыло + закрылок 15° · шаг в щели {1000*gap:g} мм"
+                return case,Volume(case/"preview.npz"),(None,None,1.,2.,1.,0.),info
             from .wing_cblock import demo
             geometry = self.cad.planform_section(shape) if from_step else None
             from . import wing_auto

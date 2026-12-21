@@ -173,6 +173,9 @@ class ResultsWindow(tk.Toplevel):
                                resolution=.1,command=self.slide)
         self.slider.set(50)
         self.slider.pack(side="left",fill="x",expand=True)
+        self.parts = label(self,"",ACCENT,10)
+        self.parts.pack(fill="x")
+        self.show_parts(data)
         self.summary = tk.Frame(self,bg=BASE)
         self.summary.pack(fill="x",pady=6)
         self.camera = tk.Frame(self.summary,bg=BASE)
@@ -193,7 +196,19 @@ class ResultsWindow(tk.Toplevel):
         self.select(PRESSURE)
         self.lift()
 
+    def show_parts(self,data):
+        parts = getattr(data,"components",None)
+        if parts:
+            names = {"wing":"Крыло","flap":"Закрылок"}
+            self.parts.configure(text="     ·     ".join(
+                f"{names[key]}   Cl {row['Cl']:.6g}   Cd {row['Cd']:.6g}" for key,row in parts.items()))
+            if not self.parts.winfo_manager():
+                self.parts.pack(fill="x",before=self.summary)
+        else:
+            self.parts.pack_forget()
+
     def update_fields(self,data):
+        self.show_parts(data)
         self.title(f"Aero2D   ·   Поле течения   ·   {data.name}")
         self.origin.configure(text="     "+data.name)
         self.stamp.configure(text=f"Шаг {data.step:g}    ·    {len(data.speed):,} ячеек".replace(","," "))

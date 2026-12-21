@@ -105,7 +105,9 @@ def polar(source, profile, points, chord, area, settings, report, update, snapsh
     report(f"Серия · {root}")
     rows = []
     with (root/"polar.csv").open("w",encoding="utf-8",newline="") as out:
-        out.write("alpha,Cl,Cd,iterations,case,status,criterion_step\n")
+        pair = foam.paired_block(source)
+        extra = ",wing_Cl,wing_Cd,flap_Cl,flap_Cd" if pair else ""
+        out.write("alpha,Cl,Cd,iterations,case,status,criterion_step"+extra+"\n")
         for i,angle in enumerate(points,1):
             if rows and (stop.is_set() or controls.stop.is_set()):
                 break
@@ -130,7 +132,9 @@ def polar(source, profile, points, chord, area, settings, report, update, snapsh
             result = foam.solve(case,profile,angle,chord,area,report,settings=settings,
                                 feed=History(progress).feed, seed=seed, controls=controls)
             actual = int(result["Time"])
-            out.write(f"{angle},{result['Cl']},{result['Cd']},{actual},{case.name},{result['status']},{result['hit'] or ''}\n")
+            if pair:
+                extra = "".join(f",{result['components'][name][key]}" for name in ("wing","flap") for key in ("Cl","Cd"))
+            out.write(f"{angle},{result['Cl']},{result['Cd']},{actual},{case.name},{result['status']},{result['hit'] or ''}{extra}\n")
             out.flush()
             rows.append((angle,result,case))
             snapshot(case,actual,angle,result)

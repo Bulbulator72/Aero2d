@@ -74,26 +74,35 @@ def execute(case, app, cmd, env=None, suffix="", feed=None):
     return log
 
 
+def paired_block(case):
+    import numpy as np
+    if (case/"cblock.npz").is_file():
+        with np.load(case/"cblock.npz") as data:
+            return "flap" in data
+    return False
+
+
 def patches(case, convert=False):
+    expected = dict(PATCHES,flap="wall") if paired_block(case) else PATCHES
     path = case/"constant/polyMesh/boundary"
     text = path.read_text()
     found = {}
     def check(match):
         name, body = match.groups()
-        if name not in PATCHES or name in found:
+        if name not in expected or name in found:
             raise ValueError(f"Недопустимый патч {name}")
         faces = re.search(r"\bnFaces\s+(\d+)\s*;", body)
         kind = re.search(r"\btype\s+(\w+)\s*;", body)
         if not faces or not int(faces[1]) or not kind:
             raise ValueError("Пустой или некорректный патч "+name)
         found[name] = int(faces[1])
-        if kind[1] == PATCHES[name]:
+        if kind[1] == expected[name]:
             return match[0]
         if not convert or kind[1] != "patch":
             raise ValueError(f"Неверный тип {name} {kind[1]}")
-        return match[0].replace(kind[0], "type "+PATCHES[name]+";")
+        return match[0].replace(kind[0], "type "+expected[name]+";")
     text = re.sub(r"(?m)^\s*(?!FoamFile\b)(\w+)\s*\{([^{}]*)\}", check, text)
-    if found.keys() != PATCHES.keys() or not re.search(r"(?m)^\s*3\s*\(", text):
+    if found.keys() != expected.keys() or not re.search(rf"(?m)^\s*{len(expected)}\s*\(", text):
         raise ValueError("Не найдены все границы полукрыла")
     if convert:
         path.write_text(text)
@@ -240,6 +249,35 @@ def wall_yplus(log):
     return f"y⁺ крыла   {low:.3g}–{high:.3g}   ·   среднее {mean:.3g}"
 
 
+def split_walls(case):
+    """Add the second no-slip wall and clone the same force reference twice."""
+    for name in ("U","p","k","omega","nut"):
+        path = case/"0"/name
+        text = path.read_text()
+        wing = re.search(r"(?m)^ wing (\{[^{}]*\})",text)
+        if not wing:
+            raise ValueError(f"Не найдены условия wing для {name}")
+        path.write_text(text[:wing.end()]+"\n flap "+wing[1]+text[wing.end():])
+    path = case/"system/controlDict"
+    control = path.read_text()
+    block = re.search(r"aeroCoeffs\s*\{[^{}]*\}",control)[0]
+    total = block.replace("(wing)","(wing flap)")
+    parts = [block.replace("aeroCoeffs",name+"Coeffs").replace("(wing)",f"({name})")
+             for name in ("wing","flap")]
+    path.write_text(control.replace(block,"\n ".join([total,*parts])))
+
+
+def components(case,total):
+    parts = {name:bridge.read_coefficients(case,name+"Coeffs")[-1] for name in ("wing","flap")}
+    if any(row["Time"]!=total["Time"] for row in parts.values()):
+        raise ValueError("Разные шаги записи сил крыла и закрылка")
+    for key in ("Cl","Cd"):
+        values = [r[key] for r in parts.values()]
+        if abs(sum(values)-total[key])>2e-12*max(1.,sum(map(abs,values))):
+            raise ValueError(f"Вклады крыла и закрылка не дают суммарный {key}")
+    return parts
+
+
 def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settings=None, feed=None, seed=None, controls=None):
     from .wing_run import Conditions
     settings = settings or Conditions(re=chord*1e6)
@@ -267,12 +305,19 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settin
         field = (TEMPLATE/"0"/name).read_text()
         (case/"0"/name).write_text(field.replace(f"uniform {old};",f"uniform {value:.15g};"))
     report(f"simpleFoam SST · Re {settings.re:g} · M {settings.mach:g} · U = {u} м/с · ν {nu:.6g} м²/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
+    pair = paired_block(case)
+    if pair:
+        split_walls(case)
     from .wing_run import integrate, seed_fields
     count = int(re.search(r"\bcells:\s+(\d+)", (case/"log.checkMesh").read_text())[1])
     if seed is not None:
         seed_fields(case,seed,count)
         report(f"Старт от полей {seed}")
     row = integrate(case, profile, settings, feed, controls, report)
+    if pair:
+        row["components"] = components(case,row)
+        for name,part in row["components"].items():
+            report(f"{name} · Cl = {part['Cl']:.8g} · Cd = {part['Cd']:.8g}")
     steps = int(row["Time"])
     for key,n in (("U",3),("p",1)):
         verify_field(case/str(steps)/key,count,n)

@@ -89,6 +89,21 @@ class Results:
         wing = get_block(get_block(output,"boundary"),"wing")
         if wing.GetNumberOfCells()!=counts["wing"]:
             raise ValueError("Не совпадает число граней крыла")
+        self.components = None
+        if "flap" in counts:
+            from vtkmodules.vtkFiltersCore import vtkAppendPolyData
+            flap = get_block(get_block(output,"boundary"),"flap")
+            if flap.GetNumberOfCells()!=counts["flap"]:
+                raise ValueError("Не совпадает число граней закрылка")
+            both = vtkAppendPolyData()
+            both.AddInputData(wing)
+            both.AddInputData(flap)
+            both.Update()
+            wing = both.GetOutput()
+            if at is None:
+                total = foam.bridge.read_coefficients(path.parent)[-1]
+                if total["Time"]==self.step:
+                    self.components = foam.components(path.parent,total)
         if not np.all(np.diff(vtk_to_numpy(wing.GetPolys().GetOffsetsArray()))==3):
             from vtkmodules.vtkFiltersCore import vtkTriangleFilter
             triangles = vtkTriangleFilter()
