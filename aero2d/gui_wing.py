@@ -11,7 +11,7 @@ from threading import Thread, Event
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from . import wing_cases, wing_run
-from .wing_history import Charts
+from .wing_history import Charts, draw_polar
 from tkinter.scrolledtext import ScrolledText
 
 import numpy as np
@@ -260,6 +260,7 @@ class WingWindow(tk.Toplevel):
         button(line,"Худшая ячейка",self.worst,lambda:self.view.mesh is not None)
         button(row(grid),"Проверка и расчёт  →",lambda:self.tab(2),lambda:self.folder is not None)
         button(row(solver),"Рассчитать",self.solve,lambda:self.case is not None,True)
+        button(row(solver),"Досчитать из wing.foam…",self.restart)
         heading(solver,"Несжимаемый поток · simpleFoam SST")
         entry(solver,"Число Рейнольдса Re","re","1e6")
         entry(solver,"Число Маха M (0–0,3)","mach","0")
@@ -271,13 +272,36 @@ class WingWindow(tk.Toplevel):
         heading(solver,"Турбулентность на входе")
         entry(solver,"Интенсивность Tu, %","tu","0.1")
         entry(solver,"Отношение μt/μ","ratio","0.1")
-        heading(solver,"Углы атаки · независимые старты")
+        heading(solver,"Углы атаки")
+        def option(key,text):
+            self.values[key] = tk.StringVar(self,value="0")
+            box = tk.Checkbutton(solver,text=text,variable=self.values[key],anchor="w",
+                                 bg=PANEL,fg=TEXT,selectcolor=FIELD,activebackground=PANEL,
+                                 activeforeground=ACCENT,highlightthickness=0,font=("Segoe UI",10))
+            box.pack(fill="x")
+            self.inputs.append(box)
+        option("warm","Старт от предыдущего угла")
         entry(solver,"Начальный угол, °","angle","4")
         entry(solver,"Конечный, ° (пусто — один)","end","")
         entry(solver,"Шаг угла, °","step","1")
         entry(solver,"Итераций на угол","steps","40")
         entry(solver,"Запись поля каждые N шагов","interval","10")
-        note(solver,"N делит число итераций. 0 — только в конце. Хранятся три последние записи. Остановка по числу итераций.")
+        note(solver,"N делит число итераций. 0 — только в конце. Хранятся три последние записи.")
+        entry(solver,"Процессы MPI (1, 2, 4, 8, 16)","processes","1")
+        note(solver,"При MPI общее поле собирается при остановке и в конце угла. Для Windows нужен Microsoft MPI.")
+        heading(solver,"Сходимость")
+        option("auto","Автостоп по невязкам и силам")
+        entry(solver,"Порог всех 6 невязок","threshold","1e-4")
+        entry(solver,"Итераций подряд","hold","20")
+        entry(solver,"Размах Cl, абсолютный","cl_range","0.001")
+        entry(solver,"Размах Cd, абсолютный","cd_range","0.0001")
+        note(solver,"Всё окно должно удовлетворять порогу. Размах — максимум минус минимум за это окно.")
+        self.controls = wing_run.Controls()
+        self.polar_rows = []
+        self.showing_polar = False
+        line = row(history)
+        action(line,"Невязки",lambda:self.plot(False)).pack(side="left",expand=True,fill="x")
+        action(line,"Поляры",lambda:self.plot(True)).pack(side="left",expand=True,fill="x")
         heading(history,"Ход расчёта · simpleFoam")
         self.monitor = note(history,"Сначала запустите расчёт.")
         note(history,"Для давления показана первая коррекция на каждой итерации. По оси X — номер итерации.")
@@ -287,6 +311,12 @@ class WingWindow(tk.Toplevel):
         self.open_live = action(row(history),"Показать обновляемое поле",self.open_snapshot)
         self.open_live.pack(fill="x")
         self.open_live.configure(state="disabled")
+        line = row(history)
+        self.pause_btn = action(line,"Пауза",self.pause)
+        self.stop_btn = action(line,"Остановить",self.stop_now)
+        for control in (self.pause_btn,self.stop_btn):
+            control.pack(side="left",expand=True,fill="x")
+            control.configure(state="disabled")
         self.end_series = action(row(history),"Завершить после угла",self.stop_series.set)
         self.end_series.pack(fill="x")
         self.end_series.configure(state="disabled")
@@ -345,6 +375,8 @@ class WingWindow(tk.Toplevel):
         self.tip.pack(side="bottom",fill="x",pady=5)
         self.view = View(main)
         self.view.pack(fill="both",expand=True)
+        self.polar_plot = tk.Canvas(main,highlightthickness=0,bg="#101e2d")
+        self.polar_plot.bind("<Configure>",lambda _:draw_polar(self.polar_plot,self.polar_rows))
         self.charts = Charts(main)
         self.mesh_bar = bar
         for key in ("span_count","cb_rows","cb_first","cb_growth"):
@@ -376,10 +408,9 @@ class WingWindow(tk.Toplevel):
                 self.mesh_bar.pack_forget()
                 self.strip.pack_forget()
                 self.tip.configure(text="Итерации SIMPLE   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
-                self.charts.place(in_=self.view,relwidth=1,relheight=1)
-                self.charts.tk.call("raise",self.charts._w)
-                self.charts.schedule()
+                self.plot(self.showing_polar)
             else:
+                self.polar_plot.place_forget()
                 self.charts.place_forget()
                 if not self.mesh_bar.winfo_manager():
                     self.mesh_bar.pack(before=self.view,fill="x")
@@ -748,13 +779,17 @@ class WingWindow(tk.Toplevel):
                         self.charts.rows.clear()
                     self.charts.rows.append(row)
                     self.charts.schedule()
-                    self.monitor.configure(text=f"α = {angle:g}°   ·   {row['Time']} / {self.values['steps'].get()} итераций")
+                    self.monitor.configure(text=f"α = {angle:g}°   ·   {row['Time']} / {self.active_steps} итераций")
                     continue
                 if callback=="snapshot":
                     angle,row,data = value
                     if row:
+                        self.polar_rows.append(dict(row,α=angle))
+                        if self.showing_polar:
+                            draw_polar(self.polar_plot,self.polar_rows)
+                        mark = {"stopped":"×","converged":"●","limit":"○"}[row["status"]]
                         self.summary.configure(state="normal")
-                        self.summary.insert("end",f"{angle:6g} {row['Cl']:10.5f} {row['Cd']:10.6f}\n")
+                        self.summary.insert("end",f"{mark}{angle:5g} {row['Cl']:10.5f} {row['Cd']:10.6f}\n")
                         self.summary.see("end")
                         self.summary.configure(state="disabled")
                     if data is not None:
@@ -769,7 +804,8 @@ class WingWindow(tk.Toplevel):
                 self.busy = False
                 if callback==self.write and self.end_series["state"]=="normal":
                     self.monitor.configure(text="Расчёт прерван. См. журнал.")
-                self.end_series.configure(state="disabled")
+                for control in (self.end_series,self.stop_btn,self.pause_btn):
+                    control.configure(state="disabled")
                 self.progress.stop()
                 try:
                     callback(value)
@@ -1126,7 +1162,14 @@ class WingWindow(tk.Toplevel):
         self.run(read,display)
 
     def conditions(self):
-        settings = wing_run.Conditions(**{k:self.number(k) for k in wing_run.Conditions.__annotations__})
+        options = {k:self.number(k) for k in wing_run.Conditions.__annotations__}
+        for key in ("processes","hold"):
+            if not options[key].is_integer():
+                raise ValueError("Количество процессов и длина окна должны быть целыми")
+            options[key] = int(options[key])
+        for key in ("auto","warm"):
+            options[key] = bool(options[key])
+        settings = wing_run.Conditions(**options)
         chord,area = self.number("chord"),self.number("area")
         settings.flow(chord)
         if not 0 < area < np.inf:
@@ -1154,6 +1197,57 @@ class WingWindow(tk.Toplevel):
         from .gui_wing_results import ResultsWindow
         self.live_window = ResultsWindow(self,self.latest)
 
+    def plot(self,polar):
+        self.showing_polar = polar
+        self.charts.place_forget()
+        self.polar_plot.place_forget()
+        chart = self.polar_plot if polar else self.charts
+        chart.place(in_=self.view,relwidth=1,relheight=1)
+        chart.tk.call("raise",chart._w)
+        if polar:
+            self.tip.configure(text="Поляры текущей серии   ·   α в градусах")
+            draw_polar(chart,self.polar_rows)
+        else:
+            self.tip.configure(text="Итерации SIMPLE   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
+            chart.schedule()
+
+    def pause(self):
+        if self.controls.pause.is_set():
+            self.controls.pause.clear()
+            self.pause_btn.configure(text="Пауза")
+        else:
+            self.controls.pause.set()
+            self.pause_btn.configure(text="Продолжить")
+            self.write("Пауза запрошена. Дождитесь записи полей.")
+
+    def stop_now(self):
+        self.controls.stop.set()
+        self.pause_btn.configure(state="disabled")
+        self.stop_btn.configure(state="disabled")
+        self.write("Остановка запрошена. Дождитесь записи полей.")
+
+    def restart(self):
+        from dataclasses import replace
+        from tkinter import simpledialog
+        path = filedialog.askopenfilename(parent=self,title="Точка серии Aero2D",filetypes=[("OpenFOAM","wing.foam")])
+        if not path:
+            return
+        try:
+            seed,angle,chord,area,settings = wing_run.saved_point(Path(path))
+            n = simpledialog.askinteger("Продолжение",f"α = {angle:g}° · Re = {settings.re:g} · шаг {seed.name}\n"
+                    "Новая серия с полями и условиями этой точки.\nСколько ещё итераций?",parent=self,minvalue=1,maxvalue=1000000)
+            if not n:
+                return
+            ranks = self.number("processes")
+            if not ranks.is_integer():
+                raise ValueError("Укажите целое число процессов")
+            settings = replace(settings,steps=n,processes=int(ranks),
+                               interval=settings.interval if n%(settings.interval or n)==0 else 0)
+            settings.flow(chord)
+            self.start_series(seed.parent,settings,chord,area,[angle],seed)
+        except ValueError as exc:
+            self.write("Ошибка · "+str(exc))
+
     def solve(self):
         if self.busy or self.case is None or self.case!=self.folder:
             return
@@ -1162,8 +1256,16 @@ class WingWindow(tk.Toplevel):
         except (ValueError,OverflowError) as exc:
             self.write(f"Ошибка · {exc}")
             return
+        self.start_series(self.case,settings,chord,area,points)
+
+    def start_series(self,case,settings,chord,area,points,initial=None):
         profile = self.values["profile"].get()
-        case = self.case
+        self.active_steps = int(settings.steps)
+        self.polar_rows.clear()
+        self.showing_polar = False
+        self.controls = wing_run.Controls()
+        self.pause_btn.configure(state="normal",text="Пауза")
+        self.stop_btn.configure(state="normal")
         self.latest = self.live_window = None
         self.open_live.configure(state="disabled")
         self.stop_series.clear()
@@ -1190,11 +1292,12 @@ class WingWindow(tk.Toplevel):
             angle,row,last = rows[-1]
             self.result.configure(text=f"α = {angle:g}° · Cl = {row['Cl']:.6g}   Cd = {row['Cd']:.6g}" +
                                        ("\n"+row["yPlus"] if "yPlus" in row else ""))
-            self.monitor.configure(text=f"Выполнено углов {len(rows)} из {len(points)}. Последний угол {angle:g}° · {settings.steps:g} итераций.")
+            state = {"converged":"Критерий выполнен","limit":"Лимит итераций","stopped":"Остановлено"}[row["status"]]
+            self.monitor.configure(text=f"Точек {len(rows)} из {len(points)} · α = {angle:g}° · {row['Time']:g} итераций. {state}")
             self.write(f"Результаты · {last.parent/'polar.csv'}")
-            if self.latest is not None and self.latest.name==last.name and self.latest.step==settings.steps:
+            if self.latest is not None and self.latest.name==last.name and self.latest.step==row["Time"]:
                 self.open_snapshot()
         def update(angle,row):
             self.events.put(("iteration",(angle,row)))
         self.run(lambda: wing_run.polar(case,profile,points,chord,area,settings,self.report,
-                                        update,snapshot,self.stop_series),done)
+                                        update,snapshot,self.stop_series,self.controls,initial),done)

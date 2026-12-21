@@ -50,8 +50,14 @@ def check(app_dir):
                 History(win.charts.rows.append).feed((ROOT/"benchmarks/openfoam_halfwing/result/log.simpleFoam").read_text()+"\n")
                 win.charts.redraw()
                 assert len(win.charts.rows)==40 and len(win.charts.find_all())>20
+                win.polar_rows.extend([dict(α=0,Cl=.1,Cd=.01,status="limit"),
+                                       dict(α=3,Cl=.4,Cd=.02,status="converged")])
+                win.plot(True)
+                win.update_idletasks()
+                assert len(win.polar_plot.find_all())>20
+                win.plot(False)
                 win.tab(1)
-                print("Residual charts OK",flush=True)
+                print("Residual charts and polar OK",flush=True)
                 win.values["profile"].set("missing-OpenFOAM")
                 with patch("aero2d.gui_wing.filedialog.askdirectory",return_value=work) as pick:
                     win.builder.current(1)
