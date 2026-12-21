@@ -1,4 +1,4 @@
-"""Single-process v2312 case. Only operate on a newly created case directory."""
+"""Serial or MPI v2312 case. Only operate on a newly created case directory."""
 import math
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ TEMPLATE = Path(__file__).parent/"data"/"halfwing"
 PATCHES = {"wing":"wall", "symmetryRoot":"symmetryPlane", "farfield":"patch"}
 
 
-def invoke(case, app, profile, extra=(), *, feed=None):
+def invoke(case, app, profile, extra=(), *, feed=None, processes=1):
     if os.name == "nt":
         if not profile:
             raise ValueError("Укажите OpenFOAM-MSYS2.bat в поле OpenFOAM v2312")
@@ -28,9 +28,9 @@ def invoke(case, app, profile, extra=(), *, feed=None):
                          bins/"checkMesh.exe", bins/"simpleFoam.exe", bins/"libforces.dll"):
             if not required.is_file():
                 raise ValueError(f"Нет {required}. Укажите OpenFOAM-MSYS2.bat в поле OpenFOAM v2312")
-        cmd, env = bridge.mingw_invocation(profile, app, extra=extra)
+        cmd, env = bridge.mingw_invocation(profile, app, extra=extra, processes=processes)
     else:
-        cmd, env = bridge.command(case, app, bashrc=str(profile), extra=extra), None
+        cmd, env = bridge.command(case, app, bashrc=str(profile), extra=extra, processes=processes), None
     suffix = ".full" if "-allGeometry" in extra else ".yPlus" if "-postProcess" in extra else ""
     if app=="checkMesh" and "-writeSets" in extra:
         suffix = ".cellSet"
@@ -66,6 +66,8 @@ def execute(case, app, cmd, env=None, suffix="", feed=None):
                 if line.startswith("ValueError:"):
                     hint = line.split(":",1)[1].strip()
                     break
+        elif "mpiexec" in log.lower():
+            hint = "Проверьте установку Microsoft MPI (Windows) или MPI OpenFOAM (Linux). Для последовательного запуска укажите 1 процесс"
         elif "OPENFOAM=2312" in log:
             hint = "Ошибка выполнения, см. журнал"
         raise ValueError(f"{app} — {hint}. {path}\n{log[-1000:]}")
@@ -238,7 +240,7 @@ def wall_yplus(log):
     return f"y⁺ крыла   {low:.3g}–{high:.3g}   ·   среднее {mean:.3g}"
 
 
-def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settings=None, feed=None):
+def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settings=None, feed=None, seed=None, controls=None):
     from .wing_run import Conditions
     settings = settings or Conditions(re=chord*1e6)
     speed,nu,k,nut,omega = settings.flow(chord)
@@ -265,11 +267,13 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settin
         field = (TEMPLATE/"0"/name).read_text()
         (case/"0"/name).write_text(field.replace(f"uniform {old};",f"uniform {value:.15g};"))
     report(f"simpleFoam SST · Re {settings.re:g} · M {settings.mach:g} · U = {u} м/с · ν {nu:.6g} м²/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
-    log = invoke(case, "simpleFoam", profile, feed=feed)
-    row = bridge.read_coefficients(case)[-1]
-    if row["Time"] != steps or not re.search(r"(?m)^End\s*$",log):
-        raise ValueError(f"Расчёт прерван до шага {steps}")
+    from .wing_run import integrate, seed_fields
     count = int(re.search(r"\bcells:\s+(\d+)", (case/"log.checkMesh").read_text())[1])
+    if seed is not None:
+        seed_fields(case,seed,count)
+        report(f"Старт от полей {seed}")
+    row = integrate(case, profile, settings, feed, controls, report)
+    steps = int(row["Time"])
     for key,n in (("U",3),("p",1)):
         verify_field(case/str(steps)/key,count,n)
     (case/"wing.foam").touch()

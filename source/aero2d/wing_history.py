@@ -70,3 +70,46 @@ class Charts(tk.Canvas):
                 self.create_line(line,fill=COLORS[key],width=1.6)
             a,b = line[-1]
             self.create_oval(a-2,b-2,a+2,b+2,fill=COLORS[key],outline="")
+
+
+def draw_polar(canvas, rows):
+    """Plot all measured points, marking unconfirmed results separately."""
+    canvas.delete("all")
+    w,h = canvas.winfo_width(),canvas.winfo_height()
+    if w<200 or h<150:
+        return
+    def text(x,y,s,anchor="w"):
+        canvas.create_text(x,y,text=s,fill="#c9d8e8",anchor=anchor,font=("Segoe UI",10))
+    if not rows:
+        text(20,25,"Ожидание первого угла…")
+        return
+    text(18,16,"●  критерий выполнен      ○  лимит итераций      ×  остановлено")
+    for j,(kx,ky) in enumerate((("α","Cl"),("α","Cd"),("Cd","Cl"))):
+        width = w/2 if j<2 else w
+        x,y = (j*width,30) if j<2 else (0,h*.53)
+        left,right,top,bottom = x+76,x+width-36,y+36,y+(h-40)*.47-26
+        text(x+16,y+14,ky+" ("+kx+("°" if kx=="α" else "")+")")
+        def limits(k):
+            values = [r[k] for r in rows]
+            a,b = min(values),max(values)
+            pad = (b-a)*.06 or (.5 if k=="α" else .001)
+            return a-pad,b+pad
+        xmin,xmax = limits(kx)
+        ymin,ymax = limits(ky)
+        for i in range(5):
+            sy = bottom-(bottom-top)*i/4
+            canvas.create_line(left,sy,right,sy,fill="#304459")
+            text(left-7,sy,f"{ymin+(ymax-ymin)*i/4:.4g}","e")
+            text(left+(right-left)*i/4,bottom+15,f"{xmin+(xmax-xmin)*i/4:.4g}","center")
+        pts = [(left+(right-left)*(r[kx]-xmin)/(xmax-xmin),
+                bottom-(bottom-top)*(r[ky]-ymin)/(ymax-ymin)) for r in rows]
+        color = COLORS[ky]
+        for i,((a,b),r) in enumerate(zip(pts,rows)):
+            if r["status"]=="stopped":
+                for d in (-4,4):
+                    canvas.create_line(a-4,b-d,a+4,b+d,fill="#ff9482",width=2)
+                continue
+            if i and rows[i-1]["status"]!="stopped":
+                canvas.create_line(*pts[i-1],a,b,fill=color,width=1.5)
+            canvas.create_oval(a-4,b-4,a+4,b+4,outline=color,width=2,
+                               fill=color if r["status"]=="converged" else "#101e2d")

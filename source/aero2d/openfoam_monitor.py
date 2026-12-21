@@ -9,7 +9,7 @@ from tkinter import ttk
 _NUMBER = rb"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _AUTO = re.compile(rb"^Aero2D auto CFL: (\d+) ("+_NUMBER+rb")\s*$")
 _STEP = re.compile(rb"^\s*Time\s*=\s*(" + _NUMBER + rb")\s*$")
-_RESIDUAL = re.compile(rb"Solving for (Ux|Uy|p|k|omega|nuTilda),\s*Initial residual\s*=\s*(" + _NUMBER + rb")\s*,")
+_RESIDUAL = re.compile(rb"Solving for (Ux|Uy|Uz|p|k|omega|nuTilda),\s*Initial residual\s*=\s*(" + _NUMBER + rb")\s*,")
 _P_LAST = re.compile(rb"Solving for p,\s*Initial residual\s*=\s*([^,]+),\s*Final residual\s*=\s*([^,]+),")
 _CONTINUITY = re.compile(rb"continuity errors\s*:\s*sum local\s*=\s*(" + _NUMBER +
                          rb"),\s*global\s*=\s*(" + _NUMBER + rb"),\s*cumulative\s*=\s*(" + _NUMBER + rb")")

@@ -1,4 +1,4 @@
-"""Operating point, independent fresh cases and incremental v2312 logs."""
+"""Operating point, restartable polar cases and incremental v2312 logs."""
 from dataclasses import dataclass, asdict
 import json
 import math
@@ -18,7 +18,20 @@ class Conditions:
     steps: int = 40
     interval: int = 0
 
+    processes: int = 1
+    warm: bool = False
+    auto: bool = False
+    threshold: float = 1e-4
+    hold: int = 20
+    cl_range: float = .001
+    cd_range: float = .0001
+
     def flow(self, chord):
+        from .openfoam_bridge import validate_processes
+        from .openfoam_stop import validate_stop
+        validate_processes(self.processes)
+        if self.auto:
+            validate_stop(self.threshold,self.hold,self.cl_range,self.cd_range)
         if not (0 <= self.mach <= .3):
             raise ValueError("Для несжимаемого simpleFoam задайте M от 0 до 0,3")
         if not all(0 < x < math.inf for x in (self.sound, chord, self.re, self.ratio, self.tu)):
@@ -80,29 +93,166 @@ class History:
                     self.row.setdefault(m[1],float(m[2]))
 
 
-def polar(source, profile, points, chord, area, settings, report, update, snapshot, stop):
+def polar(source, profile, points, chord, area, settings, report, update, snapshot, stop, controls=None, initial=None):
     from . import wing_foam as foam
-    root = Path(tempfile.mkdtemp(prefix="polar_", dir=source.parent))
+    controls = controls or Controls()
+    settings.flow(chord)
+    parent = source.parent if initial is None else source.parent.parent
+    root = Path(tempfile.mkdtemp(prefix="polar_",dir=parent))
     config = dict(asdict(settings), angles=points, chord_m=chord, area_m2=area, source=source.name)
+    config["initial"] = str(initial) if initial else None
     (root/"conditions.json").write_text(json.dumps(config,indent=2),encoding="utf-8")
     report(f"Серия · {root}")
     rows = []
     with (root/"polar.csv").open("w",encoding="utf-8",newline="") as out:
-        out.write("alpha,Cl,Cd,iterations,case\n")
+        out.write("alpha,Cl,Cd,iterations,case,status,criterion_step\n")
         for i,angle in enumerate(points,1):
-            if stop.is_set() and rows:
+            if rows and (stop.is_set() or controls.stop.is_set()):
+                break
+            while rows and controls.pause.is_set() and not controls.stop.wait(.15):
+                pass
+            if rows and controls.stop.is_set():
                 break
             case = fresh(source,root,i,angle)
             report(f"Угол {i}/{len(points)} · α = {angle:g}° · {case}")
             def progress(row):
                 update(angle,row)
                 t = row["Time"]
-                if settings.interval and t < settings.steps and t % settings.interval == 0:
+                if settings.processes==1 and settings.interval and t < settings.steps and t % settings.interval == 0:
                     snapshot(case,t,angle,None)
+            seed = initial if not rows else None
+            if rows and settings.warm:
+                _,prior,previous = rows[-1]
+                seed = previous/str(int(prior["Time"]))
+                if prior["status"]!="converged":
+                    report("Старт с предыдущего угла без подтверждённой сходимости")
+            controls.checkpoint = lambda t:snapshot(case,t,angle,None)
             result = foam.solve(case,profile,angle,chord,area,report,settings=settings,
-                                feed=History(progress).feed)
-            out.write(f"{angle},{result['Cl']},{result['Cd']},{settings.steps},{case.name}\n")
+                                feed=History(progress).feed, seed=seed, controls=controls)
+            actual = int(result["Time"])
+            out.write(f"{angle},{result['Cl']},{result['Cd']},{actual},{case.name},{result['status']},{result['hit'] or ''}\n")
             out.flush()
             rows.append((angle,result,case))
-            snapshot(case,settings.steps,angle,result)
+            snapshot(case,actual,angle,result)
     return rows
+
+
+class Controls:
+    def __init__(self):
+        from threading import Event
+        self.checkpoint = None
+        self.stop = Event()
+        self.pause = Event()
+
+    def is_set(self):
+        return self.stop.is_set() or self.pause.is_set()
+
+
+def seed_fields(case, folder, count):
+    """Only copy cell values. Boundary conditions belong to the new incidence."""
+    from .wing_foam import verify_field
+    for name in ("U","p","k","omega","nut"):
+        path = folder/name
+        text = path.read_text()
+        match = re.search(r"(?m)^internalField\s+([^;]+);",text)
+        if not match:
+            raise ValueError(f"Нет внутреннего поля {path}")
+        value = match[1]
+        if value.startswith("nonuniform"):
+            verify_field(path,count,3 if name=="U" else 1)
+        elif not re.fullmatch(r"uniform\s+[0-9.eE+\-]+",value) or not math.isfinite(float(value.split()[1])):
+            raise ValueError(f"Некорректное поле {path}")
+        target = case/"0"/name
+        target.write_text(re.sub(r"(?m)^internalField\s+[^;]+;",lambda _:match[0],target.read_text()))
+
+
+def integrate(case, profile, settings, feed, controls, report):
+    """Pause only after a complete OpenFOAM write. Restart from that exact time."""
+    import time
+    from . import wing_foam as fo
+    from .openfoam_stop import ResidualStop, _atomic
+    controls = controls or Controls()
+    ranks = settings.processes
+    opts = ("-fileHandler","uncollated") if ranks>1 else ()
+    if ranks>1:
+        fo.bridge.prepare_decomposition(case,ranks)
+        report(f"decomposePar · {ranks} процессов MPI")
+        fo.invoke(case,"decomposePar",profile,opts)
+    path = case/"system/controlDict"
+    original = path.read_text()
+    start = 0
+    limits = (settings.threshold,settings.hold,settings.cl_range,settings.cd_range) if settings.auto else ()
+    while True:
+        live = original.replace("runTimeModifiable false;", "runTimeModifiable true;")
+        live = live.replace("startTime 0;",f"startTime {start};")
+        _atomic(path,live)
+        monitor = ResidualStop(case,"simpleFoam",*limits,manual_stop=controls,
+                               fields=("Ux","Uy","Uz","p","k","omega"))
+        reason = None
+        def poll(chunk):
+            nonlocal reason
+            if feed:
+                feed(chunk)
+            monitor.poll()
+            if (monitor.wants_end and not monitor.requested and monitor.log.completed
+                    and int(time.time())>int(path.stat().st_mtime)):
+                reason = "stop" if controls.stop.is_set() else "converged" if monitor.hit else "pause"
+                _atomic(path,live.replace("stopAt endTime;","stopAt writeNow;"))
+                monitor.requested = True
+                report("Запрошена запись полей и штатная остановка OpenFOAM")
+        try:
+            log = fo.invoke(case,"simpleFoam",profile,(*opts,"-opt-switch","fileModificationSkew=0"),
+                            processes=ranks,feed=poll)
+            monitor.poll(final=True)
+        finally:
+            _atomic(path,original)
+        row = fo.bridge.read_coefficients(case)[-1]
+        t = int(row["Time"])
+        if not (start<t<=settings.steps and (t==settings.steps or reason)
+                and re.search(r"(?m)^End\s*$",log)):
+            raise ValueError(f"Расчёт прерван на шаге {t}. См. log.simpleFoam")
+        if ranks>1:
+            report(f"reconstructPar · шаг {t}")
+            fo.invoke(case,"reconstructPar",profile,(*opts,"-time",str(t)))
+        for key in ("U","p","k","omega","nut"):
+            if not (case/str(t)/key).is_file():
+                raise ValueError(f"Нет поля {key} на шаге {t}")
+        if reason=="pause" and t<settings.steps and not controls.stop.is_set():
+            report(f"Пауза · поля шага {t} записаны")
+            if controls.checkpoint:
+                controls.checkpoint(t)
+            while controls.pause.is_set() and not controls.stop.wait(.15):
+                pass
+            if not controls.stop.is_set():
+                (case/"log.simpleFoam").rename(case/f"log.simpleFoam.until{t}")
+                start = t
+                report(f"Продолжение с шага {t}")
+                continue
+        row["hit"] = monitor.hit
+        if monitor.hit:
+            report(f"Критерий выполнен на шаге {monitor.hit:g} · итоговое поле на шаге {t}")
+        row["status"] = "stopped" if controls.stop.is_set() else "converged" if monitor.hit else "limit"
+        return row
+
+
+def saved_point(marker):
+    """Recover the operating point of one Aero2D 3D result, never write to it."""
+    case = marker.parent
+    try:
+        if marker.name!="wing.foam" or not marker.is_file():
+            raise ValueError
+        config = json.loads((case.parent/"conditions.json").read_text(encoding="utf-8"))
+        index = int(case.name.split("_")[0])
+        angle = float(config["angles"][index-1])
+        if index<1 or case.name!=f"{index:03d}_a{angle:.8g}" or not (case/"preview.npz").is_file():
+            raise ValueError
+        chord,area = float(config["chord_m"]),float(config["area_m2"])
+        options = Conditions(**{k:config[k] for k in Conditions.__annotations__ if k in config})
+        options.flow(chord)
+        folder = max((p for p in case.iterdir() if p.name.isdigit() and int(p.name)>0
+                      and p.is_dir()),key=lambda p:int(p.name))
+        if not all((folder/key).is_file() for key in ("U","p","k","omega","nut")):
+            raise ValueError
+    except (OSError,ValueError,TypeError,IndexError,KeyError,OverflowError) as exc:
+        raise ValueError("Выберите wing.foam из серии Aero2D с conditions.json и полным набором полей SST") from exc
+    return folder,angle,chord,area,options

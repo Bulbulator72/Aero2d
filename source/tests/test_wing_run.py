@@ -65,3 +65,64 @@ def test_polar(tmp_path):
         assert "magUInf 51" in (path/"system/controlDict").read_text()
         assert "1.7e-05" in (path/"constant/transportProperties").read_text()
         assert len((path.parent/"polar.csv").read_text().splitlines())==3
+
+
+def test_six_residuals_and_force_window(tmp_path):
+    from aero2d.openfoam_stop import ResidualStop
+    fields = ("Ux","Uy","Uz","p","k","omega")
+    monitor = ResidualStop(tmp_path,"simpleFoam",1.e-3,3,.001,.0001,fields=fields)
+    coeff = tmp_path/"postProcessing/aeroCoeffs/0"
+    coeff.mkdir(parents=True)
+    with (tmp_path/"log.simpleFoam").open("w") as stream, (coeff/"coefficient.dat").open("w") as forces:
+        forces.write("# Time Cl Cd\n")
+        for t in range(1,9):
+            stream.write(f"Time = {t}\n")
+            for key in fields:
+                v = .1 if key=="Uz" and t==3 else .0001
+                stream.write(f"Solving for {key}, Initial residual = {v}, Final residual = 0, No Iterations 1\n")
+            stream.write("ExecutionTime = 1 s\n")
+            forces.write(f"{t} 0.2 {0.01 if t==5 else 0.02}\n")
+            stream.flush()
+            forces.flush()
+            monitor.poll()
+            assert monitor.hit==(8 if t==8 else None)
+
+
+@pytest.mark.parametrize("opts",[dict(processes=3),dict(auto=True,hold=1),
+                                 dict(auto=True,cd_range=0),dict(auto=True,threshold=1)])
+def test_bad_controls(opts):
+    with pytest.raises(ValueError):
+        run.Conditions(**opts).flow(1.)
+
+
+@pytest.mark.skipif(not os.getenv("WING_FOAM"),reason="requires OpenFOAM v2312")
+def test_pause_warm_stop(tmp_path):
+    from aero2d import wing_cad, wing_foam as fo
+    profile = os.environ["WING_FOAM"]
+    case = fo.build(wing_cad.load(DATA/"wing_mm.step").bodies[0],tmp_path,profile=profile)
+    controls = run.Controls()
+    checkpoints = []
+    def report(text):
+        if text.startswith("Пауза ·"):
+            controls.pause.clear()
+    def update(angle,row):
+        if angle==0 and row["Time"]==2:
+            controls.pause.set()
+        if angle==4 and row["Time"]==4:
+            controls.stop.set()
+    options = run.Conditions(steps=80,processes=int(os.getenv("WING_MPI","1")),warm=True)
+    runs = run.polar(case,profile,[0,4,8],1.,2.,options,report,update,
+                     lambda p,t,a,r:checkpoints.append(t),Event(),controls)
+    assert len(runs)==2 and len(checkpoints)==3
+    assert 0<checkpoints[0]<80 and checkpoints[1]==80
+    assert runs[-1][1]["status"]=="stopped"
+    last = runs[-1][2]
+    folder,angle,chord,area,saved = run.saved_point(last/"wing.foam")
+    assert folder.name==str(checkpoints[-1]) and angle==4 and saved==options
+    u = (last/"0/U").read_text()
+    assert "freestreamValue uniform (0.997" in u
+    def internal(path):
+        return path.read_text().split("internalField",1)[1].split(";",1)[0].strip()
+    for name in ("U","p","k","omega","nut"):
+        assert internal(last/"0"/name)==internal(runs[0][2]/"80"/name)
+    assert internal(last/"0/U").startswith("nonuniform")
