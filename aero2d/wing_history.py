@@ -3,7 +3,7 @@ import math
 import tkinter as tk
 
 COLORS = {"Ux":"#61dfc7","Uy":"#65afff","Uz":"#ce9af9","p":"#ffc960",
-          "k":"#ff8b89","omega":"#b3df76","Cl":"#61dfc7","Cd":"#ffc960"}
+          "k":"#ff8b89","omega":"#b3df76","nuTilda":"#ff8b89","Cl":"#61dfc7","Cd":"#ffc960"}
 
 
 class Charts(tk.Canvas):
@@ -25,7 +25,9 @@ class Charts(tk.Canvas):
         if not self.rows or w<200 or h<180:
             self.create_text(w/2,h/2,text="Ожидание итераций simpleFoam",fill="#acbfd0")
             return
-        self.chart(0,0,w,h*.58,"Начальные невязки · log₁₀",tuple(COLORS)[:6],True)
+        first = next((row for row in self.rows if "nuTilda" in row or "k" in row), {})
+        keys = ("Ux","Uy","Uz","p") + (("nuTilda",) if "nuTilda" in first else ("k","omega"))
+        self.chart(0,0,w,h*.58,"Начальные невязки · log₁₀",keys,True)
         self.chart(0,h*.59,w/2,h*.41,"Подъёмная сила",("Cl",))
         self.chart(w/2,h*.59,w/2,h*.41,"Сопротивление",("Cd",))
 

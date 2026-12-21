@@ -56,6 +56,7 @@ class WingWindow(tk.Toplevel):
         self.stale = False
         self.ready = False
         self.values = {}
+        self.conditions_error = ""
         self.buttons = []
         self.inputs = []
         self.progress = ttk.Progressbar(self,mode="indeterminate")
@@ -74,8 +75,12 @@ class WingWindow(tk.Toplevel):
         sidebar.pack_propagate(False)
         tabs = tk.Frame(sidebar,bg=PANEL)
         tabs.pack(fill="x")
-        scroll = ttk.Scrollbar(sidebar,orient="vertical")
-        self.scroller = tk.Canvas(sidebar,highlightthickness=0,bg=PANEL,width=320,
+        self.solve_footer = tk.Frame(sidebar,bg=PANEL,padx=13,pady=6)
+        viewport = tk.Frame(sidebar,bg=PANEL)
+        viewport.pack(fill="both",expand=True)
+        self.solve_viewport = viewport
+        scroll = ttk.Scrollbar(viewport,orient="vertical")
+        self.scroller = tk.Canvas(viewport,highlightthickness=0,bg=PANEL,width=320,
                                   yscrollcommand=scroll.set)
         scroll.configure(command=self.scroller.yview)
         scroll.pack(side="right",fill="y")
@@ -265,9 +270,30 @@ class WingWindow(tk.Toplevel):
         button(line,"К слою",self.focus_layer,lambda:self.view.mesh is not None and len(self.view.mesh.heights)>0)
         button(line,"Худшая ячейка",self.worst,lambda:self.view.mesh is not None)
         button(row(grid),"Проверка и расчёт  →",lambda:self.tab(2),lambda:self.folder is not None)
-        button(row(solver),"Рассчитать",self.solve,lambda:self.case is not None,True)
-        button(row(solver),"Досчитать из wing.foam…",self.restart)
-        heading(solver,"Несжимаемый поток · simpleFoam SST")
+        self.solve_btn = action(self.solve_footer,"Рассчитать",self.solve,True)
+        self.solve_btn.pack(fill="x")
+        self.solve_hint = label(self.solve_footer,"",MUTED,9,wraplength=310)
+        self.choice_fields = []
+        self.choice_keys = {
+            "algorithm": {"SIMPLE":"SIMPLE","SIMPLEC":"SIMPLEC"},
+            "model": {"k–ω SST":"kOmegaSST","Spalart–Allmaras (SA)":"SpalartAllmaras"},
+            "initialization": {"Равномерное набегание":"uniform","Потенциальное поле":"potential"}
+        }
+        def choice(title,key):
+            line = row(solver)
+            label(line,title).pack(fill="x",pady=(0,3))
+            choices = self.choice_keys[key]
+            self.values[key] = tk.StringVar(self,value=next(iter(choices)))
+            box = ttk.Combobox(line,textvariable=self.values[key],values=tuple(choices),state="readonly")
+            box.pack(fill="x")
+            self.choice_fields.append(box)
+
+        heading(solver,"Настройки решателя")
+        choice("Режим расчёта (без псевдошага)","algorithm")
+        choice("Модель турбулентности","model")
+        choice("Начальное поле","initialization")
+        note(solver,"Начальное поле используется для первого угла и для независимых стартов.")
+        heading(solver,"Несжимаемый поток · simpleFoam")
         entry(solver,"Число Рейнольдса Re","re","1e6")
         entry(solver,"Число Маха M (0–0,3)","mach","0")
         entry(solver,"Скорость звука, м/с","sound","340")
@@ -276,8 +302,13 @@ class WingWindow(tk.Toplevel):
         self.flow_hint = note(solver,"")
         note(solver,"M задаёт скорость, сжимаемость не учитывается. При M = 0 используется 1 м/с. Вязкость ν = U∞·c/Re.")
         heading(solver,"Турбулентность на входе")
-        entry(solver,"Интенсивность Tu, %","tu","0.1")
-        entry(solver,"Отношение μt/μ","ratio","0.1")
+        self.inlet_settings = tk.Frame(solver,bg=PANEL)
+        self.inlet_settings.pack(fill="x")
+        self.sst_inlet = tk.Frame(self.inlet_settings,bg=PANEL)
+        self.sa_inlet = tk.Frame(self.inlet_settings,bg=PANEL)
+        entry(self.sst_inlet,"Интенсивность Tu, %","tu","0.1")
+        entry(self.sst_inlet,"Отношение μt/μ","ratio","0.1")
+        entry(self.sa_inlet,"Отношение ν̃/ν","sa_ratio","3")
         heading(solver,"Углы атаки")
         def option(key,text):
             self.values[key] = tk.StringVar(self,value="0")
@@ -297,7 +328,7 @@ class WingWindow(tk.Toplevel):
         note(solver,"При MPI общее поле собирается при остановке и в конце угла. Для Windows нужен Microsoft MPI.")
         heading(solver,"Сходимость")
         option("auto","Автостоп по невязкам и силам")
-        entry(solver,"Порог всех 6 невязок","threshold","1e-4")
+        entry(solver,"Порог невязок модели","threshold","1e-4")
         entry(solver,"Итераций подряд","hold","20")
         entry(solver,"Размах Cl, абсолютный","cl_range","0.001")
         entry(solver,"Размах Cd, абсолютный","cd_range","0.0001")
@@ -344,6 +375,7 @@ class WingWindow(tk.Toplevel):
         button(line,"Обзор…",self.profile)
         button(line,"Проверить сетку",self.check_mesh,lambda:self.folder is not None and not (self.folder/"log.simpleFoam").exists())
         self.check_text = note(solver,"Сначала постройте сетку.")
+        button(row(solver),"Досчитать из wing.foam…",self.restart)
         self.result = label(solver,"",ACCENT,12,True,wraplength=310)
         self.result.pack(fill="x",pady=8)
         self.tab(0)
@@ -413,7 +445,7 @@ class WingWindow(tk.Toplevel):
             if i==3:
                 self.mesh_bar.pack_forget()
                 self.strip.pack_forget()
-                self.tip.configure(text="Итерации SIMPLE   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
+                self.tip.configure(text="Итерации simpleFoam   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
                 self.plot(self.showing_polar)
             else:
                 self.polar_plot.place_forget()
@@ -425,6 +457,10 @@ class WingWindow(tk.Toplevel):
                 self.table.pack(before=self.view,fill="x",pady=3)
             else:
                 self.table.pack_forget()
+        if i==2:
+            self.solve_footer.pack(side="bottom",fill="x",before=self.solve_viewport)
+        else:
+            self.solve_footer.pack_forget()
         self.scroller.yview_moveto(0)
         for j,(btn,panel) in enumerate(zip(self.tabs,self.panels)):
             btn.configure(bg=ACCENT if i==j else FIELD,fg=BASE if i==j else TEXT)
@@ -741,8 +777,26 @@ class WingWindow(tk.Toplevel):
             field.configure(state="disabled" if self.busy or (self.imported and field in self.grid_inputs) else "normal")
         self.builder.configure(state="disabled" if self.busy else "readonly")
         self.cb_choice.configure(state="disabled" if self.busy else "readonly")
-        for combo in (self.body,self.loop):
+        for combo in (self.body,self.loop,*self.choice_fields):
             combo.configure(state="disabled" if self.busy else "readonly")
+        self.update_solve_footer()
+
+    def update_solve_footer(self):
+        if self.busy:
+            why = "Дождитесь завершения текущей операции."
+        elif self.folder is None:
+            why = ("Параметры сетки изменились. Перестройте её." if self.stale else
+                   "Сначала постройте или импортируйте сетку.")
+        elif self.case != self.folder:
+            why = "В разделе OpenFOAM нажмите «Проверить сетку»."
+        else:
+            why = self.conditions_error
+        self.solve_btn.configure(state="disabled" if why else "normal",bg=FIELD if why else ACCENT)
+        if why:
+            self.solve_hint.configure(text=why)
+            self.solve_hint.pack(fill="x",pady=(4,0))
+        else:
+            self.solve_hint.pack_forget()
 
     def write(self,text):
         self.status.configure(text=str(text).split("\n")[0][:85],
@@ -1189,7 +1243,17 @@ class WingWindow(tk.Toplevel):
         self.run(read,display)
 
     def conditions(self):
-        options = {k:self.number(k) for k in wing_run.Conditions.__annotations__}
+        choices = {k:choices[self.values[k].get()] for k,choices in self.choice_keys.items()}
+        options = {}
+        for key in wing_run.Conditions.__annotations__:
+            if key in choices:
+                options[key] = choices[key]
+            elif choices["model"]=="SpalartAllmaras" and key in ("tu","ratio"):
+                options[key] = getattr(wing_run.Conditions,key)
+            elif choices["model"]!="SpalartAllmaras" and key=="sa_ratio":
+                options[key] = wing_run.Conditions.sa_ratio
+            else:
+                options[key] = self.number(key)
         for key in ("processes","hold"):
             if not options[key].is_integer():
                 raise ValueError("Количество процессов и длина окна должны быть целыми")
@@ -1207,12 +1271,19 @@ class WingWindow(tk.Toplevel):
 
     def conditions_changed(self,*_):
         self.result.configure(text="")
+        sa = self.choice_keys["model"][self.values["model"].get()]=="SpalartAllmaras"
+        shown,hidden = (self.sa_inlet,self.sst_inlet) if sa else (self.sst_inlet,self.sa_inlet)
+        hidden.pack_forget()
+        shown.pack(fill="x")
+        self.conditions_error = ""
         try:
             settings,chord,area,points = self.conditions()
             u,nu,*_ = settings.flow(chord)
             self.flow_hint.configure(text=f"U∞ = {u:.5g} м/с   ·   ν = {nu:.5g} м²/с   ·   углов {len(points)}",fg=ACCENT)
         except (ValueError,OverflowError) as exc:
-            self.flow_hint.configure(text=str(exc),fg="#ffb28e")
+            self.conditions_error = str(exc)
+            self.flow_hint.configure(text=self.conditions_error,fg="#ffb28e")
+        self.update_solve_footer()
 
     def open_snapshot(self):
         if self.latest is None:
@@ -1235,7 +1306,7 @@ class WingWindow(tk.Toplevel):
             self.tip.configure(text="Поляры текущей серии   ·   α в градусах")
             draw_polar(chart,self.polar_rows)
         else:
-            self.tip.configure(text="Итерации SIMPLE   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
+            self.tip.configure(text="Итерации simpleFoam   ·   Cl и Cd для текущего угла   ·   логарифмическая шкала невязок")
             chart.schedule()
 
     def pause(self):
@@ -1262,6 +1333,7 @@ class WingWindow(tk.Toplevel):
         try:
             seed,angle,chord,area,settings = wing_run.saved_point(Path(path))
             n = simpledialog.askinteger("Продолжение",f"α = {angle:g}° · Re = {settings.re:g} · шаг {seed.name}\n"
+                    f"{settings.algorithm} · {settings.model}\n"
                     "Новая серия с полями и условиями этой точки.\nСколько ещё итераций?",parent=self,minvalue=1,maxvalue=1000000)
             if not n:
                 return

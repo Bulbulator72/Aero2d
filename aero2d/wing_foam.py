@@ -267,6 +267,58 @@ def split_walls(case):
     path.write_text(control.replace(block,"\n ".join([total,*parts])))
 
 
+
+def configure_sa(case, nu, nut, sa_ratio, pair):
+    nt = nu*sa_ratio
+    walls = ("wing","flap") if pair else ("wing",)
+    bc = "".join(f" {name} {{ type fixedValue; value uniform 0; }}\n" for name in walls)
+    (case/"0/nuTilda").write_text(bridge.header("volScalarField","nuTilda") +
+        f"dimensions [0 2 -1 0 0 0 0];\ninternalField uniform {nt:.15g};\nboundaryField\n{{\n"
+        +bc+f" farfield {{ type inletOutlet; inletValue uniform {nt:.15g}; value uniform {nt:.15g}; }}\n"
+        " symmetryRoot { type symmetryPlane; }\n}\n", encoding="ascii")
+    path = case/"0/nut"
+    path.write_text(path.read_text().replace("nutkWallFunction","nutLowReWallFunction")
+                    .replace("internalField uniform 1e-07;",f"internalField uniform {nut:.15g};"))
+    for name in ("k","omega"):
+        (case/"0"/name).unlink()
+    path = case/"constant/turbulenceProperties"
+    path.write_text(path.read_text().replace("RASModel kOmegaSST;","RASModel SpalartAllmaras;"))
+    path = case/"system/fvSchemes"
+    path.write_text(path.read_text().replace("div(phi,k) bounded Gauss upwind;","div(phi,nuTilda) bounded Gauss upwind;")
+                    .replace(" div(phi,omega) bounded Gauss upwind;\n",""))
+    path = case/"system/fvSolution"
+    path.write_text(path.read_text().replace("(U|k|omega)","(U|nuTilda)")
+                    .replace("k 0.5; omega 0.5;","nuTilda 0.5;"))
+
+
+def initialize_potential(case, profile, count, report):
+    from .wing_run import internal_field
+    sol = case/"system/fvSolution"
+    original = sol.read_text()
+    path = case/"0/U"
+    velocity = path.read_text()
+    if os.name=="nt":
+        binary = bridge.mingw_bash(profile).parents[2]/"home/ofuser/OpenFOAM/OpenFOAM-v2312/platforms/win64MingwDPInt32Opt/bin/potentialFoam.exe"
+        if not binary.is_file():
+            raise ValueError("В установленном OpenFOAM нет potentialFoam.exe. Выберите равномерное начальное поле.")
+    try:
+        sol.write_text(original.replace("solvers {","solvers {\n Phi { solver GAMG; tolerance 1e-8; relTol 0; smoother GaussSeidel; }")
+                       +"\npotentialFlow { nNonOrthogonalCorrectors 3; }\n")
+        log = invoke(case,"potentialFoam",profile,("-initialiseUBCs","-noFunctionObjects"))
+        if not re.search(r"(?m)^End\s*$",log):
+            raise ValueError("potentialFoam не завершился штатно. См. log.potentialFoam.")
+        field = internal_field(path,count,3)
+        if "nonuniform" not in field:
+            raise ValueError("potentialFoam не записал пространственно изменяющееся поле U.")
+    finally:
+        sol.write_text(original)
+        path.write_text(velocity)
+        for name in ("phi","Phi"):
+            (case/"0"/name).unlink(missing_ok=True)
+    path.write_text(re.sub(r"(?m)^internalField\s+[^;]+;",lambda _:field,velocity))
+    report("Инициализация · potentialFoam, внутреннее поле U передано в simpleFoam; условия на границах сохранены")
+
+
 def components(case,total):
     parts = {name:bridge.read_coefficients(case,name+"Coeffs")[-1] for name in ("wing","flap")}
     if any(row["Time"]!=total["Time"] for row in parts.values()):
@@ -301,18 +353,26 @@ def solve(case, profile="", angle=4., chord=1., area=2., report=print, *, settin
     (case/"0/U").write_text(re.sub(r"uniform \([^)]+\)", "uniform "+u, velocity))
     prop = "constant/transportProperties"
     (case/prop).write_text((TEMPLATE/prop).read_text().replace("1e-06;",f"{nu:.15g};"))
-    for name,old,value in (("k","1.5e-06",k),("omega","15",omega),("nut","1e-07",nut)):
-        field = (TEMPLATE/"0"/name).read_text()
-        (case/"0"/name).write_text(field.replace(f"uniform {old};",f"uniform {value:.15g};"))
-    report(f"simpleFoam SST · Re {settings.re:g} · M {settings.mach:g} · U = {u} м/с · ν {nu:.6g} м²/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
     pair = paired_block(case)
     if pair:
         split_walls(case)
+    if settings.model=="SpalartAllmaras":
+        configure_sa(case,nu,nut,settings.sa_ratio,pair)
+    else:
+        for name,old,value in (("k","1.5e-06",k),("omega","15",omega),("nut","1e-07",nut)):
+            path = case/"0"/name
+            path.write_text(path.read_text().replace(f"uniform {old};",f"uniform {value:.15g};"))
+    bridge.apply_simplec(case,settings.algorithm=="SIMPLEC")
+    report(f"simpleFoam {settings.algorithm} · {settings.model} · Re {settings.re:g} · M {settings.mach:g} · U = {u} м/с · ν {nu:.6g} м²/с · D = {drag} · L = {lift} · c = {chord} м · S/2 = {area} м²")
     from .wing_run import integrate, seed_fields
     count = int(re.search(r"\bcells:\s+(\d+)", (case/"log.checkMesh").read_text())[1])
     if seed is not None:
-        seed_fields(case,seed,count)
+        seed_fields(case,seed,count,settings.model)
         report(f"Старт от полей {seed}")
+    elif settings.initialization=="potential":
+        initialize_potential(case,profile,count,report)
+    else:
+        report("Инициализация · равномерное набегание")
     row = integrate(case, profile, settings, feed, controls, report)
     if pair:
         row["components"] = components(case,row)

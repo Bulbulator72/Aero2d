@@ -43,8 +43,24 @@ def check(app_dir):
                 win.view.draw()
                 from aero2d.wing_run import History
                 win.tab(2)
+                old_geometry = win.geometry()
+                win.geometry("920x620")
+                win.update_idletasks()
+                assert win.solve_btn.winfo_ismapped() and win.solve_btn["state"]=="disabled"
+                y = win.solve_btn.winfo_rooty()
+                win.scroller.yview_moveto(1)
+                win.update_idletasks()
+                assert win.solve_btn.winfo_rooty()==y
+                win.geometry(old_geometry)
                 win.values["mach"].set("0,15")
                 assert win.conditions()[0].flow(1)[0]==51
+                win.values["algorithm"].set("SIMPLEC")
+                win.values["model"].set("Spalart–Allmaras (SA)")
+                win.values["initialization"].set("Потенциальное поле")
+                opts = win.conditions()[0]
+                assert (opts.algorithm,opts.model,opts.initialization)==("SIMPLEC","SpalartAllmaras","potential")
+                for key,choices in win.choice_keys.items():
+                    win.values[key].set(next(iter(choices)))
                 win.tab(3)
                 win.update_idletasks()
                 History(win.charts.rows.append).feed((ROOT/"benchmarks/openfoam_halfwing/result/log.simpleFoam").read_text()+"\n")
@@ -151,7 +167,7 @@ def check(app_dir):
                 # No OpenFOAM in this job. Simulate a passed check for the button regression.
                 win.case = win.folder
                 win.refresh()
-                solve = next(b for b,_,_ in win.buttons if b["text"]=="Рассчитать")
+                solve = win.solve_btn
                 assert solve["state"]=="normal" and win.generator.winfo_manager()
                 # No polyMesh in this job. Exercise rendering with an explicit synthetic mask.
                 from aero2d import wing_determinants as det

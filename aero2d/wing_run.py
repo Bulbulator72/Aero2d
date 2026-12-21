@@ -25,28 +25,57 @@ class Conditions:
     hold: int = 20
     cl_range: float = .001
     cd_range: float = .0001
+    algorithm: str = "SIMPLE"
+    model: str = "kOmegaSST"
+    initialization: str = "uniform"
+    sa_ratio: float = 3.
 
     def flow(self, chord):
         from .openfoam_bridge import validate_processes
         from .openfoam_stop import validate_stop
         validate_processes(self.processes)
+        if self.algorithm not in ("SIMPLE","SIMPLEC"):
+            raise ValueError("Выберите SIMPLE или SIMPLEC.")
+        if self.model not in ("kOmegaSST","SpalartAllmaras"):
+            raise ValueError("Выберите k-ω SST или Spalart–Allmaras.")
+        if self.initialization not in ("uniform","potential"):
+            raise ValueError("Неизвестный тип начального поля.")
+        if self.model=="SpalartAllmaras" and not 1.e-6 <= self.sa_ratio <= 1000:
+            raise ValueError("Укажите ν̃/ν для SA от 1e-6 до 1000.")
         if self.auto:
             validate_stop(self.threshold,self.hold,self.cl_range,self.cd_range)
         if not (0 <= self.mach <= .3):
             raise ValueError("Для несжимаемого simpleFoam задайте M от 0 до 0,3")
-        if not all(0 < x < math.inf for x in (self.sound, chord, self.re, self.ratio, self.tu)):
-            raise ValueError("Проверьте Re, хорду, скорость звука, Tu и отношение вязкостей")
+        if not all(0 < x < math.inf for x in (self.sound, chord, self.re)):
+            raise ValueError("Проверьте Re, хорду и скорость звука")
         if not (1 <= self.steps <= 1000000 and int(self.steps)==self.steps and
                 0 <= self.interval <= self.steps and int(self.interval)==self.interval and
                 (not self.interval or self.steps % self.interval == 0)):
             raise ValueError("Число итераций 1–1 000 000. Интервал записи должен делить его без остатка или быть 0.")
         speed = self.mach*self.sound if self.mach else 1.
         nu = speed*chord/self.re
+        if self.model=="SpalartAllmaras":
+            chi = self.sa_ratio
+            nut = (nu*chi)*(chi**3/(chi**3 + 7.1**3))
+            if not all(0 < x < math.inf for x in (speed, nu, nut)):
+                raise ValueError("Некорректные параметры потока")
+            return speed, nu, None, nut, None
+        if not all(0 < x < math.inf for x in (self.tu, self.ratio)):
+            raise ValueError("Проверьте Tu и отношение вязкостей.")
         k = 1.5*(speed*self.tu/100)**2
         nut = nu*self.ratio
         if not all(0 < x < math.inf for x in (speed, nu, k, nut)) or not 0 < k/nut < math.inf:
             raise ValueError("Некорректные параметры потока")
         return speed, nu, k, nut, k/nut
+
+
+
+def residual_fields(model):
+    return ("Ux","Uy","Uz","p") + (("nuTilda",) if model=="SpalartAllmaras" else ("k","omega"))
+
+
+def saved_fields(model):
+    return ("U","p","nut") + residual_fields(model)[4:]
 
 
 def angles(start, end, step):
@@ -86,7 +115,7 @@ class History:
                     self.emit(self.row)
                 self.row = {} if line=="End" else {"Time":int(float(line.split()[-1]))}
             elif self.row:
-                m = re.search(r"Solving for (Ux|Uy|Uz|omega|k|p), Initial residual = ([^,]+)",line)
+                m = re.search(r"Solving for (Ux|Uy|Uz|omega|k|nuTilda|p), Initial residual = ([^,]+)",line)
                 if not m:
                     m = re.match(r"(Cl|Cd):\s+(\S+)",line)
                 if m:
@@ -152,22 +181,36 @@ class Controls:
         return self.stop.is_set() or self.pause.is_set()
 
 
-def seed_fields(case, folder, count):
-    """Only copy cell values. Boundary conditions belong to the new incidence."""
+def internal_field(path, count, components):
     from .wing_foam import verify_field
-    for name in ("U","p","k","omega","nut"):
-        path = folder/name
-        text = path.read_text()
-        match = re.search(r"(?m)^internalField\s+([^;]+);",text)
-        if not match:
-            raise ValueError(f"Нет внутреннего поля {path}")
-        value = match[1]
-        if value.startswith("nonuniform"):
-            verify_field(path,count,3 if name=="U" else 1)
-        elif not re.fullmatch(r"uniform\s+[0-9.eE+\-]+",value) or not math.isfinite(float(value.split()[1])):
+    text = path.read_text(encoding="ascii")
+    match = re.search(r"(?m)^internalField\s+([^;]+);",text)
+    if not match:
+        raise ValueError(f"Нет внутреннего поля {path}")
+    value = match[1]
+    if value.startswith("nonuniform"):
+        verify_field(path,count,components)
+    else:
+        match_uniform = re.fullmatch(r"uniform\s+(.*)",value)
+        values = match_uniform[1].strip() if match_uniform else ""
+        if components==3:
+            values = values[1:-1] if values.startswith("(") and values.endswith(")") else ""
+        try:
+            numbers = list(map(float,values.split()))
+        except ValueError:
+            numbers = []
+        if len(numbers)!=components or not all(math.isfinite(v) for v in numbers):
             raise ValueError(f"Некорректное поле {path}")
+    return match[0]
+
+
+def seed_fields(case, folder, count, model="kOmegaSST"):
+    """Only copy cell values. Boundary conditions belong to the new incidence."""
+    fields = {name:internal_field(folder/name,count,3 if name=="U" else 1)
+              for name in saved_fields(model)}
+    for name,value in fields.items():
         target = case/"0"/name
-        target.write_text(re.sub(r"(?m)^internalField\s+[^;]+;",lambda _:match[0],target.read_text()))
+        target.write_text(re.sub(r"(?m)^internalField\s+[^;]+;",lambda _:value,target.read_text()))
 
 
 def integrate(case, profile, settings, feed, controls, report):
@@ -191,7 +234,7 @@ def integrate(case, profile, settings, feed, controls, report):
         live = live.replace("startTime 0;",f"startTime {start};")
         _atomic(path,live)
         monitor = ResidualStop(case,"simpleFoam",*limits,manual_stop=controls,
-                               fields=("Ux","Uy","Uz","p","k","omega"))
+                               fields=residual_fields(settings.model))
         reason = None
         def poll(chunk):
             nonlocal reason
@@ -218,7 +261,7 @@ def integrate(case, profile, settings, feed, controls, report):
         if ranks>1:
             report(f"reconstructPar · шаг {t}")
             fo.invoke(case,"reconstructPar",profile,(*opts,"-time",str(t)))
-        for key in ("U","p","k","omega","nut"):
+        for key in saved_fields(settings.model):
             if not (case/str(t)/key).is_file():
                 raise ValueError(f"Нет поля {key} на шаге {t}")
         if reason=="pause" and t<settings.steps and not controls.stop.is_set():
@@ -255,8 +298,11 @@ def saved_point(marker):
         options.flow(chord)
         folder = max((p for p in case.iterdir() if p.name.isdigit() and int(p.name)>0
                       and p.is_dir()),key=lambda p:int(p.name))
-        if not all((folder/key).is_file() for key in ("U","p","k","omega","nut")):
+        if not all((folder/key).is_file() for key in saved_fields(options.model)):
+            raise ValueError
+        from .openfoam_turbulence import read_model
+        if read_model(case)!=options.model:
             raise ValueError
     except (OSError,ValueError,TypeError,IndexError,KeyError,OverflowError) as exc:
-        raise ValueError("Выберите wing.foam из серии Aero2D с conditions.json и полным набором полей SST") from exc
+        raise ValueError("Выберите wing.foam из серии Aero2D с conditions.json и полным набором полей выбранной модели") from exc
     return folder,angle,chord,area,options

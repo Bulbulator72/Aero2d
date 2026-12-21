@@ -139,7 +139,7 @@ def apply_stable_start(case):
     apply_numerics(case, "stable_start")
 
 
-_APPLICATIONS = ("gmshToFoam", "checkMesh", "simpleFoam", "pimpleFoam", "decomposePar", "reconstructPar")
+_APPLICATIONS = ("gmshToFoam", "checkMesh", "simpleFoam", "pimpleFoam", "decomposePar", "reconstructPar", "potentialFoam")
 MPI_LAYOUTS = {1: (1, 1, 1), 2: (2, 1, 1), 4: (2, 2, 1),
                8: (4, 2, 1), 16: (4, 4, 1)}
 

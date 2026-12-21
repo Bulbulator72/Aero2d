@@ -126,3 +126,68 @@ def test_pause_warm_stop(tmp_path):
     for name in ("U","p","k","omega","nut"):
         assert internal(last/"0"/name)==internal(runs[0][2]/"80"/name)
     assert internal(last/"0/U").startswith("nonuniform")
+
+
+@pytest.mark.parametrize("options",[
+    dict(algorithm="PIMPLE"),dict(model="SpalartAllmarasRC"),
+    dict(initialization="unknown"),dict(model="SpalartAllmaras",sa_ratio=0),
+])
+def test_invalid_solver_choices(options):
+    with pytest.raises(ValueError):
+        run.Conditions(**options).flow(1.)
+
+
+@pytest.mark.skipif(not os.environ.get("WING_FOAM"),reason="requires OpenFOAM v2312")
+def test_actual_solver_choices(tmp_path):
+    from dataclasses import replace
+    import json
+    import re
+    from aero2d import wing_cad, wing_foam as fo
+    from aero2d.wing_results import Results
+    profile=os.environ["WING_FOAM"]
+    mesh=fo.build(wing_cad.load(DATA/"wing_mm.step").bodies[0],tmp_path,profile=profile)
+    base=run.Conditions(re=3e6,mach=.15,steps=8,interval=4)
+    def one(settings, angles=(4.,), source=mesh, seed=None):
+        progress=[]
+        def snapshot(path,t,angle,row):
+            assert Results(path/"wing.foam",at=t).step==t
+        out=run.polar(source,profile,list(angles),1.,2.,settings,print,
+                      lambda angle,row:progress.append(row),snapshot,Event(),initial=seed)
+        return out,progress
+    for options in (base, replace(base,algorithm="SIMPLEC"),
+                    replace(base,model="SpalartAllmaras"),
+                    replace(base,initialization="potential")):
+        (out,),progress=one(options)
+        angle,stats,path=out
+        assert stats["Time"]==8 and len(progress)==8
+        d=json.loads((path.parent/"conditions.json").read_text())
+        for key in ("algorithm","model","initialization"):
+            assert d[key]==getattr(options,key)
+        assert fo.bridge.read_simplec(path)==(options.algorithm=="SIMPLEC")
+        assert set(progress[-1])=={"Time","Cl","Cd",*run.residual_fields(options.model)}
+        log=(path/"log.simpleFoam").read_text()
+        assert f"Selecting RAS turbulence model {options.model}" in log
+        assert all((path/"8"/name).is_file() for name in run.saved_fields(options.model))
+        assert (path/"0/nuTilda").exists()==(options.model=="SpalartAllmaras")
+        seeded = re.search(r"internalField\s+nonuniform",(path/"0/U").read_text()) is not None
+        assert seeded==(options.initialization=="potential")
+        assert (path/"log.potentialFoam").exists()==(options.initialization=="potential")
+        if options.initialization=="potential":
+            assert "Solving for Phi" in (path/"log.potentialFoam").read_text()
+            assert "type noSlip;" in (path/"0/U").read_text()
+    # Run an actual SA residual/force window and use its fields for both kinds of restart.
+    opts=replace(base,model="SpalartAllmaras",initialization="potential",warm=True,
+                 steps=48,interval=0,auto=True,threshold=.95,hold=2,cl_range=1.,cd_range=1.)
+    series,_=one(opts,(0.,4.))
+    _,first,p0=series[0]
+    _,final,p1=series[1]
+    assert first["status"]=="converged" and first["hit"]<opts.steps
+    assert not (p1/"log.potentialFoam").exists()
+    count=int(re.search(r"\bcells:\s+(\d+)", (p1/"log.checkMesh").read_text())[1])
+    assert run.internal_field(p1/"0/nuTilda", count, 1).split("Field",1)[1].strip()==run.internal_field(
+        p0/str(int(first["Time"]))/"nuTilda", count, 1).split("Field",1)[1].strip()
+    seed,angle,_chord,_area,saved=run.saved_point(p1/"wing.foam")
+    (resumed,),_=one(replace(saved,steps=4,auto=False),(angle,),p1,seed)
+    assert resumed[1]["Time"]==4
+    assert not (resumed[2]/"log.potentialFoam").exists()
+    assert resumed[2].parent!=p1.parent
