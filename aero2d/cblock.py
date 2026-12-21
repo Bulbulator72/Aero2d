@@ -753,7 +753,7 @@ def _crosses(A, B):
 def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes, wake_size, smin, growth,
                       wake_len=1.0, flow_alpha=6.0, verbose=False, wake_h1_growth=None, corner_repair=False,
                       capture_layers=False, wake_band=None, upper_zone=None, *, layer_count=0,
-                      corner_fan=False, blunt_step=None):
+                      corner_fan=False, blunt_step=None, wake_zone=None):
     # wake_len — длина блока следа в хордах (0 — без блока следа, только короткий разрез)
     """Сетка: С-блоки у элементов + треугольники gmsh снаружи (см. описание модуля)."""
     import gmsh
@@ -850,7 +850,21 @@ def build_cblock_mesh(elements, chord, h0, ratio, t, far_radius, far_size, wakes
                 gmsh.model.mesh.setTransfiniteCurve(c, 2)
         fmin = gmsh.model.mesh.field.add("Min")
         gmsh.model.mesh.field.setNumbers(fmin, "FieldsList", fields)
-        gmsh.model.mesh.field.setAsBackgroundMesh(fmin)
+        background = fmin
+        if wake_zone is not None:
+            x_te,y_te,size,width,length = wake_zone
+            # Apply a compact, smoothly blended size field only to the free
+            # triangles. The transfinite C-block interface is already fixed.
+            def smooth(expr):
+                t = f"Min(1,Max(0,({expr})))"
+                return f"(({t})^2*(3-2*({t})))"
+            start = smooth(f"(x-({x_te}))/({max(2*size,.045*chord)})")
+            finish = smooth(f"(({x_te+length})-x)/({max(4*size,.3*length)})")
+            side = smooth(f"(({width+max(.10*chord,4*size)})-Abs(y-({y_te})))/({max(.10*chord,4*size)})")
+            background = gmsh.model.mesh.field.add("MathEval")
+            gmsh.model.mesh.field.setString(background,"F",
+                f"F{fmin}+({start})*({finish})*({side})*(Min(F{fmin},{size})-F{fmin})")
+        gmsh.model.mesh.field.setAsBackgroundMesh(background)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
         gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 1)
         gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)

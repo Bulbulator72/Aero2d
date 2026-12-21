@@ -200,6 +200,10 @@ class WingWindow(tk.Toplevel):
         self.cb_choice = ttk.Combobox(grid,state="readonly",values=("Авто · по качеству сетки",*self.cb_modes))
         self.cb_choice.pack(fill="x",pady=4)
         self.cb_choice.current(0)
+        entry(grid,"Шаг в следе, % корневой хорды (0 — выкл.)","cb_wake_size","0")
+        entry(grid,"Полуширина следа, % хорды","cb_wake_width","6")
+        entry(grid,"Длина следа, корневых хорд","cb_wake_length","1.25")
+        note(grid,"Для одиночного C-блока: сгущает внешнюю сетку по +X. Для первого прогона попробуйте «Обычный шаг», 2,5%, полуширину 6% и длину 1,25 хорды.")
         self.cb_choice.bind("<<ComboboxSelected>>",self.mode_changed)
         self.applied_mode = "Авто"
         note(grid,"Авто проверяет зоны и при необходимости сравнивает две сетки. Ручной режим можно выбрать из списка. 12–40 интервалов. Первый шаг у профиля в % местной хорды, на торце — корневой.")
@@ -417,7 +421,7 @@ class WingWindow(tk.Toplevel):
         self.polar_plot.bind("<Configure>",lambda _:draw_polar(self.polar_plot,self.polar_rows))
         self.charts = Charts(main)
         self.mesh_bar = bar
-        for key in ("span_count","cb_rows","cb_first","cb_growth","gap_mm"):
+        for key in ("span_count","cb_rows","cb_first","cb_growth","gap_mm","cb_wake_size","cb_wake_width","cb_wake_length"):
             self.values[key].trace_add("write",self.cb_changed)
         self.last_cb_mode = self.cb_choice.current()
         for key in ("far","margin","downstream","transition","layers","first","growth","near",*LOCAL_KEYS):
@@ -682,11 +686,15 @@ class WingWindow(tk.Toplevel):
         chord = np.ptp(xy[:,0])
         y = xy[xy[:,0]>=x-.002*chord,1]
         length = self.number("length")/chord if self.grid_kind=="gmsh" and self.number("wake") else 1.
+        cb_wake = (self.grid_kind=="cblock" and not self.paired and self.number("cb_wake_size")>0)
+        if cb_wake:
+            root = mesh.wall_cut(1.e-6*mesh.span)
+            length = self.number("cb_wake_length")*(np.ptp(root[:,0]) if root is not None else chord)/chord
         self.view.fit()
         self.view.anchor = np.array([x+(.5*length-.1)*chord,(y.min()+y.max())/2,self.view.z])
         self.view.zoom = 1/(length+.4)
         if self.grid_kind!="gmsh":
-            self.write("Сечение за крылом")
+            self.write("Сечение следа за крылом" if cb_wake else "Сечение за крылом")
             return
         self.write("След вдоль +X   ·   "+("заданный шаг "+self.values["wake"].get()+" м" if self.number("wake") else "сгущение отключено"))
 
@@ -1051,6 +1059,15 @@ class WingWindow(tk.Toplevel):
             except ValueError:
                 self.write("Ошибка · введите шаг в щели от 1 до 12 мм")
                 return
+        else:
+            from .wing_cblock import wake_options
+            try:
+                size,width,length=wake_options(self.number("cb_wake_size")/100,
+                    self.number("cb_wake_width")/100,self.number("cb_wake_length"))
+            except ValueError as exc:
+                self.write("Ошибка · "+str(exc))
+                return
+            settings.update(wake_size=size,wake_width=width,wake_length=length)
         root = self.case_directory()
         if not root:
             return
@@ -1086,8 +1103,10 @@ class WingWindow(tk.Toplevel):
             self.values["chord"].set(f"{mac:.9g}")
             self.values["area"].set(f"{area:.9g}")
             self.grid_ready((case,mesh),Path(name))
+            wake_text = (f"След · шаг {100*settings['wake_size']:g}% · длина {settings['wake_length']:g}c\n"
+                         if settings.get("wake_size") else "")
             self.source.configure(text=f"C-блок · {name} · {count} интервалов\n"
-                                  f"{mode_name}\n"
+                                  f"{mode_name}\n{wake_text}"
                                   f"Хорды {chord:.4g} / {chord*ratio:.4g} м · сдвиг {shift:.4g} м\n"
                                   f"Поворот торца от X к Y {np.degrees(angle):+.2f}°\n"
                                   f"Рядов {len(h)} · первый у корня {1000*h[0]*chord:.4g} мм\n"

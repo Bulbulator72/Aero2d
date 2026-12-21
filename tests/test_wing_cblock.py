@@ -377,3 +377,43 @@ def test_cap_balance_preserves_contour_and_normal_spacing(tmp_path):
         actual = flagged(case, mesh)
         np.testing.assert_array_equal(previous[:2], actual[:2])
         assert actual[2].sum() < previous[2].sum()
+
+
+@pytest.mark.parametrize("size,width,length", [(0.001,.06,1.25),(.03,0.,1.),(.03,.06,3.),(float("nan"),.06,1.)])
+def test_bad_wake_zone(size,width,length):
+    with pytest.raises(ValueError,match="след"):
+        cb.wake_options(size,width,length)
+
+
+def test_local_wake_preserves_wall_and_block(tmp_path):
+    for package in ("gmsh","OCP","vtkmodules"):
+        pytest.importorskip(package)
+    from aero2d import wing_cad
+    from aero2d.wing_view import Volume
+    from pathlib import Path
+    from vtkmodules.vtkCommonDataModel import vtkStaticCellLocator
+    step = Path(__file__).resolve().parents[1]/"benchmarks/openfoam_halfwing/wing_mm.step"
+    plan = wing_cad.planform_section(wing_cad.load(step).bodies[0])
+    std = cb.demo(tmp_path,24,plan)
+    finer = cb.demo(tmp_path,24,plan,wake_size=.025)
+    a,b = (Volume(p/"preview.npz") for p in (std,finer))
+    def canonical(skin):
+        return sorted(tuple(sorted(map(tuple,tri))) for tri in skin)
+    assert canonical(a.wall)==canonical(b.wall)
+    np.testing.assert_array_equal(a.points[a.cells],b.points[b.cells])
+    assert len(a.q)<len(b.q)<1.12*len(a.q)
+    assert np.min(b.metrics["Quality"])>.30
+    assert max(b.metrics["Volume change"])<5.
+    def count(mesh,x):
+        locator=vtkStaticCellLocator()
+        locator.SetDataSet(mesh.grid)
+        locator.BuildLocator()
+        return len({locator.FindCell((x,float(y),.95))
+                    for y in np.linspace(-.06,.06,401)}-{-1})
+    assert count(b,1.5)>=2*count(a,1.5)
+    assert count(b,1.75)>=2*count(a,1.75)
+    profile = os.environ.get("WING_FOAM")
+    if profile:
+        for p in (std,finer):
+            fo.convert(p,profile)
+            assert set(fo.patches(p))=={"wing","symmetryRoot","farfield"}
